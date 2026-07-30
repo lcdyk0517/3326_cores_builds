@@ -1,0 +1,675 @@
+diff --git a/src/libretro/Makefile b/src/libretro/Makefile
+index dcd5f20..1e1c909 100644
+--- a/src/libretro/Makefile
++++ b/src/libretro/Makefile
+@@ -53,7 +53,7 @@ CORE_DIR     := ..
+ LIBRETRO_DIR := $(CORE_DIR)/libretro
+ TARGET_NAME  := vbam
+ 
+-VBAM_VERSION   := $(shell sed -En 's/.*\[([0-9]+[^]]+).*/\1/p; T; q' ../../CHANGELOG.md 2>/dev/null)
++VBAM_VERSION   := ArkOS4Clone
+ TAG_COMMIT     := $(shell git rev-list -n 1 v$(VBAM_VERSION) --abbrev-commit 2>/dev/null)
+ CURRENT_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null)
+ 
+@@ -134,6 +134,46 @@ else ifeq ($(platform), classic_armv8_a35)
+ 	endif
+ #######################################
+ 
++# RK3326 (Cortex-A35, aarch64)
++else ifeq ($(platform), rk3326)
++	TARGET := $(TARGET_NAME)_libretro.so
++	fpic := -fPIC
++	SHARED := -shared -Wl,--version-script=link.T -Wl,--no-undefined
++	RK3326_SDK ?= ../../../rk3326-sdk/gcc-aarch64
++	CC = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-gcc
++	CXX = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-g++
++	AR = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-ar
++	CFLAGS += -O3 -fomit-frame-pointer -ffast-math
++	CFLAGS += -mcpu=cortex-a35 -mtune=cortex-a35
++	CFLAGS += -ftree-vectorize -ftree-loop-vectorize
++	CFLAGS += -fipa-pta -fno-signaling-nans -fno-math-errno
++	CFLAGS += -fmerge-all-constants
++	CXXFLAGS += $(CFLAGS)
++	CPPFLAGS += $(CFLAGS)
++	ASFLAGS += $(CFLAGS)
++
++# RK3326 (Cortex-A7, armhf, 32-bit, NEON)
++else ifeq ($(platform), rk3326-armhf)
++	TARGET := $(TARGET_NAME)_libretro.so
++	fpic := -fPIC
++	SHARED := -shared -Wl,--version-script=link.T -Wl,--no-undefined
++	RK3326_SDK ?= ../../../rk3326-sdk/gcc-arm
++	CC = $(RK3326_SDK)/bin/arm-linux-gnueabihf-gcc
++	CXX = $(RK3326_SDK)/bin/arm-linux-gnueabihf-g++
++	AR = $(RK3326_SDK)/bin/arm-linux-gnueabihf-ar
++	CFLAGS += -O3 -fomit-frame-pointer -ffast-math
++	CFLAGS += -mcpu=cortex-a7 -mtune=cortex-a7
++	CFLAGS += -mfpu=neon-vfpv4 -mfloat-abi=hard
++	CFLAGS += -ftree-vectorize -ftree-loop-vectorize -ftree-loop-distribute-patterns
++	CFLAGS += -funsafe-math-optimizations -fno-trapping-math -ffinite-math-only
++	CFLAGS += -fipa-pta -fno-signaling-nans -fno-math-errno
++	CFLAGS += -fmerge-all-constants
++	CXXFLAGS += $(CFLAGS)
++	CPPFLAGS += $(CFLAGS)
++	ASFLAGS += $(CFLAGS)
++	HAVE_NEON = 1
++	ARCH = arm
++
+ # OS X
+ else ifeq ($(platform), osx)
+ 	TARGET := $(TARGET_NAME)_libretro.dylib
+diff --git a/src/libretro/libretro.cpp b/src/libretro/libretro.cpp
+index 2f607e9..0eb08d5 100644
+--- a/src/libretro/libretro.cpp
++++ b/src/libretro/libretro.cpp
+@@ -39,7 +39,7 @@
+ #define SAMPLERATE 32768.0
+ 
+ #ifndef VBAM_VERSION
+-#define VBAM_VERSION "2.1.3"
++#define VBAM_VERSION "ArkOS4Clone"
+ #endif
+ 
+ static retro_log_printf_t log_cb;
+diff --git a/src/libretro/libretro_core_options.h b/src/libretro/libretro_core_options.h
+index f4d8028..8424b1d 100644
+--- a/src/libretro/libretro_core_options.h
++++ b/src/libretro/libretro_core_options.h
+@@ -646,7 +646,7 @@ struct retro_core_options_v2 *options_intl[RETRO_LANGUAGE_LAST] = {
+    NULL,           /* RETRO_LANGUAGE_RUSSIAN */
+    NULL,           /* RETRO_LANGUAGE_KOREAN */
+    NULL,           /* RETRO_LANGUAGE_CHINESE_TRADITIONAL */
+-   NULL,           /* RETRO_LANGUAGE_CHINESE_SIMPLIFIED */
++   &options_zh_chs,/* RETRO_LANGUAGE_CHINESE_SIMPLIFIED */
+    NULL,           /* RETRO_LANGUAGE_ESPERANTO */
+    NULL,           /* RETRO_LANGUAGE_POLISH */
+    NULL,           /* RETRO_LANGUAGE_VIETNAMESE */
+diff --git a/src/libretro/libretro_core_options_intl.h b/src/libretro/libretro_core_options_intl.h
+index 81f4e95..b9f786c 100644
+--- a/src/libretro/libretro_core_options_intl.h
++++ b/src/libretro/libretro_core_options_intl.h
+@@ -61,6 +61,584 @@ extern "C" {
+ 
+ /* RETRO_LANGUAGE_CHINESE_SIMPLIFIED */
+ 
++struct retro_core_option_v2_category option_cats_zh_chs[] = {
++   {
++      "system",
++      "系统",
++      "配置系统选项。"
++   },
++   {
++      "video",
++      "视频",
++      "配置视频选项。"
++   },
++   {
++      "audio",
++      "音频",
++      "配置音频选项。"
++   },
++   {
++      "input",
++      "输入",
++      "配置输入选项。"
++   },
++   {
++      "advanced",
++      "高级选项",
++      "配置高级选项，可以启用或禁用声道和图形图层。"
++   },
++   { NULL, NULL, NULL },
++};
++
++struct retro_core_option_v2_definition option_defs_zh_chs[] = {
++    {
++        "vbam_usebios",
++        "使用官方 BIOS（如果可用）",
++        NULL,
++        "在可用时使用官方 BIOS。更改需要重启核心才能生效。",
++        NULL,
++        "system",
++        {
++            { "disabled",  NULL },
++            { "enabled",   NULL },
++            { NULL, NULL },
++        },
++        "disabled"
++    },
++    {
++        "vbam_forceRTCenable",
++        "强制启用 RTC",
++        NULL,
++        "无论 ROM 如何，都强制启用内部实时时钟。可用于需要启用时钟的 ROM 补丁（如 Pokémon）。",
++        NULL,
++        "system",
++        {
++            { "disabled",  NULL },
++            { "enabled",   NULL },
++            { NULL, NULL },
++        },
++        "disabled"
++    },
++    {
++        "vbam_gbHardware",
++        "(GB) 模拟硬件（需要重启）",
++        NULL,
++        "设置要模拟的 Game Boy 硬件类型。需要重启核心以应用更改。",
++        NULL,
++        "system",
++        {
++            { "gbc",  "Game Boy Color" },
++            { "auto", "自动" },
++            { "sgb",  "Super Game Boy" },
++            { "gb",   "Game Boy" },
++            { "gba",  "Game Boy Advance" },
++            { "sgb2", "Super Game Boy 2" },
++            { NULL, NULL },
++        },
++        "gbc"
++    },
++    {
++        "vbam_allowcolorizerhack",
++        "(GB) 启用 Colorizer 补丁（需要重启）",
++        NULL,
++        "允许经过 Colorizer 补丁处理的 GB 游戏（如 DX 补丁游戏）在 GBC/GBA 硬件类型下正常运行。同时会禁用 BIOS 文件的使用。不建议在非彩色化游戏中使用。",
++        NULL,
++        "system",
++        {
++            { "disabled",  NULL },
++            { "enabled",   NULL },
++            { NULL, NULL },
++        },
++        "disabled"
++    },
++    {
++        "vbam_palettes",
++        "(GB) 调色板",
++        NULL,
++        "设置要使用的 Game Boy 调色板。",
++        NULL,
++        "video",
++        {
++            { "black and white", NULL },
++            { "blue sea",     NULL },
++            { "dark knight",  NULL },
++            { "green forest", NULL },
++            { "hot desert",   NULL },
++            { "pink dreams",  NULL },
++            { "wierd colors", NULL },
++            { "original gameboy", NULL },
++            { "gba sp",       NULL },
++            { NULL, NULL },
++        },
++        "standard"
++    },
++    {
++        "vbam_showborders",
++        "(GB) 显示边框",
++        NULL,
++        "启用后，如果加载的内容兼容 SGB，将显示游戏的边框（如果可用）。",
++        NULL,
++        "video",
++        {
++            { "disabled",  NULL },
++            { "enabled",   NULL },
++            { "auto",      NULL },
++            { NULL, NULL },
++        },
++        "disabled"
++    },
++    {
++        "vbam_gbcoloroption",
++        "(GB) 色彩校正",
++        NULL,
++        "应用色彩校正，修复某些游戏中的颜色问题。",
++        NULL,
++        "video",
++        {
++            { "disabled",  NULL },
++            { "enabled",   NULL },
++            { NULL, NULL },
++        },
++        "disabled"
++    },
++    {
++        "vbam_lcdfilter",
++        "LCD 色彩滤镜",
++        NULL,
++        "通过应用屏幕滤镜使屏幕颜色变暗。",
++        NULL,
++        "video",
++        {
++            { "disabled",  NULL },
++            { "enabled",   NULL },
++            { NULL, NULL },
++        },
++        "disabled"
++    },
++    {
++        "vbam_interframeblending",
++        "帧间混合",
++        NULL,
++        "模拟 LCD 残影效果。「智能」模式尝试检测屏幕闪烁，并仅对受影响的像素执行 50:50 混合；「运动模糊」模式通过合并多个缓冲帧来模拟自然的 LCD 响应时间。玩那些大量利用 LCD 残影实现透明效果的游戏时需要「智能」混合（如 Wave Race、Chikyuu Kaihou Gun ZAS、F-Zero、Boktai 系列等）。",
++        NULL,
++        "video",
++        {
++            { "disabled",  NULL },
++            { "smart",   "智能" },
++            { "motion blur",   "运动模糊" },
++            { NULL, NULL },
++        },
++        "disabled"
++    },
++    {
++        "vbam_soundinterpolation",
++        "声音插值",
++        NULL,
++        "启用或禁用声音滤波。",
++        NULL,
++        "audio",
++        {
++            { "disabled",  NULL },
++            { "enabled",   NULL },
++            { NULL, NULL },
++        },
++        "enabled"
++    },
++    {
++        "vbam_soundfiltering",
++        "声音滤波",
++        NULL,
++        "设置滤波量。数值越高，高频衰减越大。",
++        NULL,
++        "audio",
++        {
++            { "0",  NULL },
++            { "1",  NULL },
++            { "2",  NULL },
++            { "3",  NULL },
++            { "4",  NULL },
++            { "5",  NULL },
++            { "6",  NULL },
++            { "7",  NULL },
++            { "8",  NULL },
++            { "9",  NULL },
++            { "10", NULL },
++            { NULL, NULL },
++        },
++        "5"
++    },
++    {
++        "vbam_turboenable",
++        "启用连发按钮",
++        NULL,
++        "启用或禁用手柄连发按钮。",
++        NULL,
++        "input",
++        {
++            { "disabled", NULL },
++            { "enabled",  NULL },
++            { NULL, NULL },
++        },
++        "enabled"
++    },
++    {
++        "vbam_turbodelay",
++        "连发延迟（帧数）",
++        NULL,
++        "连发触发器的重复速率（以帧为单位）。数值越高，触发越频繁。",
++        NULL,
++        "input",
++        {
++            { "1",  NULL },
++            { "2",  NULL },
++            { "3",  NULL },
++            { "4",  NULL },
++            { "5",  NULL },
++            { "6",  NULL },
++            { "7",  NULL },
++            { "8",  NULL },
++            { "9",  NULL },
++            { "10", NULL },
++            { "11", NULL },
++            { "12", NULL },
++            { "13", NULL },
++            { "14", NULL },
++            { "15", NULL },
++            { NULL, NULL },
++        },
++        "3"
++    },
++    {
++        "vbam_solarsensor",
++        "光传感器等级",
++        NULL,
++        "调整 Boktai 游戏中模拟的光照等级。也可以使用 L2/R2 按钮快速切换等级。",
++        NULL,
++        "input",
++        {
++            { "0",  NULL },
++            { "1",  NULL },
++            { "2",  NULL },
++            { "3",  NULL },
++            { "4",  NULL },
++            { "5",  NULL },
++            { "6",  NULL },
++            { "7",  NULL },
++            { "8",  NULL },
++            { "9",  NULL },
++            { "10", NULL },
++            { NULL, NULL },
++        },
++        "0"
++    },
++    {
++        "vbam_astick_deadzone",
++        "传感器死区 (%)",
++        NULL,
++        "设置摇杆的死区（百分比）。",
++        NULL,
++        "input",
++        {
++            { "0",  NULL },
++            { "5",  NULL },
++            { "10", NULL },
++            { "15", NULL },
++            { "20", NULL },
++            { "25", NULL },
++            { "30", NULL },
++            { NULL, NULL },
++        },
++        "15"
++    },
++    {
++        "vbam_gyro_sensitivity",
++        "传感器灵敏度（陀螺仪）(%)",
++        NULL,
++        "默认绑定为左摇杆。用于调整支持陀螺仪的游戏的灵敏度。",
++        NULL,
++        "input",
++        {
++            { "10",  NULL },
++            { "15",  NULL },
++            { "20",  NULL },
++            { "25",  NULL },
++            { "30",  NULL },
++            { "35",  NULL },
++            { "40",  NULL },
++            { "45",  NULL },
++            { "50",  NULL },
++            { "55",  NULL },
++            { "60",  NULL },
++            { "65",  NULL },
++            { "70",  NULL },
++            { "75",  NULL },
++            { "80",  NULL },
++            { "85",  NULL },
++            { "90",  NULL },
++            { "95",  NULL },
++            { "100", NULL },
++            { "105", NULL },
++            { "110", NULL },
++            { "115", NULL },
++            { "120", NULL },
++            { NULL, NULL },
++        },
++        "100"
++    },
++    {
++        "vbam_tilt_sensitivity",
++        "传感器灵敏度（倾斜）(%)",
++        NULL,
++        "默认绑定为右摇杆。用于调整支持陀螺仪的游戏的灵敏度。",
++        NULL,
++        "input",
++        {
++            { "10",  NULL },
++            { "15",  NULL },
++            { "20",  NULL },
++            { "25",  NULL },
++            { "30",  NULL },
++            { "35",  NULL },
++            { "40",  NULL },
++            { "45",  NULL },
++            { "50",  NULL },
++            { "55",  NULL },
++            { "60",  NULL },
++            { "65",  NULL },
++            { "70",  NULL },
++            { "75",  NULL },
++            { "80",  NULL },
++            { "85",  NULL },
++            { "90",  NULL },
++            { "95",  NULL },
++            { "100", NULL },
++            { "105", NULL },
++            { "110", NULL },
++            { "115", NULL },
++            { "120", NULL },
++            { NULL, NULL },
++        },
++        "100"
++    },
++    {
++        "vbam_swap_astick",
++        "交换左/右摇杆",
++        NULL,
++        "交换左右摇杆在陀螺仪和倾斜功能中的作用。",
++        NULL,
++        "input",
++        {
++            { "disabled", NULL },
++            { "enabled",  NULL },
++            { NULL, NULL },
++        },
++        "disabled"
++    },
++    {
++        "vbam_sound_1",
++        "声道 1",
++        NULL,
++        "启用或禁用音调与扫描声道。",
++        NULL,
++        "advanced",
++        {
++            { "disabled", NULL },
++            { "enabled",  NULL },
++            { NULL, NULL },
++        },
++        "enabled"
++    },
++    {
++        "vbam_sound_2",
++        "声道 2",
++        NULL,
++        "启用或禁用音调声道。",
++        NULL,
++        "advanced",
++        {
++            { "disabled", NULL },
++            { "enabled",  NULL },
++            { NULL, NULL },
++        },
++        "enabled"
++    },
++    {
++        "vbam_sound_3",
++        "声道 3",
++        NULL,
++        "启用或禁用波形输出声道。",
++        NULL,
++        "advanced",
++        {
++            { "disabled", NULL },
++            { "enabled",  NULL },
++            { NULL, NULL },
++        },
++        "enabled"
++    },
++    {
++        "vbam_sound_4",
++        "声道 4",
++        NULL,
++        "启用或禁用噪声音频声道。",
++        NULL,
++        "advanced",
++        {
++            { "disabled", NULL },
++            { "enabled",  NULL },
++            { NULL, NULL },
++        },
++        "enabled"
++    },
++    {
++        "vbam_sound_5",
++        "DMA 声道 A",
++        NULL,
++        "启用或禁用 DMA 声道 A。",
++        NULL,
++        "advanced",
++        {
++            { "disabled", NULL },
++            { "enabled",  NULL },
++            { NULL, NULL },
++        },
++        "enabled"
++    },
++    {
++        "vbam_sound_6",
++        "DMA 声道 B",
++        NULL,
++        "启用或禁用 DMA 声道 B。",
++        NULL,
++        "advanced",
++        {
++            { "disabled", NULL },
++            { "enabled",  NULL },
++            { NULL, NULL },
++        },
++        "enabled"
++    },
++    {
++        "vbam_layer_1",
++        "显示背景图层 1",
++        NULL,
++        "显示或隐藏背景图层 1。",
++        NULL,
++        "advanced",
++        {
++            { "disabled", NULL },
++            { "enabled",  NULL },
++            { NULL, NULL },
++        },
++        "enabled"
++    },
++    {
++        "vbam_layer_2",
++        "显示背景图层 2",
++        NULL,
++        "显示或隐藏背景图层 2。",
++        NULL,
++        "advanced",
++        {
++            { "disabled", NULL },
++            { "enabled",  NULL },
++            { NULL, NULL },
++        },
++        "enabled"
++    },
++    {
++        "vbam_layer_3",
++        "显示背景图层 3",
++        NULL,
++        "显示或隐藏背景图层 3。",
++        NULL,
++        "advanced",
++        {
++            { "disabled", NULL },
++            { "enabled",  NULL },
++            { NULL, NULL },
++        },
++        "enabled"
++    },
++    {
++        "vbam_layer_4",
++        "显示背景图层 4",
++        NULL,
++        "显示或隐藏背景图层 4。",
++        NULL,
++        "advanced",
++        {
++            { "disabled", NULL },
++            { "enabled",  NULL },
++            { NULL, NULL },
++        },
++        "enabled"
++    },
++    {
++        "vbam_layer_5",
++        "显示精灵图层",
++        NULL,
++        "显示或隐藏精灵图层。",
++        NULL,
++        "advanced",
++        {
++            { "disabled", NULL },
++            { "enabled",  NULL },
++            { NULL, NULL },
++        },
++        "enabled"
++    },
++    {
++        "vbam_layer_6",
++        "显示窗口图层 1",
++        NULL,
++        "显示或隐藏窗口图层 1。",
++        NULL,
++        "advanced",
++        {
++            { "disabled", NULL },
++            { "enabled",  NULL },
++            { NULL, NULL },
++        },
++        "enabled"
++    },
++    {
++        "vbam_layer_7",
++        "显示窗口图层 2",
++        NULL,
++        "显示或隐藏窗口图层 2。",
++        NULL,
++        "advanced",
++        {
++            { "disabled", NULL },
++            { "enabled",  NULL },
++            { NULL, NULL },
++        },
++        "enabled"
++    },
++    {
++        "vbam_layer_8",
++        "显示精灵窗口图层",
++        NULL,
++        "显示或隐藏精灵窗口图层。",
++        NULL,
++        "advanced",
++        {
++            { "disabled", NULL },
++            { "enabled",  NULL },
++            { NULL, NULL },
++        },
++        "enabled"
++    },
++
++    { NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL },
++};
++
++struct retro_core_options_v2 options_zh_chs = {
++   option_cats_zh_chs,
++   option_defs_zh_chs
++};
++
+ /* RETRO_LANGUAGE_ESPERANTO */
+ 
+ /* RETRO_LANGUAGE_POLISH */

@@ -1,0 +1,68 @@
+diff --git a/Makefile b/Makefile
+index f5e3bf2..7f2ced4 100644
+--- a/Makefile
++++ b/Makefile
+@@ -387,6 +387,50 @@ else ifeq ($(platform), arm64)
+ 	MMAP_JIT_CACHE = 1
+ 	CPU_ARCH := arm64
+ 
++# RK3326 (Cortex-A35, aarch64)
++else ifeq ($(platform), rk3326)
++	TARGET := $(TARGET_NAME)_libretro.so
++	fpic := -fPIC
++	SHARED := -shared -Wl,--version-script=link.T -Wl,--no-undefined
++	RK3326_SDK ?= ../rk3326-sdk/gcc-aarch64
++	CC = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-gcc
++	CXX = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-g++
++	AR = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-ar
++	CFLAGS += -O3 -fomit-frame-pointer -ffast-math
++	CFLAGS += -mcpu=cortex-a35 -mtune=cortex-a35
++	CFLAGS += -ftree-vectorize -ftree-loop-vectorize
++	CFLAGS += -fipa-pta -fno-signaling-nans -fno-math-errno
++	CFLAGS += -fmerge-all-constants
++	CXXFLAGS += $(CFLAGS)
++	CPPFLAGS += $(CFLAGS)
++	ASFLAGS += $(CFLAGS)
++	HAVE_DYNAREC := 1
++	MMAP_JIT_CACHE = 1
++	CPU_ARCH := arm64
++
++# RK3326 (Cortex-A7, armhf, 32-bit, NEON)
++else ifeq ($(platform), rk3326-armhf)
++	TARGET := $(TARGET_NAME)_libretro.so
++	fpic := -fPIC
++	SHARED := -shared -Wl,--version-script=link.T -Wl,--no-undefined
++	RK3326_SDK ?= ../rk3326-sdk/gcc-arm
++	CC = $(RK3326_SDK)/bin/arm-linux-gnueabihf-gcc
++	CXX = $(RK3326_SDK)/bin/arm-linux-gnueabihf-g++
++	AR = $(RK3326_SDK)/bin/arm-linux-gnueabihf-ar
++	CFLAGS += -O3 -fomit-frame-pointer -ffast-math
++	CFLAGS += -mcpu=cortex-a7 -mtune=cortex-a7
++	CFLAGS += -mfpu=neon-vfpv4 -mfloat-abi=hard
++	CFLAGS += -ftree-vectorize -ftree-loop-vectorize -ftree-loop-distribute-patterns
++	CFLAGS += -funsafe-math-optimizations -fno-trapping-math -ffinite-math-only
++	CFLAGS += -fipa-pta -fno-signaling-nans -fno-math-errno
++	CFLAGS += -fmerge-all-constants
++	CXXFLAGS += $(CFLAGS)
++	CPPFLAGS += $(CFLAGS)
++	ASFLAGS += $(CFLAGS)
++	HAVE_DYNAREC := 1
++	MMAP_JIT_CACHE = 1
++	CPU_ARCH := arm
++
+ # ARM
+ else ifneq (,$(findstring armv,$(platform)))
+ 	TARGET := $(TARGET_NAME)_libretro.so
+diff --git a/gpsp_config.h b/gpsp_config.h
+index 625f46e..77103c8 100644
+--- a/gpsp_config.h
++++ b/gpsp_config.h
+@@ -3,7 +3,7 @@
+ #define GPSP_CONFIG_H
+ 
+ #define GPSP_NAME                "gpSP"
+-#define GPSP_VERSION             "v1.1.0"
++#define GPSP_VERSION             "ArkOS4Clone"
+ #define GPSP_NETPACKET_VERSION   "gpSP v1.0"
+ 
+ /* Default ROM buffer size in megabytes (this is a maximum value!) */

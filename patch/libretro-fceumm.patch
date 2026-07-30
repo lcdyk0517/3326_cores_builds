@@ -1,0 +1,723 @@
+diff --git a/Makefile.libretro b/Makefile.libretro
+index 5b90d40..eebfb99 100644
+--- a/Makefile.libretro
++++ b/Makefile.libretro
+@@ -401,6 +401,50 @@ else ifeq ($(platform), classic_armv8_a35)
+ 	LDFLAGS += -marm -mcpu=cortex-a35 -mfpu=neon-fp-armv8 -mfloat-abi=hard -Ofast -flto -fuse-linker-plugin
+ #######################################
+ 
++# RK3326 (Cortex-A35, aarch64)
++else ifeq ($(platform), rk3326)
++	TARGET := $(TARGET_NAME)_libretro.so
++	fpic := -fPIC
++	SHARED := -shared -Wl,--version-script=src/drivers/libretro/link.T -Wl,-no-undefined
++	RK3326_SDK ?= ../rk3326-sdk/gcc-aarch64
++	CC = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-gcc
++	CXX = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-g++
++	AR = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-ar
++	CFLAGS += -O3 -fomit-frame-pointer -ffast-math
++	CFLAGS += -mcpu=cortex-a35 -mtune=cortex-a35
++	CFLAGS += -ftree-vectorize -ftree-loop-vectorize
++	CFLAGS += -fipa-pta -fno-signaling-nans -fno-math-errno
++	CFLAGS += -fmerge-all-constants
++	CFLAGS += -DARM
++	CXXFLAGS += $(CFLAGS)
++	CPPFLAGS += $(CFLAGS)
++	ASFLAGS += $(CFLAGS)
++
++# RK3326 (Cortex-A7, armhf, 32-bit, NEON)
++else ifeq ($(platform), rk3326-armhf)
++	TARGET := $(TARGET_NAME)_libretro.so
++	fpic := -fPIC
++	SHARED := -shared -Wl,--version-script=src/drivers/libretro/link.T -Wl,-no-undefined
++	RK3326_SDK ?= ../rk3326-sdk/gcc-arm
++	CC = $(RK3326_SDK)/bin/arm-linux-gnueabihf-gcc
++	CXX = $(RK3326_SDK)/bin/arm-linux-gnueabihf-g++
++	AR = $(RK3326_SDK)/bin/arm-linux-gnueabihf-ar
++	CFLAGS += -O3 -fomit-frame-pointer -ffast-math
++	CFLAGS += -mcpu=cortex-a7 -mtune=cortex-a7
++	CFLAGS += -mfpu=neon-vfpv4 -mfloat-abi=hard
++	CFLAGS += -ftree-vectorize -ftree-loop-vectorize -ftree-loop-distribute-patterns
++	CFLAGS += -funsafe-math-optimizations -fno-trapping-math -ffinite-math-only
++	CFLAGS += -fipa-pta -fno-signaling-nans -fno-math-errno
++	CFLAGS += -fmerge-all-constants
++	CFLAGS += -DARM -DUSE_NEON
++	CXXFLAGS += $(CFLAGS)
++	CPPFLAGS += $(CFLAGS)
++	ASFLAGS += $(CFLAGS)
++	HAVE_NEON = 1
++	ARCH = arm
++	BUILTIN_GPU = neon
++	USE_DYNAREC = 1
++
+ # ARM
+ else ifneq (,$(findstring armv,$(platform)))
+ 	TARGET := $(TARGET_NAME)_libretro.so
+diff --git a/src/drivers/libretro/libretro.c b/src/drivers/libretro/libretro.c
+index d76662b..dc63a69 100644
+--- a/src/drivers/libretro/libretro.c
++++ b/src/drivers/libretro/libretro.c
+@@ -1845,9 +1845,9 @@ void retro_get_system_info(struct retro_system_info *info)
+    info->need_fullpath    = true;
+    info->valid_extensions = "fds|nes|unf|unif";
+ #ifdef GIT_VERSION
+-   info->library_version  = "(SVN)" GIT_VERSION;
++   info->library_version  = "ArkOS4Clone" GIT_VERSION;;
+ #else
+-   info->library_version  = "(SVN)";
++   info->library_version  = "ArkOS4Clone";
+ #endif
+    info->library_name     = "FCEUmm";
+    info->block_extract    = false;
+diff --git a/src/drivers/libretro/libretro_core_options_intl.h b/src/drivers/libretro/libretro_core_options_intl.h
+index 4462ec9..3d0736d 100644
+--- a/src/drivers/libretro/libretro_core_options_intl.h
++++ b/src/drivers/libretro/libretro_core_options_intl.h
+@@ -2317,177 +2317,216 @@ struct retro_core_options_v2 options_ca = {
+ /* RETRO_LANGUAGE_CHS */
+ 
+ #define CATEGORY_SYSTEM_LABEL_CHS "系统"
+-#define CATEGORY_SYSTEM_INFO_0_CHS NULL
++#define CATEGORY_SYSTEM_INFO_0_CHS "更改地区和硬件附加设备设置。"
+ #define CATEGORY_VIDEO_LABEL_CHS "视频"
+-#define CATEGORY_VIDEO_INFO_0_CHS NULL
+-#define CATEGORY_VIDEO_INFO_1_CHS NULL
++#define CATEGORY_VIDEO_INFO_0_CHS "更改纵横比、画面裁剪、色板和视频滤镜选项。"
++#define CATEGORY_VIDEO_INFO_1_CHS "更改纵横比、画面裁剪和色板选项。"
+ #define CATEGORY_AUDIO_LABEL_CHS "音频"
+-#define CATEGORY_AUDIO_INFO_0_CHS NULL
++#define CATEGORY_AUDIO_INFO_0_CHS "更改音质、音量和声道设置。"
+ #define CATEGORY_INPUT_LABEL_CHS "输入"
+-#define CATEGORY_INPUT_INFO_0_CHS NULL
++#define CATEGORY_INPUT_INFO_0_CHS "更改连发、打砖块和光枪设置。"
+ #define CATEGORY_HACKS_LABEL_CHS "模拟修改"
+-#define CATEGORY_HACKS_INFO_0_CHS NULL
+-#define CATEGORY_DIP_SWITCH_LABEL_CHS NULL
+-#define CATEGORY_DIP_SWITCH_INFO_0_CHS NULL
++#define CATEGORY_HACKS_INFO_0_CHS "更改处理器超频和模拟精度设置，影响底层性能和兼容性。"
++#define CATEGORY_DIP_SWITCH_LABEL_CHS "DIP 开关"
++#define CATEGORY_DIP_SWITCH_INFO_0_CHS "更改街机游戏设置。"
+ #define FCEUMM_REGION_LABEL_CHS "地区"
+-#define FCEUMM_REGION_INFO_0_CHS NULL
++#define FCEUMM_REGION_INFO_0_CHS "强制使用 NTSC、PAL 或 Dendy 地区时序。"
+ #define OPTION_VAL_AUTO_CHS "自动"
+-#define OPTION_VAL_NTSC_CHS NULL
+-#define OPTION_VAL_PAL_CHS NULL
+-#define OPTION_VAL_DENDY_CHS NULL
+-#define FCEUMM_GAME_GENIE_LABEL_CHS NULL
+-#define FCEUMM_GAME_GENIE_INFO_0_CHS NULL
+-#define FCEUMM_SHOW_ADV_SYSTEM_OPTIONS_LABEL_CHS NULL
+-#define FCEUMM_SHOW_ADV_SYSTEM_OPTIONS_INFO_0_CHS NULL
+-#define FCEUMM_SHOW_ADV_SOUND_OPTIONS_LABEL_CHS NULL
+-#define FCEUMM_SHOW_ADV_SOUND_OPTIONS_INFO_0_CHS NULL
++#define OPTION_VAL_NTSC_CHS "NTSC"
++#define OPTION_VAL_PAL_CHS "PAL"
++#define OPTION_VAL_DENDY_CHS "Dendy"
++#define FCEUMM_GAME_GENIE_LABEL_CHS "Game Genie 附加设备（需重启）"
++#define FCEUMM_GAME_GENIE_INFO_0_CHS "启用 Game Genie 附加卡带的模拟，允许在启动游戏时输入作弊码。Game Genie ROM 文件「gamegenie.nes」必须位于前端的系统目录中。不适用于 FDS 或街机内容。"
++#define FCEUMM_SHOW_ADV_SYSTEM_OPTIONS_LABEL_CHS "显示高级系统选项"
++#define FCEUMM_SHOW_ADV_SYSTEM_OPTIONS_INFO_0_CHS "显示高级系统选项和微调。"
++#define FCEUMM_SHOW_ADV_SOUND_OPTIONS_LABEL_CHS "显示高级音频选项"
++#define FCEUMM_SHOW_ADV_SOUND_OPTIONS_INFO_0_CHS "显示高级音频选项和微调。"
+ #define FCEUMM_ASPECT_LABEL_CHS "纵横比"
+-#define FCEUMM_ASPECT_INFO_0_CHS NULL
+-#define OPTION_VAL_8_7_PAR_CHS NULL
+-#define OPTION_VAL_4_3_CHS NULL
+-#define OPTION_VAL_PP_CHS NULL
+-#define FCEUMM_OVERSCAN_LABEL_CHS NULL
+-#define FCEUMM_OVERSCAN_INFO_0_CHS NULL
+-#define FCEUMM_OVERSCAN_H_LABEL_CHS NULL
+-#define FCEUMM_OVERSCAN_H_INFO_0_CHS NULL
+-#define FCEUMM_OVERSCAN_V_LABEL_CHS NULL
+-#define FCEUMM_OVERSCAN_V_INFO_0_CHS NULL
++#define FCEUMM_ASPECT_INFO_0_CHS "选择首选纵横比。"
++#define OPTION_VAL_8_7_PAR_CHS "8:7 像素比"
++#define OPTION_VAL_4_3_CHS "4:3"
++#define OPTION_VAL_PP_CHS "完美像素"
++#define FCEUMM_OVERSCAN_LABEL_CHS "裁剪过扫描"
++#define FCEUMM_OVERSCAN_INFO_0_CHS "移除屏幕四周各 8 像素的过扫描区域。"
++#define FCEUMM_OVERSCAN_H_LABEL_CHS "裁剪水平过扫描"
++#define FCEUMM_OVERSCAN_H_INFO_0_CHS "移除屏幕左右两侧的像素，模拟标准 CRT 电视上的过扫描效果。"
++#define FCEUMM_OVERSCAN_V_LABEL_CHS "裁剪垂直过扫描"
++#define FCEUMM_OVERSCAN_V_INFO_0_CHS "移除屏幕上下两端的像素，模拟标准 CRT 电视上的过扫描效果。"
+ #define FCEUMM_PALETTE_LABEL_CHS "色板"
+-#define FCEUMM_PALETTE_INFO_0_CHS NULL
++#define FCEUMM_PALETTE_INFO_0_CHS "从预生成的色板中选择，或使用文件中的自定义 64x3 色板，或原始格式（需使用 nes-decoder 着色器）。"
+ #define OPTION_VAL_DEFAULT_CHS "默认"
+-#define OPTION_VAL_ASQREALC_CHS NULL
+-#define OPTION_VAL_NINTENDO_VC_CHS NULL
+-#define OPTION_VAL_RGB_CHS NULL
+-#define OPTION_VAL_YUV_V3_CHS NULL
+-#define OPTION_VAL_UNSATURATED_FINAL_CHS NULL
+-#define OPTION_VAL_SONY_CXA2025AS_US_CHS NULL
+-#define OPTION_VAL_BMF_FINAL2_CHS NULL
+-#define OPTION_VAL_BMF_FINAL3_CHS NULL
+-#define OPTION_VAL_SMOOTH_FBX_CHS NULL
+-#define OPTION_VAL_COMPOSITE_DIRECT_FBX_CHS NULL
+-#define OPTION_VAL_PVM_STYLE_D93_FBX_CHS NULL
+-#define OPTION_VAL_NTSC_HARDWARE_FBX_CHS NULL
+-#define OPTION_VAL_NES_CLASSIC_FBX_FS_CHS NULL
+-#define OPTION_VAL_NESCAP_CHS NULL
+-#define OPTION_VAL_WAVEBEAM_CHS NULL
+-#define OPTION_VAL_DIGITAL_PRIME_FBX_CHS NULL
+-#define OPTION_VAL_MAGNUM_FBX_CHS NULL
+-#define OPTION_VAL_SMOOTH_V2_FBX_CHS NULL
+-#define OPTION_VAL_NES_CLASSIC_FBX_CHS NULL
+-#define OPTION_VAL_RAW_CHS NULL
++#define OPTION_VAL_ASQREALC_CHS "AspiringSquire's Real"
++#define OPTION_VAL_NINTENDO_VC_CHS "Nintendo VC"
++#define OPTION_VAL_RGB_CHS "Nintendo RGB PPU"
++#define OPTION_VAL_YUV_V3_CHS "FBX's YUV-V3"
++#define OPTION_VAL_UNSATURATED_FINAL_CHS "FBX's Unsaturated-Final"
++#define OPTION_VAL_SONY_CXA2025AS_US_CHS "Sony CXA2025AS US"
++#define OPTION_VAL_BMF_FINAL2_CHS "BMF's Final 2"
++#define OPTION_VAL_BMF_FINAL3_CHS "BMF's Final 3"
++#define OPTION_VAL_SMOOTH_FBX_CHS "FBX's Smooth"
++#define OPTION_VAL_COMPOSITE_DIRECT_FBX_CHS "FBX's Composite Direct"
++#define OPTION_VAL_PVM_STYLE_D93_FBX_CHS "FBX's PVM Style D93"
++#define OPTION_VAL_NTSC_HARDWARE_FBX_CHS "FBX's NTSC Hardware"
++#define OPTION_VAL_NES_CLASSIC_FBX_FS_CHS "FBX's NES Classic（修正版）"
++#define OPTION_VAL_NESCAP_CHS "RGBSource's NESCAP"
++#define OPTION_VAL_WAVEBEAM_CHS "nakedarthur's Wavebeam"
++#define OPTION_VAL_DIGITAL_PRIME_FBX_CHS "FBX's Digital Prime"
++#define OPTION_VAL_MAGNUM_FBX_CHS "FBX's Magnum"
++#define OPTION_VAL_SMOOTH_V2_FBX_CHS "FBX's Smooth V2"
++#define OPTION_VAL_NES_CLASSIC_FBX_CHS "FBX's NES Classic"
++#define OPTION_VAL_RAW_CHS "原始"
+ #define OPTION_VAL_CUSTOM_CHS "自定义"
+-#define FCEUMM_NTSC_FILTER_LABEL_CHS NULL
+-#define FCEUMM_NTSC_FILTER_INFO_0_CHS NULL
++#define FCEUMM_OVERSCAN_H_LEFT_LABEL_CHS "裁剪左侧过扫描"
++#define FCEUMM_OVERSCAN_H_LEFT_INFO_0_CHS "移除屏幕左侧的像素，模拟标准 CRT 电视上的过扫描效果。"
++#define FCEUMM_OVERSCAN_H_RIGHT_LABEL_CHS "裁剪右侧过扫描"
++#define FCEUMM_OVERSCAN_H_RIGHT_INFO_0_CHS "移除屏幕右侧的像素，模拟标准 CRT 电视上的过扫描效果。"
++#define FCEUMM_OVERSCAN_V_TOP_LABEL_CHS "裁剪顶部过扫描"
++#define FCEUMM_OVERSCAN_V_TOP_INFO_0_CHS "移除屏幕顶部的像素，模拟标准 CRT 电视上的过扫描效果。"
++#define FCEUMM_OVERSCAN_V_BOTTOM_LABEL_CHS "裁剪底部过扫描"
++#define FCEUMM_OVERSCAN_V_BOTTOM_INFO_0_CHS "移除屏幕底部的像素，模拟标准 CRT 电视上的过扫描效果。"
++#define FCEUMM_HDPACKS_LABEL_CHS "HD 纹理包（需重启）"
++#define FCEUMM_HDPACKS_INFO_0_CHS "从「<系统目录>/HdPacks/<ROM 名称>/hires.txt」加载 Mesen 格式的 HD 纹理包。用高分辨率素材（PNG、DDS 或 WebP）替换图块/精灵，并启用纹理包的自定义背景和 OGG/WAV 音乐及音效。需要前端支持 XRGB8888 输出。"
++#define FCEUMM_NTSC_FILTER_LABEL_CHS "NTSC 滤镜"
++#define FCEUMM_NTSC_FILTER_INFO_0_CHS "使用 Blargg 的 NTSC 滤镜来模拟 RF、合成、S-视频和 RGB 线缆信号。"
+ #define OPTION_VAL_COMPOSITE_CHS "合成"
+ #define OPTION_VAL_SVIDEO_CHS "S-视频"
+-#define OPTION_VAL_RGB_O9_CHS NULL
++#define OPTION_VAL_RGB_O9_CHS "RGB"
+ #define OPTION_VAL_MONOCHROME_CHS "黑白"
+-#define FCEUMM_SNDQUALITY_LABEL_CHS NULL
+-#define FCEUMM_SNDQUALITY_INFO_0_CHS NULL
++#define FCEUMM_SNDRATE_HINT_LABEL_CHS "音频采样率（提示）"
++#define FCEUMM_SNDRATE_HINT_INFO_0_CHS "NES 没有基于采样的音频硬件；声音是实时合成的，因此没有固定的输出采样率。选择核心生成音频时使用的采样率。更高的采样率可降低延迟，并减少前端重采样造成的混叠和低通「涂抹」效果，但会略微增加性能开销。「自动」会选择与前端目标输出采样率最接近的支持采样率。"
++#define OPTION_VAL_AUTO_CHS "自动"
++#define FCEUMM_SNDQUALITY_LABEL_CHS "音质"
++#define FCEUMM_SNDQUALITY_INFO_0_CHS "启用更高的音质。会增加性能需求。"
+ #define OPTION_VAL_LOW_CHS "低"
+ #define OPTION_VAL_HIGH_CHS "高"
+-#define OPTION_VAL_VERY_HIGH_CHS NULL
+-#define FCEUMM_SNDLOWPASS_LABEL_CHS NULL
+-#define FCEUMM_SNDLOWPASS_INFO_0_CHS NULL
+-#define FCEUMM_SNDSTEREODELAY_LABEL_CHS NULL
+-#define FCEUMM_SNDSTEREODELAY_INFO_0_CHS NULL
+-#define OPTION_VAL_01_MS_DELAY_CHS NULL
+-#define OPTION_VAL_02_MS_DELAY_CHS NULL
+-#define OPTION_VAL_03_MS_DELAY_CHS NULL
+-#define OPTION_VAL_04_MS_DELAY_CHS NULL
+-#define OPTION_VAL_05_MS_DELAY_CHS NULL
+-#define OPTION_VAL_06_MS_DELAY_CHS NULL
+-#define OPTION_VAL_07_MS_DELAY_CHS NULL
+-#define OPTION_VAL_08_MS_DELAY_CHS NULL
+-#define OPTION_VAL_09_MS_DELAY_CHS NULL
+-#define OPTION_VAL_10_MS_DELAY_CHS NULL
+-#define OPTION_VAL_11_MS_DELAY_CHS NULL
+-#define OPTION_VAL_12_MS_DELAY_CHS NULL
+-#define OPTION_VAL_13_MS_DELAY_CHS NULL
+-#define OPTION_VAL_14_MS_DELAY_CHS NULL
+-#define OPTION_VAL_15_MS_DELAY_CHS NULL
+-#define OPTION_VAL_16_MS_DELAY_CHS NULL
+-#define OPTION_VAL_17_MS_DELAY_CHS NULL
+-#define OPTION_VAL_18_MS_DELAY_CHS NULL
+-#define OPTION_VAL_19_MS_DELAY_CHS NULL
+-#define OPTION_VAL_20_MS_DELAY_CHS NULL
+-#define OPTION_VAL_21_MS_DELAY_CHS NULL
+-#define OPTION_VAL_22_MS_DELAY_CHS NULL
+-#define OPTION_VAL_23_MS_DELAY_CHS NULL
+-#define OPTION_VAL_24_MS_DELAY_CHS NULL
+-#define OPTION_VAL_25_MS_DELAY_CHS NULL
+-#define OPTION_VAL_26_MS_DELAY_CHS NULL
+-#define OPTION_VAL_27_MS_DELAY_CHS NULL
+-#define OPTION_VAL_28_MS_DELAY_CHS NULL
+-#define OPTION_VAL_29_MS_DELAY_CHS NULL
+-#define OPTION_VAL_30_MS_DELAY_CHS NULL
+-#define OPTION_VAL_31_MS_DELAY_CHS NULL
+-#define OPTION_VAL_32_MS_DELAY_CHS NULL
+-#define FCEUMM_SWAPDUTY_LABEL_CHS NULL
+-#define FCEUMM_SWAPDUTY_LABEL_CAT_CHS NULL
+-#define FCEUMM_SWAPDUTY_INFO_0_CHS NULL
++#define OPTION_VAL_VERY_HIGH_CHS "极高"
++#define FCEUMM_SNDLOWPASS_LABEL_CHS "音频 RF 滤镜"
++#define FCEUMM_SNDLOWPASS_INFO_0_CHS "应用低通音频滤镜，模拟 NES 通过 RF 调制器连接电视时的沉闷音效。"
++#define FCEUMM_REMOVETRIANGLENOISE_LABEL_CHS "去除三角波噪声"
++#define FCEUMM_REMOVETRIANGLENOISE_INFO_0_CHS "去除三角波声道在频率低于人耳可听范围时产生的高频噪声。"
++#define FCEUMM_REDUCEDMCPOPPING_LABEL_CHS "减少 DMC 爆音"
++#define FCEUMM_REDUCEDMCPOPPING_INFO_0_CHS "对 DMC DAC 寄存器（$4011）的直接写入进行平滑处理，仅将 DAC 向新值移动一半距离。减少游戏（如恶魔城 II：西蒙的追求等）脉冲 DAC 进行手动样本播放时产生的可听咔嗒声。正常的 DPCM 比特流样本播放不受影响。"
++#define FCEUMM_SNDSTEREODELAY_LABEL_CHS "立体声效果"
++#define FCEUMM_SNDSTEREODELAY_INFO_0_CHS "在将 NES 输出的单声道信号上混时，通过延迟右声道来实现模拟立体声效果。"
++#define OPTION_VAL_01_MS_DELAY_CHS "1 毫秒延迟"
++#define OPTION_VAL_02_MS_DELAY_CHS "2 毫秒延迟"
++#define OPTION_VAL_03_MS_DELAY_CHS "3 毫秒延迟"
++#define OPTION_VAL_04_MS_DELAY_CHS "4 毫秒延迟"
++#define OPTION_VAL_05_MS_DELAY_CHS "5 毫秒延迟"
++#define OPTION_VAL_06_MS_DELAY_CHS "6 毫秒延迟"
++#define OPTION_VAL_07_MS_DELAY_CHS "7 毫秒延迟"
++#define OPTION_VAL_08_MS_DELAY_CHS "8 毫秒延迟"
++#define OPTION_VAL_09_MS_DELAY_CHS "9 毫秒延迟"
++#define OPTION_VAL_10_MS_DELAY_CHS "10 毫秒延迟"
++#define OPTION_VAL_11_MS_DELAY_CHS "11 毫秒延迟"
++#define OPTION_VAL_12_MS_DELAY_CHS "12 毫秒延迟"
++#define OPTION_VAL_13_MS_DELAY_CHS "13 毫秒延迟"
++#define OPTION_VAL_14_MS_DELAY_CHS "14 毫秒延迟"
++#define OPTION_VAL_15_MS_DELAY_CHS "15 毫秒延迟"
++#define OPTION_VAL_16_MS_DELAY_CHS "16 毫秒延迟"
++#define OPTION_VAL_17_MS_DELAY_CHS "17 毫秒延迟"
++#define OPTION_VAL_18_MS_DELAY_CHS "18 毫秒延迟"
++#define OPTION_VAL_19_MS_DELAY_CHS "19 毫秒延迟"
++#define OPTION_VAL_20_MS_DELAY_CHS "20 毫秒延迟"
++#define OPTION_VAL_21_MS_DELAY_CHS "21 毫秒延迟"
++#define OPTION_VAL_22_MS_DELAY_CHS "22 毫秒延迟"
++#define OPTION_VAL_23_MS_DELAY_CHS "23 毫秒延迟"
++#define OPTION_VAL_24_MS_DELAY_CHS "24 毫秒延迟"
++#define OPTION_VAL_25_MS_DELAY_CHS "25 毫秒延迟"
++#define OPTION_VAL_26_MS_DELAY_CHS "26 毫秒延迟"
++#define OPTION_VAL_27_MS_DELAY_CHS "27 毫秒延迟"
++#define OPTION_VAL_28_MS_DELAY_CHS "28 毫秒延迟"
++#define OPTION_VAL_29_MS_DELAY_CHS "29 毫秒延迟"
++#define OPTION_VAL_30_MS_DELAY_CHS "30 毫秒延迟"
++#define OPTION_VAL_31_MS_DELAY_CHS "31 毫秒延迟"
++#define OPTION_VAL_32_MS_DELAY_CHS "32 毫秒延迟"
++#define FCEUMM_SWAPDUTY_LABEL_CHS "交换音频占空比"
++#define FCEUMM_SWAPDUTY_LABEL_CAT_CHS "交换占空比"
++#define FCEUMM_SWAPDUTY_INFO_0_CHS "模拟仿制 FC 上脉冲波声道占空比位反转后的音效。"
+ #define FCEUMM_SNDVOLUME_LABEL_CHS "主音量"
+-#define FCEUMM_SNDVOLUME_INFO_0_CHS NULL
+-#define OPTION_VAL_0_CHS NULL
+-#define OPTION_VAL_1_CHS NULL
+-#define OPTION_VAL_2_CHS NULL
+-#define OPTION_VAL_3_CHS NULL
+-#define OPTION_VAL_4_CHS NULL
+-#define OPTION_VAL_5_CHS NULL
+-#define OPTION_VAL_6_CHS NULL
+-#define OPTION_VAL_7_CHS NULL
+-#define OPTION_VAL_8_CHS NULL
+-#define OPTION_VAL_9_CHS NULL
+-#define OPTION_VAL_10_CHS NULL
+-#define FCEUMM_APU_1_LABEL_CHS NULL
+-#define FCEUMM_APU_1_LABEL_CAT_CHS NULL
+-#define FCEUMM_APU_1_INFO_0_CHS NULL
+-#define FCEUMM_APU_2_LABEL_CHS NULL
+-#define FCEUMM_APU_2_LABEL_CAT_CHS NULL
+-#define FCEUMM_APU_2_INFO_0_CHS NULL
+-#define FCEUMM_APU_3_LABEL_CHS NULL
+-#define FCEUMM_APU_3_LABEL_CAT_CHS NULL
+-#define FCEUMM_APU_3_INFO_0_CHS NULL
+-#define FCEUMM_APU_4_LABEL_CHS NULL
+-#define FCEUMM_APU_4_LABEL_CAT_CHS NULL
+-#define FCEUMM_APU_4_INFO_0_CHS NULL
+-#define FCEUMM_APU_5_LABEL_CHS NULL
+-#define FCEUMM_APU_5_LABEL_CAT_CHS NULL
+-#define FCEUMM_APU_5_INFO_0_CHS NULL
+-#define FCEUMM_TURBO_ENABLE_LABEL_CHS NULL
+-#define FCEUMM_TURBO_ENABLE_INFO_0_CHS NULL
++#define FCEUMM_SNDVOLUME_INFO_0_CHS "更改主音量大小。"
++#define OPTION_VAL_0_CHS "0%"
++#define OPTION_VAL_1_CHS "10%"
++#define OPTION_VAL_2_CHS "20%"
++#define OPTION_VAL_3_CHS "30%"
++#define OPTION_VAL_4_CHS "40%"
++#define OPTION_VAL_5_CHS "50%"
++#define OPTION_VAL_6_CHS "60%"
++#define OPTION_VAL_7_CHS "70%"
++#define OPTION_VAL_8_CHS "80%"
++#define OPTION_VAL_9_CHS "90%"
++#define OPTION_VAL_10_CHS "100%"
++#define FCEUMM_APU_1_LABEL_CHS "音频声道 1（方波 1）"
++#define FCEUMM_APU_1_LABEL_CAT_CHS "声道 1（方波 1）"
++#define FCEUMM_APU_1_INFO_0_CHS "启用或禁用脉冲波发生器 1 的音频输出。"
++#define FCEUMM_APU_2_LABEL_CHS "音频声道 2（方波 2）"
++#define FCEUMM_APU_2_LABEL_CAT_CHS "声道 2（方波 2）"
++#define FCEUMM_APU_2_INFO_0_CHS "启用或禁用脉冲波发生器 2 的音频输出。"
++#define FCEUMM_APU_3_LABEL_CHS "音频声道 3（三角波）"
++#define FCEUMM_APU_3_LABEL_CAT_CHS "声道 3（三角波）"
++#define FCEUMM_APU_3_INFO_0_CHS "启用或禁用三角波发生器的音频输出。"
++#define FCEUMM_APU_4_LABEL_CHS "音频声道 4（噪声）"
++#define FCEUMM_APU_4_LABEL_CAT_CHS "声道 4（噪声）"
++#define FCEUMM_APU_4_INFO_0_CHS "启用或禁用噪声发生器的音频输出。"
++#define FCEUMM_APU_5_LABEL_CHS "音频声道 5（PCM）"
++#define FCEUMM_APU_5_LABEL_CAT_CHS "声道 5（PCM）"
++#define FCEUMM_APU_5_INFO_0_CHS "启用或禁用增量调制声道的音频输出。"
++#define FCEUMM_APU_FDS_LABEL_CHS "FDS 音频"
++#define FCEUMM_APU_FDS_LABEL_CAT_CHS "FDS 音频"
++#define FCEUMM_APU_FDS_INFO_0_CHS "启用或禁用 Famicom Disk System 扩展音频的音频输出。"
++#define FCEUMM_APU_S5B_LABEL_CHS "Sunsoft 5B 音频"
++#define FCEUMM_APU_S5B_LABEL_CAT_CHS "Sunsoft 5B"
++#define FCEUMM_APU_S5B_INFO_0_CHS "启用或禁用 Sunsoft 5B 扩展芯片的音频输出。"
++#define FCEUMM_APU_N163_LABEL_CHS "Namco 163 音频"
++#define FCEUMM_APU_N163_LABEL_CAT_CHS "Namco 163"
++#define FCEUMM_APU_N163_INFO_0_CHS "启用或禁用 Namco 163 扩展芯片的音频输出。"
++#define FCEUMM_APU_VRC6_LABEL_CHS "VRC6 音频"
++#define FCEUMM_APU_VRC6_LABEL_CAT_CHS "VRC6"
++#define FCEUMM_APU_VRC6_INFO_0_CHS "启用或禁用 VRC6 扩展芯片的音频输出。"
++#define FCEUMM_APU_VRC7_LABEL_CHS "VRC7 音频"
++#define FCEUMM_APU_VRC7_LABEL_CAT_CHS "VRC7"
++#define FCEUMM_APU_VRC7_INFO_0_CHS "启用或禁用 VRC7 扩展芯片的音频输出。"
++#define FCEUMM_APU_MMC5_LABEL_CHS "MMC5 音频"
++#define FCEUMM_APU_MMC5_LABEL_CAT_CHS "MMC5"
++#define FCEUMM_APU_MMC5_INFO_0_CHS "启用或禁用 MMC5 扩展芯片的音频输出。"
++#define FCEUMM_TURBO_ENABLE_LABEL_CHS "连发开关"
++#define FCEUMM_TURBO_ENABLE_INFO_0_CHS "启用或禁用连发按键。"
+ #define OPTION_VAL_NONE_CHS "无"
+ #define OPTION_VAL_PLAYER_1_CHS "玩家甲"
+ #define OPTION_VAL_PLAYER_2_CHS "玩家乙"
+ #define OPTION_VAL_BOTH_CHS "全部"
+-#define FCEUMM_TURBO_DELAY_LABEL_CHS NULL
+-#define FCEUMM_TURBO_DELAY_INFO_0_CHS NULL
+-#define FCEUMM_ZAPPER_MODE_LABEL_CHS NULL
+-#define FCEUMM_ZAPPER_MODE_INFO_0_CHS NULL
+-#define OPTION_VAL_CLIGHTGUN_CHS NULL
+-#define OPTION_VAL_STLIGHTGUN_CHS NULL
+-#define OPTION_VAL_TOUCHSCREEN_CHS NULL
++#define FCEUMM_TURBO_DELAY_LABEL_CHS "连发延迟（帧数）"
++#define FCEUMM_TURBO_DELAY_INFO_0_CHS "连发按键的重复速率，以帧为单位。"
++#define FCEUMM_ZAPPER_MODE_LABEL_CHS "光枪模式"
++#define FCEUMM_ZAPPER_MODE_INFO_0_CHS "选择光枪游戏使用的设备。"
++#define OPTION_VAL_CLIGHTGUN_CHS "十字准星光枪"
++#define OPTION_VAL_STLIGHTGUN_CHS "顺序目标光枪"
++#define OPTION_VAL_TOUCHSCREEN_CHS "触摸屏"
+ #define OPTION_VAL_MOUSE_CHS "鼠标"
+-#define FCEUMM_SHOW_CROSSHAIR_LABEL_CHS NULL
+-#define FCEUMM_SHOW_CROSSHAIR_INFO_0_CHS NULL
+-#define FCEUMM_ZAPPER_TOLERANCE_LABEL_CHS NULL
+-#define FCEUMM_ZAPPER_TOLERANCE_INFO_0_CHS NULL
+-#define FCEUMM_ZAPPER_TRIGGER_LABEL_CHS NULL
+-#define FCEUMM_ZAPPER_TRIGGER_INFO_0_CHS NULL
+-#define FCEUMM_ZAPPER_SENSOR_LABEL_CHS NULL
+-#define FCEUMM_ZAPPER_SENSOR_INFO_0_CHS NULL
+-#define FCEUMM_UP_DOWN_ALLOWED_LABEL_CHS NULL
+-#define FCEUMM_UP_DOWN_ALLOWED_INFO_0_CHS NULL
+-#define FCEUMM_NOSPRITELIMIT_LABEL_CHS NULL
+-#define FCEUMM_NOSPRITELIMIT_INFO_0_CHS NULL
+-#define FCEUMM_OVERCLOCKING_LABEL_CHS NULL
+-#define FCEUMM_OVERCLOCKING_INFO_0_CHS NULL
+-#define OPTION_VAL_2X_POSTRENDER_CHS NULL
+-#define OPTION_VAL_2X_VBLANK_CHS NULL
+-#define FCEUMM_RAMSTATE_LABEL_CHS NULL
+-#define FCEUMM_RAMSTATE_INFO_0_CHS NULL
+-#define OPTION_VAL_FILL_FF_CHS NULL
+-#define OPTION_VAL_FILL_00_CHS NULL
++#define FCEUMM_ARKANOID_MODE_LABEL_CHS "打砖块模式"
++#define FCEUMM_ARKANOID_MODE_INFO_0_CHS "选择打砖块游戏使用的设备。"
++#define FCEUMM_MOUSE_SENSITIVITY_LABEL_CHS "鼠标灵敏度"
++#define FCEUMM_MOUSE_SENSITIVITY_INFO_0_CHS "设置鼠标的灵敏度。"
++#define FCEUMM_SHOW_CROSSHAIR_LABEL_CHS "显示光枪准星"
++#define FCEUMM_SHOW_CROSSHAIR_INFO_0_CHS "使用光枪时显示或隐藏屏幕准星。"
++#define FCEUMM_ZAPPER_TOLERANCE_LABEL_CHS "光枪容差"
++#define FCEUMM_ZAPPER_TOLERANCE_INFO_0_CHS "设置目标区域的容差像素数。"
++#define FCEUMM_ZAPPER_TRIGGER_LABEL_CHS "反转光枪扳机信号"
++#define FCEUMM_ZAPPER_TRIGGER_INFO_0_CHS "使用光枪时反转扳机逻辑。禁用后更接近原始硬件行为。"
++#define FCEUMM_ZAPPER_SENSOR_LABEL_CHS "反转光枪传感器信号"
++#define FCEUMM_ZAPPER_SENSOR_INFO_0_CHS "使用光枪时反转传感器逻辑（仅限顺序目标光枪模式）。禁用后更接近原始 NES/FC 硬件行为。"
++#define FCEUMM_UP_DOWN_ALLOWED_LABEL_CHS "允许反向操作"
++#define FCEUMM_UP_DOWN_ALLOWED_INFO_0_CHS "允许同时按下上+下或左+右的组合键，在某些游戏中可产生不同效果。"
++#define FCEUMM_NOSPRITELIMIT_LABEL_CHS "移除精灵限制"
++#define FCEUMM_NOSPRITELIMIT_INFO_0_CHS "移除每条扫描线 8 个精灵的硬件限制。可减少精灵闪烁，但某些游戏会因此出现画面异常。"
++#define FCEUMM_OVERCLOCKING_LABEL_CHS "超频"
++#define FCEUMM_OVERCLOCKING_INFO_0_CHS "启用或禁用超频，可减少某些游戏中的卡顿。Postrender 方法兼容性更好，VBlank 方法对魂斗罗力量等游戏更有效。"
++#define OPTION_VAL_2X_POSTRENDER_CHS "2 倍 Postrender"
++#define OPTION_VAL_2X_VBLANK_CHS "2 倍 VBlank"
++#define FCEUMM_RAMSTATE_LABEL_CHS "RAM 上电填充（需重启）"
++#define FCEUMM_RAMSTATE_INFO_0_CHS "开机时的 RAM 填充值。某些游戏依赖初始 RAM 值进行随机数生成。"
++#define OPTION_VAL_FILL_FF_CHS "填充 $FF"
++#define OPTION_VAL_FILL_00_CHS "填充 $00"
+ #define OPTION_VAL_RANDOM_CHS "随机"
+ 
+ struct retro_core_option_v2_category option_cats_chs[] = {
+@@ -2646,6 +2685,78 @@ struct retro_core_option_v2_definition option_defs_chs[] = {
+       "enabled",
+    },
+ #endif /* overscan options */
++   {
++      "fceumm_overscan_h_left",
++      FCEUMM_OVERSCAN_H_LEFT_LABEL_CHS,
++      NULL,
++      FCEUMM_OVERSCAN_H_LEFT_INFO_0_CHS,
++      NULL,
++      "video",
++      {
++         { "0", NULL },
++         { "4",  NULL },
++         { "8",  NULL },
++         { "12",  NULL },
++         { "16",  NULL },
++         { NULL, NULL },
++      },
++      "0",
++   },
++   {
++      "fceumm_overscan_h_right",
++      FCEUMM_OVERSCAN_H_RIGHT_LABEL_CHS,
++      NULL,
++      FCEUMM_OVERSCAN_H_RIGHT_INFO_0_CHS,
++      NULL,
++      "video",
++      {
++         { "0", NULL },
++         { "4",  NULL },
++         { "8",  NULL },
++         { "12",  NULL },
++         { "16",  NULL },
++         { NULL, NULL },
++      },
++      "0",
++   },
++   {
++      "fceumm_overscan_v_top",
++      FCEUMM_OVERSCAN_V_TOP_LABEL_CHS,
++      NULL,
++      FCEUMM_OVERSCAN_V_TOP_INFO_0_CHS,
++      NULL,
++      "video",
++      {
++         { "0", NULL },
++         { "4",  NULL },
++         { "8",  NULL },
++         { "12",  NULL },
++         { "16",  NULL },
++         { "20",  NULL },
++         { "24",  NULL },
++         { NULL, NULL },
++      },
++      "8",
++   },
++   {
++      "fceumm_overscan_v_bottom",
++      FCEUMM_OVERSCAN_V_BOTTOM_LABEL_CHS,
++      NULL,
++      FCEUMM_OVERSCAN_V_BOTTOM_INFO_0_CHS,
++      NULL,
++      "video",
++      {
++         { "0", NULL },
++         { "4",  NULL },
++         { "8",  NULL },
++         { "12",  NULL },
++         { "16",  NULL },
++         { "20",  NULL },
++         { "24",  NULL },
++         { NULL, NULL },
++      },
++      "8",
++   },
+    {
+       "fceumm_palette",
+       FCEUMM_PALETTE_LABEL_CHS,
+@@ -2700,6 +2811,37 @@ struct retro_core_option_v2_definition option_defs_chs[] = {
+       "disabled"
+    },
+ #endif
++   {
++      "fceumm_hdpacks",
++      FCEUMM_HDPACKS_LABEL_CHS,
++      NULL,
++      FCEUMM_HDPACKS_INFO_0_CHS,
++      NULL,
++      "video",
++      {
++         { "disabled", NULL },
++         { "enabled",  NULL },
++         { NULL, NULL },
++      },
++      "disabled",
++   },
++   {
++      "fceumm_sndrate_hint",
++      FCEUMM_SNDRATE_HINT_LABEL_CHS,
++      NULL,
++      FCEUMM_SNDRATE_HINT_INFO_0_CHS,
++      NULL,
++      "audio",
++      {
++         { "auto",  OPTION_VAL_AUTO_CHS },
++         { "22050", "22050 Hz" },
++         { "44100", "44100 Hz" },
++         { "48000", "48000 Hz" },
++         { "96000", "96000 Hz" },
++         { NULL, NULL },
++      },
++      "auto",
++   },
+    {
+       "fceumm_sndquality",
+       FCEUMM_SNDQUALITY_LABEL_CHS,
+@@ -2729,6 +2871,34 @@ struct retro_core_option_v2_definition option_defs_chs[] = {
+       },
+       "disabled",
+    },
++   {
++      "fceumm_removetrianglenoise",
++      FCEUMM_REMOVETRIANGLENOISE_LABEL_CHS,
++      NULL,
++      FCEUMM_REMOVETRIANGLENOISE_INFO_0_CHS,
++      NULL,
++      "audio",
++      {
++         { "disabled", NULL },
++         { "enabled",  NULL },
++         { NULL, NULL },
++      },
++      "disabled",
++   },
++   {
++      "fceumm_reducedmcpopping",
++      FCEUMM_REDUCEDMCPOPPING_LABEL_CHS,
++      NULL,
++      FCEUMM_REDUCEDMCPOPPING_INFO_0_CHS,
++      NULL,
++      "audio",
++      {
++         { "disabled", NULL },
++         { "enabled",  NULL },
++         { NULL, NULL },
++      },
++      "disabled",
++   },
+    {
+       "fceumm_sndstereodelay",
+       FCEUMM_SNDSTEREODELAY_LABEL_CHS,
+@@ -2881,6 +3051,90 @@ struct retro_core_option_v2_definition option_defs_chs[] = {
+       },
+       "enabled",
+    },
++   {
++      "fceumm_apu_fds",
++      FCEUMM_APU_FDS_LABEL_CHS,
++      FCEUMM_APU_FDS_LABEL_CAT_CHS,
++      FCEUMM_APU_FDS_INFO_0_CHS,
++      NULL,
++      "audio",
++      {
++         { "enabled",  NULL },
++         { "disabled", NULL },
++         { NULL, NULL },
++      },
++      "enabled",
++   },
++   {
++      "fceumm_apu_s5b",
++      FCEUMM_APU_S5B_LABEL_CHS,
++      FCEUMM_APU_S5B_LABEL_CAT_CHS,
++      FCEUMM_APU_S5B_INFO_0_CHS,
++      NULL,
++      "audio",
++      {
++         { "enabled",  NULL },
++         { "disabled", NULL },
++         { NULL, NULL },
++      },
++      "enabled",
++   },
++   {
++      "fceumm_apu_n163",
++      FCEUMM_APU_N163_LABEL_CHS,
++      FCEUMM_APU_N163_LABEL_CAT_CHS,
++      FCEUMM_APU_N163_INFO_0_CHS,
++      NULL,
++      "audio",
++      {
++         { "enabled",  NULL },
++         { "disabled", NULL },
++         { NULL, NULL },
++      },
++      "enabled",
++   },
++   {
++      "fceumm_apu_vrc6",
++      FCEUMM_APU_VRC6_LABEL_CHS,
++      FCEUMM_APU_VRC6_LABEL_CAT_CHS,
++      FCEUMM_APU_VRC6_INFO_0_CHS,
++      NULL,
++      "audio",
++      {
++         { "enabled",  NULL },
++         { "disabled", NULL },
++         { NULL, NULL },
++      },
++      "enabled",
++   },
++   {
++      "fceumm_apu_vrc7",
++      FCEUMM_APU_VRC7_LABEL_CHS,
++      FCEUMM_APU_VRC7_LABEL_CAT_CHS,
++      FCEUMM_APU_VRC7_INFO_0_CHS,
++      NULL,
++      "audio",
++      {
++         { "enabled",  NULL },
++         { "disabled", NULL },
++         { NULL, NULL },
++      },
++      "enabled",
++   },
++   {
++      "fceumm_apu_mmc5",
++      FCEUMM_APU_MMC5_LABEL_CHS,
++      FCEUMM_APU_MMC5_LABEL_CAT_CHS,
++      FCEUMM_APU_MMC5_INFO_0_CHS,
++      NULL,
++      "audio",
++      {
++         { "enabled",  NULL },
++         { "disabled", NULL },
++         { NULL, NULL },
++      },
++      "enabled",
++   },
+    {
+       "fceumm_turbo_enable",
+       FCEUMM_TURBO_ENABLE_LABEL_CHS,
+@@ -2933,6 +3187,37 @@ struct retro_core_option_v2_definition option_defs_chs[] = {
+       },
+       "clightgun",
+    },
++   {
++      "fceumm_arkanoid_mode",
++      FCEUMM_ARKANOID_MODE_LABEL_CHS,
++      NULL,
++      FCEUMM_ARKANOID_MODE_INFO_0_CHS,
++      NULL,
++      "input",
++      {
++         { "paddle", OPTION_VAL_MOUSE_CHS },
++         { "mouse",  OPTION_VAL_MOUSE_CHS },
++         { NULL, NULL },
++      },
++      "paddle",
++   },
++   {
++      "fceumm_mouse_sensitivity",
++      FCEUMM_MOUSE_SENSITIVITY_LABEL_CHS,
++      NULL,
++      FCEUMM_MOUSE_SENSITIVITY_INFO_0_CHS,
++      NULL,
++      "input",
++      {
++         { "1",  NULL },
++         { "2",  NULL },
++         { "3",  NULL },
++         { "4",  NULL },
++         { "5",  NULL },
++         { NULL, NULL },
++      },
++      "3",
++   },
+    {
+       "fceumm_show_crosshair",
+       FCEUMM_SHOW_CROSSHAIR_LABEL_CHS,
