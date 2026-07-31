@@ -39,7 +39,7 @@ index 24e5dce..a81b2a6 100644
 +	CFLAGS += -mcpu=cortex-a7 -mtune=cortex-a7
 +	CFLAGS += -mfpu=neon-vfpv4 -mfloat-abi=hard
 +	CFLAGS += -ftree-vectorize -ftree-loop-vectorize -ftree-loop-distribute-patterns
-+	CFLAGS += -funsafe-math-optimizations -fno-trapping-math -ffinite-math-only
++	CFLAGS += -funsafe-math-optimizations -fno-trapping-math -ffinite-math-only -fno-signed-zeros -fassociative-math -freciprocal-math
 +	CFLAGS += -fipa-pta -fno-signaling-nans -fno-math-errno
 +	CFLAGS += -fmerge-all-constants
 +	CXXFLAGS += $(CFLAGS)

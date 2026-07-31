@@ -58,7 +58,7 @@ index 3e18f65..c4319e0 100644
 +	PLATFORM_DEFINES += -mcpu=cortex-a7 -mtune=cortex-a7
 +	PLATFORM_DEFINES += -mfpu=neon-vfpv4 -mfloat-abi=hard
 +	PLATFORM_DEFINES += -ftree-vectorize -ftree-loop-vectorize -ftree-loop-distribute-patterns
-+	PLATFORM_DEFINES += -funsafe-math-optimizations -fno-trapping-math -ffinite-math-only
++	PLATFORM_DEFINES += -funsafe-math-optimizations -fno-trapping-math -ffinite-math-only -fno-signed-zeros -fassociative-math -freciprocal-math
 +	PLATFORM_DEFINES += -fipa-pta -fno-signaling-nans -fno-math-errno
 +	PLATFORM_DEFINES += -fmerge-all-constants -fmodulo-sched -fmodulo-sched-allow-regmoves
 +	PLATFORM_DEFINES += -DARM -DUSE_NEON

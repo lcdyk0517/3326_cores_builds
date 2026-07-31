@@ -1,0 +1,401 @@
+diff --git a/Makefile.libretro b/Makefile.libretro
+index 9455929..d28601f 100644
+--- a/Makefile.libretro
++++ b/Makefile.libretro
+@@ -393,6 +393,45 @@ TARGET := $(TARGET_NAME)_libretro.so
+ 	USE_DYNAREC = 1
+ #########################################
+ 
++# RK3326 (Cortex-A35, aarch64)
++else ifeq ($(platform), rk3326)
++	TARGET := $(TARGET_NAME)_libretro.so
++	fpic := -fPIC
++	SHARED := -shared -Wl,--version-script=libretro/link.T -Wl,--no-undefined
++	RK3326_SDK ?= ../rk3326-sdk/gcc-aarch64
++	CC = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-gcc
++	CXX = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-g++
++	AR = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-ar
++	CFLAGS += -O3 -fomit-frame-pointer -ffast-math
++	CFLAGS += -mcpu=cortex-a35 -mtune=cortex-a35
++	CFLAGS += -ftree-vectorize -ftree-loop-vectorize
++	CFLAGS += -fipa-pta -fno-signaling-nans -fno-math-errno
++	CFLAGS += -fmerge-all-constants
++	CXXFLAGS += $(CFLAGS)
++	CPPFLAGS += $(CFLAGS)
++	ASFLAGS += $(CFLAGS)
++
++# RK3326 (Cortex-A7, armhf, 32-bit, NEON)
++else ifeq ($(platform), rk3326-armhf)
++	TARGET := $(TARGET_NAME)_libretro.so
++	fpic := -fPIC
++	SHARED := -shared -Wl,--version-script=libretro/link.T -Wl,--no-undefined
++	RK3326_SDK ?= ../rk3326-sdk/gcc-arm
++	CC = $(RK3326_SDK)/bin/arm-linux-gnueabihf-gcc
++	CXX = $(RK3326_SDK)/bin/arm-linux-gnueabihf-g++
++	AR = $(RK3326_SDK)/bin/arm-linux-gnueabihf-ar
++	CFLAGS += -O3 -fomit-frame-pointer -ffast-math
++	CFLAGS += -mcpu=cortex-a7 -mtune=cortex-a7
++	CFLAGS += -mfpu=neon-vfpv4 -mfloat-abi=hard
++	CFLAGS += -ftree-vectorize -ftree-loop-vectorize -ftree-loop-distribute-patterns
++	CFLAGS += -funsafe-math-optimizations -fno-trapping-math -ffinite-math-only -fno-signed-zeros -fassociative-math -freciprocal-math
++	CFLAGS += -fipa-pta -fno-signaling-nans -fno-math-errno
++	CFLAGS += -fmerge-all-constants
++	CXXFLAGS += $(CFLAGS)
++	CPPFLAGS += $(CFLAGS)
++	ASFLAGS += $(CFLAGS)
++	HAVE_NEON = 1
++
+ # Xbox 360
+ else ifeq ($(platform), xenon)
+ 	EXT=a
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+index 771e936..821fdde 100644
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -226,7 +226,7 @@ void linearFree(void* mem);
+ #define RETRO_DEVICE_LIGHTGUN_JUSTIFIER		RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_LIGHTGUN, 1)
+ #define RETRO_DEVICE_LIGHTGUN_JUSTIFIERS		RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_LIGHTGUN, 2)
+ 
+-#define CORE_VERSION	"1.52.4"
++#define CORE_VERSION	"ArkOS4Clone"
+ #define LIBRETRO_LIB_NAME "Snes9x 2010"
+ 
+ #define VIDEO_REFRESH_RATE_PAL  (PAL_MASTER_CLOCK / (SNES_CYCLES_PER_SCANLINE * SNES_MAX_PAL_VCOUNTER))
+diff --git a/libretro/libretro_core_options.h b/libretro/libretro_core_options.h
+index d445eae..3cd16ee 100644
+--- a/libretro/libretro_core_options.h
++++ b/libretro/libretro_core_options.h
+@@ -357,7 +357,7 @@ struct retro_core_options_v2 *options_intl[RETRO_LANGUAGE_LAST] = {
+    NULL,           /* RETRO_LANGUAGE_RUSSIAN */
+    NULL,           /* RETRO_LANGUAGE_KOREAN */
+    NULL,           /* RETRO_LANGUAGE_CHINESE_TRADITIONAL */
+-   NULL,           /* RETRO_LANGUAGE_CHINESE_SIMPLIFIED */
++   &options_chs,   /* RETRO_LANGUAGE_CHINESE_SIMPLIFIED */
+    NULL,           /* RETRO_LANGUAGE_ESPERANTO */
+    NULL,           /* RETRO_LANGUAGE_POLISH */
+    NULL,           /* RETRO_LANGUAGE_VIETNAMESE */
+diff --git a/libretro/libretro_core_options_intl.h b/libretro/libretro_core_options_intl.h
+index d2c50be..5e0a5d0 100644
+--- a/libretro/libretro_core_options_intl.h
++++ b/libretro/libretro_core_options_intl.h
+@@ -62,6 +62,311 @@ extern "C" {
+ 
+ /* RETRO_LANGUAGE_CHINESE_SIMPLIFIED */
+ 
++struct retro_core_option_v2_category option_cats_chs[] = {
++   {
++      "hacks",
++      "模拟修改",
++      "配置处理器超频和模拟精度参数，影响底层性能和兼容性。"
++   },
++   { NULL, NULL, NULL },
++};
++
++struct retro_core_option_v2_definition option_defs_chs[] = {
++   {
++      "snes9x_2010_region",
++      "主机区域（需重启）",
++      NULL,
++      "指定系统的来源区域。「PAL」为 50Hz，「NTSC」为 60Hz。选择错误的区域会导致游戏运行速度偏快或偏慢。",
++      NULL,
++      NULL,
++      {
++         { "auto", "自动" },
++         { "NTSC", NULL },
++         { "PAL",  NULL },
++         { NULL, NULL },
++      },
++      "auto"
++   },
++   {
++      "snes9x_2010_frameskip",
++      "跳帧",
++      NULL,
++      "跳过帧以避免音频缓冲区不足（爆音）。以视觉流畅度为代价提升性能。「自动」在前端建议时跳帧。「手动」使用「跳帧阈值 (%)」设置。",
++      NULL,
++      NULL,
++      {
++         { "disabled", "禁用" },
++         { "auto",     "自动" },
++         { "manual",   "手动" },
++         { NULL, NULL },
++      },
++      "disabled"
++   },
++   {
++      "snes9x_2010_frameskip_threshold",
++      "跳帧阈值 (%)",
++      NULL,
++      "当「跳帧」设为「手动」时，指定音频缓冲区占用率低于此百分比将触发跳帧。数值越高越能减少爆音，但帧率下降更频繁。",
++      NULL,
++      NULL,
++      {
++         { "15", NULL }, { "20", NULL }, { "25", NULL }, { "30", NULL },
++         { "35", NULL }, { "40", NULL }, { "45", NULL }, { "50", NULL },
++         { "55", NULL }, { "60", NULL }, { "65", NULL }, { "70", NULL },
++         { "75", NULL }, { "80", NULL }, { "85", NULL }, { "90", NULL },
++         { "95", NULL },
++         { NULL, NULL },
++      },
++      "50"
++   },
++   {
++      "snes9x_2010_frameskip_interval",
++      "跳帧间隔",
++      NULL,
++      "当「跳帧」设为「固定间隔」时，此值为渲染一帧后跳过的帧数。值为 0 时为 60fps，1 时为 30fps，2 时为 20fps，依此类推。",
++      NULL,
++      NULL,
++      {
++         { "0", NULL }, { "1", NULL }, { "2", NULL }, { "3", NULL },
++         { "4", NULL }, { "5", NULL }, { "6", NULL }, { "7", NULL },
++         { "8", NULL }, { "9", NULL }, { "10", NULL },
++         { NULL, NULL },
++      },
++      "0"
++   },
++   {
++      "snes9x_2010_transparency",
++      "透明效果",
++      NULL,
++      "启用或禁用图层透明效果。禁用可提升性能。",
++      NULL,
++      NULL,
++      {
++         { "enabled",  "启用" },
++         { "disabled", "禁用" },
++         { NULL, NULL },
++      },
++      "enabled"
++   },
++   {
++      "snes9x_2010_low_pass_filter",
++      "低通滤波器",
++      NULL,
++      "对音频输出应用低通滤波器，模拟 SNES 硬件的音频特性。",
++      NULL,
++      NULL,
++      {
++         { "disabled", "禁用" },
++         { "enabled",  "启用" },
++         { NULL, NULL },
++      },
++      "disabled"
++   },
++   {
++      "snes9x_2010_overclock_cycles",
++      "超频 CPU 周期",
++      NULL,
++      "通过增加 CPU 周期数来超频 SNES 处理器。可减少某些游戏中的卡顿，但可能导致不稳定。",
++      NULL,
++      "hacks",
++      {
++         { "disabled", "禁用" },
++         { "light",    "轻度" },
++         { "moderate", "中度" },
++         { "max",      "最大" },
++         { NULL, NULL },
++      },
++      "disabled"
++   },
++   {
++      "snes9x_2010_overclock_superfx",
++      "SuperFX 超频 (%)",
++      NULL,
++      "超频 SuperFX 芯片。可提升使用该芯片的游戏帧率，但可能导致不稳定。",
++      NULL,
++      "hacks",
++      {
++         { "100", NULL }, { "150", NULL }, { "200", NULL }, { "250", NULL },
++         { "300", NULL }, { "350", NULL }, { "400", NULL }, { "450", NULL },
++         { "500", NULL },
++         { NULL, NULL },
++      },
++      "100"
++   },
++   {
++      "snes9x_2010_reduce_sprite_flicker",
++      "减少精灵闪烁",
++      NULL,
++      "移除每条扫描线 8 个精灵的硬件限制。可减少精灵闪烁，但可能导致视觉异常。",
++      NULL,
++      "hacks",
++      {
++         { "disabled", "禁用" },
++         { "enabled",  "启用" },
++         { NULL, NULL },
++      },
++      "disabled"
++   },
++   {
++      "snes9x_2010_block_invalid_vram_access",
++      "阻止无效 VRAM 访问",
++      NULL,
++      "某些游戏需要启用此选项才能正常运行。禁用可略微提升性能。",
++      NULL,
++      "hacks",
++      {
++         { "enabled",  "启用" },
++         { "disabled", "禁用" },
++         { NULL, NULL },
++      },
++      "enabled"
++   },
++   {
++      "snes9x_2010_audio_interpolation",
++      "音频插值（不精确）",
++      NULL,
++      "选择每个 SNES 声道音高的插值方式。「高斯」匹配真实硬件。「三次方」更明亮、不那么沉闷，但与硬件不符且不会撤销 BRR 采样压缩。「Sinc」最清晰/最明亮（8-tap），CPU 开销最大。",
++      NULL,
++      NULL,
++      {
++         { "gaussian", "高斯（精确）" },
++         { "cubic",    "三次方（更亮）" },
++         { "sinc",     "Sinc（最清晰）" },
++         { NULL, NULL},
++      },
++      "gaussian"
++   },
++   {
++      "snes9x_2010_msu1_enhanced_audio",
++      "MSU-1 增强音频",
++      NULL,
++      "以 44.1 kHz 运行 MSU-1 游戏的完整音频管线。通常 MSU-1 的 44.1 kHz PCM 流在输出前会被降采样到 SNES 原生的约 32 kHz，导致音质损失。启用后，SPC 音频会被升采样到 44.1 kHz，MSU-1 流以其原生采样率混入，增强音频无需中间降采样即可到达前端。对非 MSU-1 游戏无效。更改需下次加载内容时生效。",
++      NULL,
++      NULL,
++      {
++         { "disabled", "禁用" },
++         { "enabled",  "启用" },
++         { NULL, NULL },
++      },
++      "disabled"
++   },
++   {
++      "snes9x_2010_aspect",
++      "首选宽高比",
++      NULL,
++      "选择首选内容宽高比。仅当 RetroArch 的视频设置中宽高比设为「核心提供」时生效。",
++      NULL,
++      NULL,
++      {
++         { "4:3",         "4:3" },
++         { "uncorrected", "未修正" },
++         { "auto",        "自动" },
++         { "ntsc",        "NTSC" },
++         { "pal",         "PAL" },
++         { NULL, NULL },
++      },
++      "4:3"
++   },
++   {
++      "snes9x_2010_turbodelay",
++      "连发脉冲间隔",
++      NULL,
++      "射击间隔：中 - 6 帧，快 - 4 帧，慢 - 8 帧。",
++      NULL,
++      NULL,
++      {
++         { "medium", "中" },
++         { "fast",   "快" },
++         { "slow",   "慢" },
++         { NULL, NULL },
++      },
++      "medium"
++   },
++   {
++      "snes9x_2010_blargg",
++      "Blargg NTSC 滤镜",
++      NULL,
++      "应用视频滤镜以模拟各种 NTSC 电视信号。",
++      NULL,
++      NULL,
++      {
++         { "disabled",   "禁用" },
++         { "monochrome", "黑白" },
++         { "rf",         "RF" },
++         { "composite",  "合成" },
++         { "svideo",     "S-视频" },
++         { "rgb",        "RGB" },
++         { NULL, NULL },
++      },
++      "disabled"
++   },
++   {
++      "snes9x_2010_superfx_cycle_accuracy",
++      "SuperFX 周期精度",
++      NULL,
++      "对每条 SuperFX（GSU）指令按近似硬件周期开销计费（乘法、RAM/ROM 访问、像素绘制），而非固定的每指令预算，以获得更接近硬件的 GSU 时序。设为「禁用」则使用旧版指令计数行为。与 SuperFX 超频选项配合使用。",
++      NULL,
++      "hacks",
++      {
++         { "enabled",  "启用" },
++         { "disabled", "禁用" },
++         { NULL, NULL},
++      },
++      "disabled"
++   },
++   {
++      "snes9x_2010_mode7_hires",
++      "Mode 7 高分辨率（需重启）",
++      NULL,
++      "以更高分辨率渲染 Mode 7 背景。2 倍渲染为 512 像素（更平滑的对角线）；4 倍渲染为 1024 像素（最平滑，开销更大）。2x_hv / 4x_hv 变体还会通过帧末双线性 Y 平均将输出垂直加倍（448 行）；HUD / 精灵 / 非 M7 图层为行复制。平滑 Mode 7 地面纹理的行间过渡，但不增加逐行细节（M7 平面仍以 224 源行采样）。仅影响 Mode 7（驾驶/赛车/俯视旋转游戏）。其他模式不变。默认关闭。",
++      NULL,
++      "hacks",
++      {
++         { "disabled", "禁用" },
++         { "2x",       "2 倍" },
++         { "4x",       "4 倍" },
++         { "2x_hv",    "2 倍 (水平+垂直)" },
++         { "4x_hv",    "4 倍 (水平+垂直)" },
++         { NULL, NULL},
++      },
++      "disabled"
++   },
++   {
++      "snes9x_2010_mode7_hires_bilinear",
++      "Mode 7 高分辨率双线性过滤",
++      NULL,
++      "对 Mode 7 高分辨率渲染应用双线性过滤。可平滑像素边缘，但可能略微模糊画面。",
++      NULL,
++      "hacks",
++      {
++         { "disabled", "禁用" },
++         { "enabled",  "启用" },
++         { NULL, NULL},
++      },
++      "disabled"
++   },
++   {
++      "snes9x_2010_pseudo_hires_blend",
++      "伪高分辨率混合",
++      NULL,
++      "在伪高分辨率帧中混合相邻列对，以重现合成视频的柔和效果，某些游戏依赖此效果实现假透明效果（瀑布、玻璃、雾气：星之卡比3、侏罗纪公园）。对完成的 512 像素帧应用 2-tap 水平平均，同时保持完整的高分辨率；不会将图像降为 256 像素。仅影响实际使用伪高分辨率的帧；原生和真正的 Mode 5/6 高分辨率输出不变。当 Blargg NTSC 滤镜激活时忽略，因为滤镜已经模拟了相同的柔和效果。默认关闭。",
++      NULL,
++      NULL,
++      {
++         { "disabled", "禁用" },
++         { "enabled",  "启用" },
++         { NULL, NULL},
++      },
++      "disabled"
++   },
++   { NULL, NULL, NULL, NULL, NULL, NULL, {{0}}, NULL },
++};
++
++struct retro_core_options_v2 options_chs = {
++   option_cats_chs,
++   option_defs_chs
++};
++
+ /* RETRO_LANGUAGE_ESPERANTO */
+ 
+ /* RETRO_LANGUAGE_POLISH */
+@@ -115,7 +420,7 @@ struct retro_core_option_v2_definition option_defs_tr[] = {
+    {
+       "snes9x_2010_overclock_cycles",
+       "Yavaşlamayı Azalt (Hack, Güvensiz)",
+-      "Yavaslamayi Azalt (G�vensiz)",
++      "Yavaslamayi Azalt (G�vensiz)",
+       "SNES İşlemcisi için hız aşırtmadır. Oyunların çökmesine neden olabilir! Daha kısa yükleme süreleri için 'Hafif'i, yavaşlama gösteren oyunların çoğunda' Uyumlu 've yalnızca kesinlikle gerekliyse' Maks 'kullanın (Gradius 3, Süper R tipi ...).",
+       NULL,
+       NULL,

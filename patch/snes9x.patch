@@ -1,0 +1,948 @@
+diff --git a/libretro/Makefile b/libretro/Makefile
+index 466fa6b..8bb8acd 100644
+--- a/libretro/Makefile
++++ b/libretro/Makefile
+@@ -219,7 +219,43 @@ else ifeq ($(platform), classic_armv8_a35)
+ 	  endif
+ 	endif
+ #######################################
+-   
++
++# RK3326 (Cortex-A35, aarch64)
++else ifeq ($(platform), rk3326)
++	TARGET := $(TARGET_NAME)_libretro.so
++	fpic := -fPIC
++	SHARED := -shared -Wl,--version-script=link.T -Wl,--no-undefined
++	RK3326_SDK ?= ../../rk3326-sdk/gcc-aarch64
++	CC = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-gcc
++	CXX = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-g++
++	AR = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-ar
++	CXXFLAGS += -O3 -fomit-frame-pointer -ffast-math
++	CXXFLAGS += -mcpu=cortex-a35 -mtune=cortex-a35
++	CXXFLAGS += -ftree-vectorize -ftree-loop-vectorize
++	CXXFLAGS += -fipa-pta -fno-signaling-nans -fno-math-errno
++	CXXFLAGS += -fmerge-all-constants
++	CFLAGS += $(CXXFLAGS)
++
++# RK3326 (Cortex-A7, armhf, 32-bit, NEON)
++else ifeq ($(platform), rk3326-armhf)
++	TARGET := $(TARGET_NAME)_libretro.so
++	fpic := -fPIC
++	SHARED := -shared -Wl,--version-script=link.T -Wl,--no-undefined
++	RK3326_SDK ?= ../../rk3326-sdk/gcc-arm
++	CC = $(RK3326_SDK)/bin/arm-linux-gnueabihf-gcc
++	CXX = $(RK3326_SDK)/bin/arm-linux-gnueabihf-g++
++	AR = $(RK3326_SDK)/bin/arm-linux-gnueabihf-ar
++	CXXFLAGS += -O3 -fomit-frame-pointer -ffast-math
++	CXXFLAGS += -mcpu=cortex-a7 -mtune=cortex-a7
++	CXXFLAGS += -mfpu=neon-vfpv4 -mfloat-abi=hard
++	CXXFLAGS += -ftree-vectorize -ftree-loop-vectorize -ftree-loop-distribute-patterns
++	CXXFLAGS += -funsafe-math-optimizations -fno-trapping-math -ffinite-math-only -fno-signed-zeros -fassociative-math -freciprocal-math
++	CXXFLAGS += -fipa-pta -fno-signaling-nans -fno-math-errno
++	CXXFLAGS += -fmerge-all-constants
++	CFLAGS += $(CXXFLAGS)
++	HAVE_NEON = 1
++	ARCH = arm
++
+ # iOS
+ else ifneq (,$(findstring ios,$(platform)))
+    CFLAGS += $(LTO)
+diff --git a/libretro/libretro.cpp b/libretro/libretro.cpp
+index d381c61..f1b9362 100644
+--- a/libretro/libretro.cpp
++++ b/libretro/libretro.cpp
+@@ -817,7 +817,7 @@ void retro_get_system_info(struct retro_system_info *info)
+ #ifndef GIT_VERSION
+ #define GIT_VERSION ""
+ #endif
+-    info->library_version = VERSION GIT_VERSION;
++    info->library_version = "ArkOS4Clone" GIT_VERSION;
+     info->valid_extensions = "smc|sfc|swc|fig|bs|st";
+     info->need_fullpath = false;
+     info->block_extract = false;
+diff --git a/libretro/libretro_core_options.h b/libretro/libretro_core_options.h
+index c3ec5ed..0a5256f 100644
+--- a/libretro/libretro_core_options.h
++++ b/libretro/libretro_core_options.h
+@@ -936,7 +936,7 @@ struct retro_core_options_v2 *options_intl[RETRO_LANGUAGE_LAST] = {
+    NULL,        /* RETRO_LANGUAGE_RUSSIAN */
+    NULL,        /* RETRO_LANGUAGE_KOREAN */
+    NULL,        /* RETRO_LANGUAGE_CHINESE_TRADITIONAL */
+-   NULL,        /* RETRO_LANGUAGE_CHINESE_SIMPLIFIED */
++   &options_chs, /* RETRO_LANGUAGE_CHINESE_SIMPLIFIED */
+    NULL,        /* RETRO_LANGUAGE_ESPERANTO */
+    NULL,        /* RETRO_LANGUAGE_POLISH */
+    NULL,        /* RETRO_LANGUAGE_VIETNAMESE */
+diff --git a/libretro/libretro_core_options_intl.h b/libretro/libretro_core_options_intl.h
+index 63a7e31..11c5e91 100644
+--- a/libretro/libretro_core_options_intl.h
++++ b/libretro/libretro_core_options_intl.h
+@@ -62,6 +62,868 @@ extern "C" {
+ 
+ /* RETRO_LANGUAGE_CHINESE_SIMPLIFIED */
+ 
++struct retro_core_option_v2_category option_cats_chs[] = {
++   {
++      "hacks",
++      "模拟优化",
++      "配置处理器超频和模拟精度参数，影响底层性能和兼容性。"
++   },
++   {
++      "lightgun",
++      "光枪",
++      "配置 Super Scope / Justifier / M.A.C.S. 步枪输入。"
++   },
++   {
++      "advanced_av",
++      "高级音视频设置",
++      "配置底层视频图层 / 图形特效 / 音频声道参数。"
++   },
++   { NULL, NULL, NULL },
++};
++
++struct retro_core_option_v2_definition option_defs_chs[] = {
++   {
++      "snes9x_region",
++      "控制台区域（重新加载核心）",
++      NULL,
++      "指定系统所在的区域。PAL 为 50hz，NTSC 为 60hz。如果选择了错误的区域，游戏将比正常速度更快或更慢。",
++      NULL,
++      NULL,
++      {
++         { "auto", "自动" },
++         { "ntsc", "NTSC" },
++         { "pal",  "PAL" },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_aspect",
++      "首选宽高比",
++      NULL,
++      "选择首选内容宽高比。仅当 RetroArch 的宽高比在视频设置中设为「核心提供」时才生效。",
++      NULL,
++      NULL,
++      {
++         { "4:3",         NULL },
++         { "4:3 scaled",  "4:3（保持比例）" },
++         { "uncorrected", "未校正" },
++         { "auto",        "自动" },
++         { "ntsc",        "NTSC" },
++         { "pal",         "PAL" },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_overscan",
++      "裁剪过扫描",
++      NULL,
++      "移除屏幕上下的边框区域，这些区域通常不被游戏使用，且被标清电视的边框遮挡。「自动」将尝试根据当前内容检测并裁剪约 8 像素的过扫描区域。",
++      NULL,
++      NULL,
++      {
++         { "enabled",     "~8 像素" },
++         { "12_pixels",   "12 像素" },
++         { "16_pixels",   "16 像素" },
++         { "auto",        "自动（~8 像素）" },
++         { "disabled",    NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_hires_blend",
++      "高分辨率混合",
++      NULL,
++      "当游戏切换到高分辨率模式（512x448）时混合相邻像素。某些使用高分辨率模式产生透明效果的游戏需要此功能（如 Kirby's Dream Land、Jurassic Park 等）。",
++      NULL,
++      NULL,
++      {
++         { "disabled", NULL },
++         { "merge",    "合并" },
++         { "blur",     "模糊" },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_blargg",
++      "Blargg NTSC 滤镜",
++      NULL,
++      "应用视频滤镜以模拟各种 NTSC 电视信号。",
++      NULL,
++      NULL,
++      {
++         { "disabled",   NULL },
++         { "monochrome", "单色" },
++         { "rf",         "RF" },
++         { "composite",  "复合" },
++         { "s-video",    "S-Video" },
++         { "rgb",        "RGB" },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_audio_interpolation",
++      "音频插值",
++      NULL,
++      "应用音频滤镜。「高斯」再现原始硬件的低音效果。「立方」和「Sinc」精度较低，但保留更多高频范围。",
++      NULL,
++      NULL,
++      {
++         { "gaussian", "高斯" },
++         { "cubic",    "立方" },
++         { "sinc",     "Sinc" },
++         { "none",     "无" },
++         { "linear",   "线性" },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_up_down_allowed",
++      "允许相反方向",
++      NULL,
++      "启用此选项将允许同时按下 / 快速交替 / 按住左右（或上下）方向键。这可能导致基于移动的故障。",
++      NULL,
++      NULL,
++      {
++         { "disabled", NULL },
++         { "enabled",  NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_overclock_superfx",
++      "SuperFX 超频",
++      NULL,
++      "SuperFX 协处理器频率倍增器。可以提高帧率或导致时序错误。低于 100% 的值可以在较慢的设备上提高游戏性能。",
++      NULL,
++      "hacks",
++      {
++         { "50%",  NULL },
++         { "60%",  NULL },
++         { "70%",  NULL },
++         { "80%",  NULL },
++         { "90%",  NULL },
++         { "100%", NULL },
++         { "150%", NULL },
++         { "200%", NULL },
++         { "250%", NULL },
++         { "300%", NULL },
++         { "350%", NULL },
++         { "400%", NULL },
++         { "450%", NULL },
++         { "500%", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_overclock_cycles",
++      "减少卡顿（修改，不安全）",
++      "减少卡顿（不安全）",
++      "超频 SNES CPU。可能导致游戏崩溃！「轻量」用于缩短加载时间，「兼容」用于大多数出现卡顿的游戏，「最大」仅在绝对必要时使用（如 Gradius 3、Super R-type 等）。",
++      NULL,
++      "hacks",
++      {
++         { "disabled",   NULL },
++         { "light",      "轻量" },
++         { "compatible", "兼容" },
++         { "max",        "最大" },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_reduce_sprite_flicker",
++      "减少闪烁（修改，不安全）",
++      "减少闪烁（不安全）",
++      "增加屏幕上可同时绘制的精灵数量。",
++      NULL,
++      "hacks",
++      {
++         { "disabled", NULL },
++         { "enabled",  NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_randomize_memory",
++      "随机化内存（不安全）",
++      NULL,
++      "启动时随机化系统 RAM。某些游戏如「Super Off Road」使用系统 RAM 作为随机数生成器来决定道具放置和 AI 行为，使游戏过程更加不可预测。",
++      NULL,
++      "hacks",
++      {
++         { "disabled", NULL },
++         { "enabled",  NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_block_invalid_vram_access",
++      "阻止无效 VRAM 访问",
++      NULL,
++      "某些自制程序/ROM 修改需要禁用此选项才能正常运行。",
++      NULL,
++      "hacks",
++      {
++         { "enabled",  NULL },
++         { "disabled", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_echo_buffer_hack",
++      "回声缓冲区修改（不安全，仅用于旧版 addmusic 修改）",
++      NULL,
++      "某些自制程序/ROM 修改需要启用此选项才能正常运行。",
++      NULL,
++      "hacks",
++      {
++         { "disabled", NULL },
++         { "enabled",  NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_show_lightgun_settings",
++      "显示光枪设置",
++      NULL,
++      "启用 Super Scope / Justifier / M.A.C.S. 步枪输入的配置。注意：需要切换快速菜单才能使此设置生效。",
++      NULL,
++      NULL,
++      {
++         { "enabled",  NULL },
++         { "disabled", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_lightgun_mode",
++      "光枪模式",
++      "模式",
++      "使用鼠标控制的「光枪」或「触摸屏」输入。",
++      NULL,
++      "lightgun",
++      {
++         { "Lightgun",    "光枪" },
++         { "Touchscreen", "触摸屏" },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_superscope_reverse_buttons",
++      "Super Scope 反转触发按钮",
++      NULL,
++      "交换 Super Scope「射击」和「光标」按钮的位置。",
++      NULL,
++      "lightgun",
++      {
++         { "disabled", NULL },
++         { "enabled",  NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_superscope_crosshair",
++      "Super Scope 准星",
++      NULL,
++      "更改屏幕上准星的大小。",
++      NULL,
++      "lightgun",
++      {
++         { "0",  NULL },
++         { "1",  NULL },
++         { "2",  NULL },
++         { "3",  NULL },
++         { "4",  NULL },
++         { "5",  NULL },
++         { "6",  NULL },
++         { "7",  NULL },
++         { "8",  NULL },
++         { "9",  NULL },
++         { "10", NULL },
++         { "11", NULL },
++         { "12", NULL },
++         { "13", NULL },
++         { "14", NULL },
++         { "15", NULL },
++         { "16", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_superscope_color",
++      "Super Scope 颜色",
++      NULL,
++      "更改屏幕上准星的颜色。",
++      NULL,
++      "lightgun",
++      {
++         { "White",            "白色" },
++         { "White (blend)",    "白色（混合）" },
++         { "Red",              "红色" },
++         { "Red (blend)",      "红色（混合）" },
++         { "Orange",           "橙色" },
++         { "Orange (blend)",   "橙色（混合）" },
++         { "Yellow",           "黄色" },
++         { "Yellow (blend)",   "黄色（混合）" },
++         { "Green",            "绿色" },
++         { "Green (blend)",    "绿色（混合）" },
++         { "Cyan",             "青色" },
++         { "Cyan (blend)",     "青色（混合）" },
++         { "Sky",              "天蓝" },
++         { "Sky (blend)",      "天蓝（混合）" },
++         { "Blue",             "蓝色" },
++         { "Blue (blend)",     "蓝色（混合）" },
++         { "Violet",           "紫色" },
++         { "Violet (blend)",   "紫色（混合）" },
++         { "Pink",             "粉色" },
++         { "Pink (blend)",     "粉色（混合）" },
++         { "Purple",           "紫罗兰" },
++         { "Purple (blend)",   "紫罗兰（混合）" },
++         { "Black",            "黑色" },
++         { "Black (blend)",    "黑色（混合）" },
++         { "25% Grey",         "25% 灰" },
++         { "25% Grey (blend)", "25% 灰（混合）" },
++         { "50% Grey",         "50% 灰" },
++         { "50% Grey (blend)", "50% 灰（混合）" },
++         { "75% Grey",         "75% 灰" },
++         { "75% Grey (blend)", "75% 灰（混合）" },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_justifier1_crosshair",
++      "Justifier 1 准星",
++      NULL,
++      "更改屏幕上准星的大小。",
++      NULL,
++      "lightgun",
++      {
++         { "0",  NULL },
++         { "1",  NULL },
++         { "2",  NULL },
++         { "3",  NULL },
++         { "4",  NULL },
++         { "5",  NULL },
++         { "6",  NULL },
++         { "7",  NULL },
++         { "8",  NULL },
++         { "9",  NULL },
++         { "10", NULL },
++         { "11", NULL },
++         { "12", NULL },
++         { "13", NULL },
++         { "14", NULL },
++         { "15", NULL },
++         { "16", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_justifier1_color",
++      "Justifier 1 颜色",
++      NULL,
++      "更改屏幕上准星的颜色。",
++      NULL,
++      "lightgun",
++      {
++         { "Blue",             "蓝色" },
++         { "Blue (blend)",     "蓝色（混合）" },
++         { "Violet",           "紫色" },
++         { "Violet (blend)",   "紫色（混合）" },
++         { "Pink",             "粉色" },
++         { "Pink (blend)",     "粉色（混合）" },
++         { "Purple",           "紫罗兰" },
++         { "Purple (blend)",   "紫罗兰（混合）" },
++         { "Black",            "黑色" },
++         { "Black (blend)",    "黑色（混合）" },
++         { "25% Grey",         "25% 灰" },
++         { "25% Grey (blend)", "25% 灰（混合）" },
++         { "50% Grey",         "50% 灰" },
++         { "50% Grey (blend)", "50% 灰（混合）" },
++         { "75% Grey",         "75% 灰" },
++         { "75% Grey (blend)", "75% 灰（混合）" },
++         { "White",            "白色" },
++         { "White (blend)",    "白色（混合）" },
++         { "Red",              "红色" },
++         { "Red (blend)",      "红色（混合）" },
++         { "Orange",           "橙色" },
++         { "Orange (blend)",   "橙色（混合）" },
++         { "Yellow",           "黄色" },
++         { "Yellow (blend)",   "黄色（混合）" },
++         { "Green",            "绿色" },
++         { "Green (blend)",    "绿色（混合）" },
++         { "Cyan",             "青色" },
++         { "Cyan (blend)",     "青色（混合）" },
++         { "Sky",              "天蓝" },
++         { "Sky (blend)",      "天蓝（混合）" },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_justifier2_crosshair",
++      "Justifier 2 准星",
++      NULL,
++      "更改屏幕上准星的大小。",
++      NULL,
++      "lightgun",
++      {
++         { "0",  NULL },
++         { "1",  NULL },
++         { "2",  NULL },
++         { "3",  NULL },
++         { "4",  NULL },
++         { "5",  NULL },
++         { "6",  NULL },
++         { "7",  NULL },
++         { "8",  NULL },
++         { "9",  NULL },
++         { "10", NULL },
++         { "11", NULL },
++         { "12", NULL },
++         { "13", NULL },
++         { "14", NULL },
++         { "15", NULL },
++         { "16", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_justifier2_color",
++      "Justifier 2 颜色",
++      NULL,
++      "更改屏幕上准星的颜色。",
++      NULL,
++      "lightgun",
++      {
++         { "Pink",             "粉色" },
++         { "Pink (blend)",     "粉色（混合）" },
++         { "Purple",           "紫罗兰" },
++         { "Purple (blend)",   "紫罗兰（混合）" },
++         { "Black",            "黑色" },
++         { "Black (blend)",    "黑色（混合）" },
++         { "25% Grey",         "25% 灰" },
++         { "25% Grey (blend)", "25% 灰（混合）" },
++         { "50% Grey",         "50% 灰" },
++         { "50% Grey (blend)", "50% 灰（混合）" },
++         { "75% Grey",         "75% 灰" },
++         { "75% Grey (blend)", "75% 灰（混合）" },
++         { "White",            "白色" },
++         { "White (blend)",    "白色（混合）" },
++         { "Red",              "红色" },
++         { "Red (blend)",      "红色（混合）" },
++         { "Orange",           "橙色" },
++         { "Orange (blend)",   "橙色（混合）" },
++         { "Yellow",           "黄色" },
++         { "Yellow (blend)",   "黄色（混合）" },
++         { "Green",            "绿色" },
++         { "Green (blend)",    "绿色（混合）" },
++         { "Cyan",             "青色" },
++         { "Cyan (blend)",     "青色（混合）" },
++         { "Sky",              "天蓝" },
++         { "Sky (blend)",      "天蓝（混合）" },
++         { "Blue",             "蓝色" },
++         { "Blue (blend)",     "蓝色（混合）" },
++         { "Violet",           "紫色" },
++         { "Violet (blend)",   "紫色（混合）" },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_rifle_crosshair",
++      "M.A.C.S. 步枪准星",
++      NULL,
++      "更改屏幕上准星的大小。",
++      NULL,
++      "lightgun",
++      {
++         { "0",  NULL },
++         { "1",  NULL },
++         { "2",  NULL },
++         { "3",  NULL },
++         { "4",  NULL },
++         { "5",  NULL },
++         { "6",  NULL },
++         { "7",  NULL },
++         { "8",  NULL },
++         { "9",  NULL },
++         { "10", NULL },
++         { "11", NULL },
++         { "12", NULL },
++         { "13", NULL },
++         { "14", NULL },
++         { "15", NULL },
++         { "16", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_rifle_color",
++      "M.A.C.S. 步枪颜色",
++      NULL,
++      "更改屏幕上准星的颜色。",
++      NULL,
++      "lightgun",
++      {
++         { "White",            "白色" },
++         { "White (blend)",    "白色（混合）" },
++         { "Red",              "红色" },
++         { "Red (blend)",      "红色（混合）" },
++         { "Orange",           "橙色" },
++         { "Orange (blend)",   "橙色（混合）" },
++         { "Yellow",           "黄色" },
++         { "Yellow (blend)",   "黄色（混合）" },
++         { "Green",            "绿色" },
++         { "Green (blend)",    "绿色（混合）" },
++         { "Cyan",             "青色" },
++         { "Cyan (blend)",     "青色（混合）" },
++         { "Sky",              "天蓝" },
++         { "Sky (blend)",      "天蓝（混合）" },
++         { "Blue",             "蓝色" },
++         { "Blue (blend)",     "蓝色（混合）" },
++         { "Violet",           "紫色" },
++         { "Violet (blend)",   "紫色（混合）" },
++         { "Pink",             "粉色" },
++         { "Pink (blend)",     "粉色（混合）" },
++         { "Purple",           "紫罗兰" },
++         { "Purple (blend)",   "紫罗兰（混合）" },
++         { "Black",            "黑色" },
++         { "Black (blend)",    "黑色（混合）" },
++         { "25% Grey",         "25% 灰" },
++         { "25% Grey (blend)", "25% 灰（混合）" },
++         { "50% Grey",         "50% 灰" },
++         { "50% Grey (blend)", "50% 灰（混合）" },
++         { "75% Grey",         "75% 灰" },
++         { "75% Grey (blend)", "75% 灰（混合）" },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_show_advanced_av_settings",
++      "显示高级音视频设置",
++      NULL,
++      "启用底层视频图层 / 图形特效 / 音频声道参数的配置。注意：需要切换快速菜单才能使此设置生效。",
++      NULL,
++      NULL,
++      {
++         { "enabled",  NULL },
++         { "disabled", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_layer_1",
++      "显示图层 1",
++      NULL,
++      NULL,
++      NULL,
++      "advanced_av",
++      {
++         { "enabled",  NULL },
++         { "disabled", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_layer_2",
++      "显示图层 2",
++      NULL,
++      NULL,
++      NULL,
++      "advanced_av",
++      {
++         { "enabled",  NULL },
++         { "disabled", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_layer_3",
++      "显示图层 3",
++      NULL,
++      NULL,
++      NULL,
++      "advanced_av",
++      {
++         { "enabled",  NULL },
++         { "disabled", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_layer_4",
++      "显示图层 4",
++      NULL,
++      NULL,
++      NULL,
++      "advanced_av",
++      {
++         { "enabled",  NULL },
++         { "disabled", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_layer_5",
++      "显示精灵图层",
++      NULL,
++      NULL,
++      NULL,
++      "advanced_av",
++      {
++         { "enabled",  NULL },
++         { "disabled", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_gfx_clip",
++      "启用图形裁剪窗口",
++      NULL,
++      NULL,
++      NULL,
++      "advanced_av",
++      {
++         { "enabled",  NULL },
++         { "disabled", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_gfx_transp",
++      "启用透明效果",
++      NULL,
++      NULL,
++      NULL,
++      "advanced_av",
++      {
++         { "enabled",  NULL },
++         { "disabled", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_sndchan_volume_1",
++      "声道 1 音量 %",
++      NULL,
++      NULL,
++      NULL,
++      "advanced_av",
++      {
++         { "0",   NULL },
++         { "10",  NULL },
++         { "20",  NULL },
++         { "30",  NULL },
++         { "40",  NULL },
++         { "50",  NULL },
++         { "60",  NULL },
++         { "70",  NULL },
++         { "80",  NULL },
++         { "90",  NULL },
++         { "100", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_sndchan_volume_2",
++      "声道 2 音量 %",
++      NULL,
++      NULL,
++      NULL,
++      "advanced_av",
++      {
++         { "0",   NULL },
++         { "10",  NULL },
++         { "20",  NULL },
++         { "30",  NULL },
++         { "40",  NULL },
++         { "50",  NULL },
++         { "60",  NULL },
++         { "70",  NULL },
++         { "80",  NULL },
++         { "90",  NULL },
++         { "100", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_sndchan_volume_3",
++      "声道 3 音量 %",
++      NULL,
++      NULL,
++      NULL,
++      "advanced_av",
++      {
++         { "0",   NULL },
++         { "10",  NULL },
++         { "20",  NULL },
++         { "30",  NULL },
++         { "40",  NULL },
++         { "50",  NULL },
++         { "60",  NULL },
++         { "70",  NULL },
++         { "80",  NULL },
++         { "90",  NULL },
++         { "100", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_sndchan_volume_4",
++      "声道 4 音量 %",
++      NULL,
++      NULL,
++      NULL,
++      "advanced_av",
++      {
++         { "0",   NULL },
++         { "10",  NULL },
++         { "20",  NULL },
++         { "30",  NULL },
++         { "40",  NULL },
++         { "50",  NULL },
++         { "60",  NULL },
++         { "70",  NULL },
++         { "80",  NULL },
++         { "90",  NULL },
++         { "100", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_sndchan_volume_5",
++      "声道 5 音量 %",
++      NULL,
++      NULL,
++      NULL,
++      "advanced_av",
++      {
++         { "0",   NULL },
++         { "10",  NULL },
++         { "20",  NULL },
++         { "30",  NULL },
++         { "40",  NULL },
++         { "50",  NULL },
++         { "60",  NULL },
++         { "70",  NULL },
++         { "80",  NULL },
++         { "90",  NULL },
++         { "100", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_sndchan_volume_6",
++      "声道 6 音量 %",
++      NULL,
++      NULL,
++      NULL,
++      "advanced_av",
++      {
++         { "0",   NULL },
++         { "10",  NULL },
++         { "20",  NULL },
++         { "30",  NULL },
++         { "40",  NULL },
++         { "50",  NULL },
++         { "60",  NULL },
++         { "70",  NULL },
++         { "80",  NULL },
++         { "90",  NULL },
++         { "100", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_sndchan_volume_7",
++      "声道 7 音量 %",
++      NULL,
++      NULL,
++      NULL,
++      "advanced_av",
++      {
++         { "0",   NULL },
++         { "10",  NULL },
++         { "20",  NULL },
++         { "30",  NULL },
++         { "40",  NULL },
++         { "50",  NULL },
++         { "60",  NULL },
++         { "70",  NULL },
++         { "80",  NULL },
++         { "90",  NULL },
++         { "100", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   {
++      "snes9x_sndchan_volume_8",
++      "声道 8 音量 %",
++      NULL,
++      NULL,
++      NULL,
++      "advanced_av",
++      {
++         { "0",   NULL },
++         { "10",  NULL },
++         { "20",  NULL },
++         { "30",  NULL },
++         { "40",  NULL },
++         { "50",  NULL },
++         { "60",  NULL },
++         { "70",  NULL },
++         { "80",  NULL },
++         { "90",  NULL },
++         { "100", NULL },
++         { NULL, NULL },
++      },
++      NULL
++   },
++   { NULL, NULL, NULL, NULL, NULL, NULL, {{0}}, NULL },
++};
++
++struct retro_core_options_v2 options_chs = {
++   option_cats_chs,
++   option_defs_chs
++};
++
+ /* RETRO_LANGUAGE_ESPERANTO */
+ 
+ /* RETRO_LANGUAGE_POLISH */

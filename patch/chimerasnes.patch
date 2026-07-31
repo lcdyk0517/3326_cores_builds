@@ -1,0 +1,191 @@
+diff --git a/Makefile b/Makefile
+index 1f911e6..9430b01 100755
+--- a/Makefile
++++ b/Makefile
+@@ -325,6 +325,40 @@ else
+         HAVE_NEON    = 1
+         ARCH         = arm
+         BUILTIN_GPU  = neon
++    else ifeq ($(platform), rk3326) # RK3326 (Cortex-A35, aarch64)
++        TARGET      := $(TARGET_NAME)_libretro.so
++        RK3326_SDK  ?= ../rk3326-sdk/gcc-aarch64
++        CC           = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-gcc
++        CXX          = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-g++
++        AR           = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-ar
++        fpic        := -fPIC
++        SHARED      := -shared -Wl,--version-script=libretro-common/link.T -Wl,--no-undefined
++        CFLAGS      += -O3 -fomit-frame-pointer -ffast-math
++        CFLAGS      += -mcpu=cortex-a35 -mtune=cortex-a35
++        CFLAGS      += -ftree-vectorize -ftree-loop-vectorize
++        CFLAGS      += -fipa-pta -fno-signaling-nans -fno-math-errno
++        CFLAGS      += -fmerge-all-constants
++        CPPFLAGS    += $(CFLAGS)
++        ASFLAGS     += $(CFLAGS)
++    else ifeq ($(platform), rk3326-armhf) # RK3326 (Cortex-A7, armhf, 32-bit, NEON)
++        TARGET      := $(TARGET_NAME)_libretro.so
++        RK3326_SDK  ?= ../rk3326-sdk/gcc-arm
++        CC           = $(RK3326_SDK)/bin/arm-linux-gnueabihf-gcc
++        CXX          = $(RK3326_SDK)/bin/arm-linux-gnueabihf-g++
++        AR           = $(RK3326_SDK)/bin/arm-linux-gnueabihf-ar
++        fpic        := -fPIC
++        SHARED      := -shared -Wl,--version-script=libretro-common/link.T -Wl,--no-undefined
++        CFLAGS      += -O3 -fomit-frame-pointer -ffast-math
++        CFLAGS      += -mcpu=cortex-a7 -mtune=cortex-a7
++        CFLAGS      += -mfpu=neon-vfpv4 -mfloat-abi=hard
++        CFLAGS      += -ftree-vectorize -ftree-loop-vectorize -ftree-loop-distribute-patterns
++        CFLAGS      += -funsafe-math-optimizations -fno-trapping-math -ffinite-math-only -fno-signed-zeros -fassociative-math -freciprocal-math
++        CFLAGS      += -fipa-pta -fno-signaling-nans -fno-math-errno
++        CFLAGS      += -fmerge-all-constants
++        CPPFLAGS    += $(CFLAGS)
++        ASFLAGS     += $(CFLAGS)
++        HAVE_NEON    = 1
++        ARCH         = arm
+     else ifeq ($(platform), xenon) # Xbox 360
+         EXT             = a
+         TARGET         := $(TARGET_NAME)_libretro_xenon360.$(EXT)
+diff --git a/libretro.c b/libretro.c
+index c2c7bdb..461776f 100755
+--- a/libretro.c
++++ b/libretro.c
+@@ -552,7 +552,7 @@ void retro_get_system_info(struct retro_system_info* info)
+ 
+ 	info->need_fullpath    = false;
+ 	info->valid_extensions = "smc|fig|sfc|gd3|gd7|dx2|bsx|bs|swc|st";
+-	info->library_version = GIT_VERSION;
++	info->library_version = "ArkOS4Clone" GIT_VERSION;
+ 	info->library_name = "ChimeraSNES";
+ 	info->block_extract = false;
+ }
+diff --git a/libretro_core_options.h b/libretro_core_options.h
+index b3df3fa..bc531c8 100644
+--- a/libretro_core_options.h
++++ b/libretro_core_options.h
+@@ -194,7 +194,7 @@ struct retro_core_options_v2 *options_intl[RETRO_LANGUAGE_LAST] =
+ 	NULL,        /* RETRO_LANGUAGE_RUSSIAN */
+ 	NULL,        /* RETRO_LANGUAGE_KOREAN */
+ 	NULL,        /* RETRO_LANGUAGE_CHINESE_TRADITIONAL */
+-	NULL,        /* RETRO_LANGUAGE_CHINESE_SIMPLIFIED */
++	&options_chs, /* RETRO_LANGUAGE_CHINESE_SIMPLIFIED */
+ 	NULL,        /* RETRO_LANGUAGE_ESPERANTO */
+ 	NULL,        /* RETRO_LANGUAGE_POLISH */
+ 	NULL,        /* RETRO_LANGUAGE_VIETNAMESE */
+diff --git a/libretro_core_options_intl.h b/libretro_core_options_intl.h
+index abf5d9a..961ed2f 100644
+--- a/libretro_core_options_intl.h
++++ b/libretro_core_options_intl.h
+@@ -61,6 +61,115 @@ extern "C" {
+ 
+ /* RETRO_LANGUAGE_CHINESE_SIMPLIFIED */
+ 
++struct retro_core_option_v2_category option_cats_chs[] = {
++	{
++		"hacks",
++		"模拟修改",
++		"配置处理器超频和模拟精度参数，影响底层性能和兼容性。"
++	},
++	{ NULL, NULL, NULL },
++};
++
++struct retro_core_option_v2_definition option_defs_chs[] = {
++	{
++		"chimerasnes_frameskip",
++		"跳帧",
++		NULL,
++		"跳过帧以避免音频缓冲区不足（爆音）。以视觉流畅度为代价提升性能。「自动」在前端建议时跳帧。「手动」使用「跳帧阈值 (%)」设置。",
++		NULL,
++		"hacks",
++		{
++			{ "disabled", "禁用" },
++			{ "auto",     "自动" },
++			{ "manual",   "手动" },
++			{ NULL, NULL },
++		},
++		"disabled"
++	},
++	{
++		"chimerasnes_frameskip_threshold",
++		"跳帧阈值 (%)",
++		NULL,
++		"当「跳帧」设为「手动」时，指定音频缓冲区占用率低于此百分比将触发跳帧。数值越高越能减少爆音，但帧率下降更频繁。",
++		NULL,
++		"hacks",
++		{
++			{ "15", NULL }, { "20", NULL }, { "25", NULL }, { "30", NULL },
++			{ "35", NULL }, { "40", NULL }, { "45", NULL }, { "50", NULL },
++			{ "55", NULL }, { "60", NULL }, { "65", NULL }, { "70", NULL },
++			{ "75", NULL }, { "80", NULL }, { "85", NULL }, { "90", NULL },
++			{ "95", NULL },
++			{ NULL, NULL },
++		},
++		"50"
++	},
++	{
++		"chimerasnes_bsx_bios",
++		"BS-X BIOS 文件",
++		NULL,
++		"加载 BS-X BIOS 文件。必须放置在系统目录中。",
++		NULL,
++		"system",
++		{
++			{ "disabled", "禁用" },
++			{ "enabled",  "启用" },
++			{ NULL, NULL },
++		},
++		"disabled"
++	},
++	{
++		"chimerasnes_overclock_cycles",
++		"超频 CPU 周期",
++		NULL,
++		"通过增加 CPU 周期数来超频 SNES 处理器。可减少某些游戏中的卡顿，但可能导致不稳定。",
++		NULL,
++		"hacks",
++		{
++			{ "disabled", "禁用" },
++			{ "light",    "轻度" },
++			{ "moderate", "中度" },
++			{ "max",      "最大" },
++			{ NULL, NULL },
++		},
++		"disabled"
++	},
++	{
++		"chimerasnes_overclock_superfx",
++		"SuperFX 超频 (%)",
++		NULL,
++		"超频 SuperFX 芯片。可提升使用该芯片的游戏帧率，但可能导致不稳定。",
++		NULL,
++		"hacks",
++		{
++			{ "100", NULL }, { "150", NULL }, { "200", NULL }, { "250", NULL },
++			{ "300", NULL }, { "350", NULL }, { "400", NULL }, { "450", NULL },
++			{ "500", NULL },
++			{ NULL, NULL },
++		},
++		"100"
++	},
++	{
++		"chimerasnes_reduce_sprite_flicker",
++		"减少精灵闪烁",
++		NULL,
++		"移除每条扫描线 8 个精灵的硬件限制。可减少精灵闪烁，但可能导致视觉异常。",
++		NULL,
++		"hacks",
++		{
++			{ "disabled", "禁用" },
++			{ "enabled",  "启用" },
++			{ NULL, NULL },
++		},
++		"disabled"
++	},
++	{ NULL, NULL, NULL, NULL, NULL, NULL, {{0}}, NULL },
++};
++
++struct retro_core_options_v2 options_chs = {
++	option_cats_chs,
++	option_defs_chs
++};
++
+ /* RETRO_LANGUAGE_ESPERANTO */
+ 
+ /* RETRO_LANGUAGE_POLISH */
