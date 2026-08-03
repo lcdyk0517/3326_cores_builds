@@ -35,3 +35,9 @@
 | snes9x2010 | 142 FPS | 142 FPS |
 | snes9x | 118 FPS | 123 FPS |
 | chimerasnes | 162 FPS | 180 FPS |
+
+# N64 Test
+
+| Core | aarch64 | arm |
+|------|----------|----------|
+| f8605345e13c018a30c8f4ed03c05d8fc8f70be8 | 203 FPS | 237 FPS |

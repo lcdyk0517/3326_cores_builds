@@ -2,7 +2,7 @@ diff --git a/Makefile.libretro b/Makefile.libretro
 index 1842538..74954f0 100644
 --- a/Makefile.libretro
 +++ b/Makefile.libretro
-@@ -139,6 +139,41 @@ else ifeq ($(platform), classic_armv8_a35)
+@@ -139,6 +139,39 @@ else ifeq ($(platform), classic_armv8_a35)
  	LDFLAGS += -marm -mcpu=cortex-a35 -mfpu=neon-fp-armv8 -mfloat-abi=hard -Ofast -flto -fuse-linker-plugin
  #######################################
  
@@ -11,10 +11,9 @@ index 1842538..74954f0 100644
 +	TARGET := $(TARGET_NAME)_libretro.so
 +	fpic := -fPIC
 +	SHARED := -shared -Wl,--version-script=$(version_script) -Wl,--no-undefined -fPIC
-+	RK3326_SDK ?= ../rk3326-sdk/gcc-aarch64
-+	CC = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-gcc
-+	CXX = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-g++
-+	AR = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-ar
++	CC ?= aarch64-linux-gnu-gcc
++	CXX ?= aarch64-linux-gnu-g++
++	AR ?= aarch64-linux-gnu-ar
 +	CFLAGS += -O3 -fomit-frame-pointer -ffast-math
 +	CFLAGS += -mcpu=cortex-a35 -mtune=cortex-a35
 +	CFLAGS += -ftree-vectorize -ftree-loop-vectorize
@@ -27,10 +26,9 @@ index 1842538..74954f0 100644
 +	TARGET := $(TARGET_NAME)_libretro.so
 +	fpic := -fPIC
 +	SHARED := -shared -Wl,--version-script=$(version_script) -Wl,--no-undefined -fPIC
-+	RK3326_SDK ?= ../rk3326-sdk/gcc-arm
-+	CC = $(RK3326_SDK)/bin/arm-linux-gnueabihf-gcc
-+	CXX = $(RK3326_SDK)/bin/arm-linux-gnueabihf-g++
-+	AR = $(RK3326_SDK)/bin/arm-linux-gnueabihf-ar
++	CC ?= arm-linux-gnueabihf-gcc
++	CXX ?= arm-linux-gnueabihf-g++
++	AR ?= arm-linux-gnueabihf-ar
 +	CFLAGS += -O3 -fomit-frame-pointer -ffast-math
 +	CFLAGS += -mcpu=cortex-a7 -mtune=cortex-a7
 +	CFLAGS += -mfpu=neon-vfpv4 -mfloat-abi=hard

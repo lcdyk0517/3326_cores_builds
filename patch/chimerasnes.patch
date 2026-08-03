@@ -1,17 +1,16 @@
 diff --git a/Makefile b/Makefile
-index 1f911e6..9430b01 100755
+index 1f911e6..6857b20 100755
 --- a/Makefile
 +++ b/Makefile
-@@ -325,6 +325,40 @@ else
+@@ -325,6 +325,38 @@ else
          HAVE_NEON    = 1
          ARCH         = arm
          BUILTIN_GPU  = neon
 +    else ifeq ($(platform), rk3326) # RK3326 (Cortex-A35, aarch64)
 +        TARGET      := $(TARGET_NAME)_libretro.so
-+        RK3326_SDK  ?= ../rk3326-sdk/gcc-aarch64
-+        CC           = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-gcc
-+        CXX          = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-g++
-+        AR           = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-ar
++        CC          ?= aarch64-linux-gnu-gcc
++        CXX         ?= aarch64-linux-gnu-g++
++        AR          ?= aarch64-linux-gnu-ar
 +        fpic        := -fPIC
 +        SHARED      := -shared -Wl,--version-script=libretro-common/link.T -Wl,--no-undefined
 +        CFLAGS      += -O3 -fomit-frame-pointer -ffast-math
@@ -23,10 +22,9 @@ index 1f911e6..9430b01 100755
 +        ASFLAGS     += $(CFLAGS)
 +    else ifeq ($(platform), rk3326-armhf) # RK3326 (Cortex-A7, armhf, 32-bit, NEON)
 +        TARGET      := $(TARGET_NAME)_libretro.so
-+        RK3326_SDK  ?= ../rk3326-sdk/gcc-arm
-+        CC           = $(RK3326_SDK)/bin/arm-linux-gnueabihf-gcc
-+        CXX          = $(RK3326_SDK)/bin/arm-linux-gnueabihf-g++
-+        AR           = $(RK3326_SDK)/bin/arm-linux-gnueabihf-ar
++        CC          ?= arm-linux-gnueabihf-gcc
++        CXX         ?= arm-linux-gnueabihf-g++
++        AR          ?= arm-linux-gnueabihf-ar
 +        fpic        := -fPIC
 +        SHARED      := -shared -Wl,--version-script=libretro-common/link.T -Wl,--no-undefined
 +        CFLAGS      += -O3 -fomit-frame-pointer -ffast-math

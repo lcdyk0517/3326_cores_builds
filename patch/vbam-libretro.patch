@@ -11,7 +11,7 @@ index dcd5f20..1e1c909 100644
  TAG_COMMIT     := $(shell git rev-list -n 1 v$(VBAM_VERSION) --abbrev-commit 2>/dev/null)
  CURRENT_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null)
  
-@@ -134,6 +134,46 @@ else ifeq ($(platform), classic_armv8_a35)
+@@ -134,6 +134,44 @@ else ifeq ($(platform), classic_armv8_a35)
  	endif
  #######################################
  
@@ -20,10 +20,9 @@ index dcd5f20..1e1c909 100644
 +	TARGET := $(TARGET_NAME)_libretro.so
 +	fpic := -fPIC
 +	SHARED := -shared -Wl,--version-script=link.T -Wl,--no-undefined
-+	RK3326_SDK ?= ../../../rk3326-sdk/gcc-aarch64
-+	CC = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-gcc
-+	CXX = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-g++
-+	AR = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-ar
++	CC ?= aarch64-linux-gnu-gcc
++	CXX ?= aarch64-linux-gnu-g++
++	AR ?= aarch64-linux-gnu-ar
 +	CFLAGS += -O3 -fomit-frame-pointer -ffast-math
 +	CFLAGS += -mcpu=cortex-a35 -mtune=cortex-a35
 +	CFLAGS += -ftree-vectorize -ftree-loop-vectorize
@@ -38,10 +37,9 @@ index dcd5f20..1e1c909 100644
 +	TARGET := $(TARGET_NAME)_libretro.so
 +	fpic := -fPIC
 +	SHARED := -shared -Wl,--version-script=link.T -Wl,--no-undefined
-+	RK3326_SDK ?= ../../../rk3326-sdk/gcc-arm
-+	CC = $(RK3326_SDK)/bin/arm-linux-gnueabihf-gcc
-+	CXX = $(RK3326_SDK)/bin/arm-linux-gnueabihf-g++
-+	AR = $(RK3326_SDK)/bin/arm-linux-gnueabihf-ar
++	CC ?= arm-linux-gnueabihf-gcc
++	CXX ?= arm-linux-gnueabihf-g++
++	AR ?= arm-linux-gnueabihf-ar
 +	CFLAGS += -O3 -fomit-frame-pointer -ffast-math
 +	CFLAGS += -mcpu=cortex-a7 -mtune=cortex-a7
 +	CFLAGS += -mfpu=neon-vfpv4 -mfloat-abi=hard

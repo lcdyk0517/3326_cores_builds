@@ -6,7 +6,7 @@ CORE_NAME="gpsp"
 CORE_DIR="${ROOT_DIR}/${CORE_NAME}"
 OUTPUT_DIR="${ROOT_DIR}/output"
 PATCH_FILE="${ROOT_DIR}/patch/${CORE_NAME}.patch"
-SDK_DIR="${ROOT_DIR}/rk3326-sdk"
+SDK_DIR="${ROOT_DIR}/rk3326-sdk-proper"
 COMMIT="5b6e751f4abf368509146cd143c949c1946ac1ae"
 
 if [ ! -d "${CORE_DIR}" ]; then
@@ -25,15 +25,22 @@ git apply "${ABS_PATCH}"
 
 mkdir -p "${OUTPUT_DIR}/64" "${OUTPUT_DIR}/32"
 
-echo "=== Building 64-bit (Cortex-A35, aarch64) ==="
-make clean
-RK3326_SDK="${SDK_DIR}/gcc-aarch64" make platform=rk3326 -j$(nproc)
-mv gpsp_libretro.so "${OUTPUT_DIR}/64/"
+build_gpsp() {
+    local arch=$1
+    local platform=$2
+    local output_sub=$3
 
-echo "=== Building 32-bit (Cortex-A7, NEON, armhf) ==="
-make clean
-RK3326_SDK="${SDK_DIR}/gcc-arm" make platform=rk3326-armhf -j$(nproc)
-mv gpsp_libretro.so "${OUTPUT_DIR}/32/"
+    echo "=== Building ${output_sub}-bit (${arch}) ==="
+    make clean
+
+    source "${SDK_DIR}/environment-setup" "${arch}"
+    make platform=${platform} -j$(nproc)
+
+    mv gpsp_libretro.so "${OUTPUT_DIR}/${output_sub}/"
+}
+
+build_gpsp "aarch64" "rk3326" "64"
+build_gpsp "arm" "rk3326-armhf" "32"
 
 echo "=== Done ==="
 ls -lh "${OUTPUT_DIR}/64/" "${OUTPUT_DIR}/32/"

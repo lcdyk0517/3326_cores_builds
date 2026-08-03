@@ -1,0 +1,52 @@
+diff --git a/Makefile b/Makefile
+index bca3454..e28a83f 100644
+--- a/Makefile
++++ b/Makefile
+@@ -285,6 +285,34 @@ else ifneq (,$(findstring imx6,$(platform)))
+    WITH_DYNAREC=arm
+    HAVE_NEON=1
+ 
++# Emuelec OdroidGoA (RK3326 armhf)
++else ifneq (,$(findstring Odroidgoa,$(platform)))
++   TARGET := $(TARGET_NAME)_libretro.so
++   CC ?= arm-linux-gnueabihf-gcc
++   CXX ?= arm-linux-gnueabihf-g++
++   AR ?= arm-linux-gnueabihf-ar
++   AS ?= arm-linux-gnueabihf-as
++   LD ?= arm-linux-gnueabihf-ld
++   fpic = -fPIC
++   SHARED := -shared -Wl,--version-script=libretro/link.T -Wl,--no-undefined
++   LDFLAGS += $(SHARED)
++   GLES = 1
++   GL_LIB := -lGLESv2
++   CPUFLAGS += -DNO_ASM -DARM -D__arm__ -DARM_ASM -D__NEON_OPT -DNOSSE -DARM_FIX -DCLASSIC -D__GBM__
++   PLATFORM_EXT := unix
++   WITH_DYNAREC=arm
++   HAVE_NEON=1
++   ASFLAGS += -D__ARM_NEON__ -march=armv8-a -mcpu=cortex-a35 -mtune=cortex-a35 -mfpu=neon-fp-armv8 -mfloat-abi=hard
++
++   CPUFLAGS += -O2 \
++      -fno-lto -fuse-linker-plugin -fno-semantic-interposition -fno-trapping-math \
++      -fdata-sections -ffunction-sections -Wl,--gc-sections \
++      -fno-stack-protector -fno-ident -fomit-frame-pointer \
++      -falign-functions=32 -falign-jumps=1 -falign-loops=1 \
++      -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-unroll-loops \
++      -fno-strict-aliasing -fmerge-all-constants -fno-math-errno
++   CPUFLAGS += -marm -mtune=cortex-a35 -mfpu=neon-fp-armv8 -mfloat-abi=hard
++
+ # OS X
+ else ifneq (,$(findstring osx,$(platform)))
+    TARGET := $(TARGET_NAME)_libretro.dylib
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+index 1652570..301919c 100644
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -851,7 +851,7 @@ void retro_get_system_info(struct retro_system_info *info)
+ #ifndef GIT_VERSION
+ #define GIT_VERSION ""
+ #endif
+-   info->library_version = "2.0-rc2" GIT_VERSION;
++   info->library_version = "ArkOS4Clone" GIT_VERSION;
+    info->valid_extensions = "n64|v64|z64|bin|u1|ndd";
+    info->need_fullpath = false;
+    info->block_extract = false;

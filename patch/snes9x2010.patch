@@ -2,7 +2,7 @@ diff --git a/Makefile.libretro b/Makefile.libretro
 index 9455929..d28601f 100644
 --- a/Makefile.libretro
 +++ b/Makefile.libretro
-@@ -393,6 +393,45 @@ TARGET := $(TARGET_NAME)_libretro.so
+@@ -393,6 +393,43 @@ TARGET := $(TARGET_NAME)_libretro.so
  	USE_DYNAREC = 1
  #########################################
  
@@ -11,10 +11,9 @@ index 9455929..d28601f 100644
 +	TARGET := $(TARGET_NAME)_libretro.so
 +	fpic := -fPIC
 +	SHARED := -shared -Wl,--version-script=libretro/link.T -Wl,--no-undefined
-+	RK3326_SDK ?= ../rk3326-sdk/gcc-aarch64
-+	CC = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-gcc
-+	CXX = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-g++
-+	AR = $(RK3326_SDK)/bin/aarch64-none-linux-gnu-ar
++	CC ?= aarch64-linux-gnu-gcc
++	CXX ?= aarch64-linux-gnu-g++
++	AR ?= aarch64-linux-gnu-ar
 +	CFLAGS += -O3 -fomit-frame-pointer -ffast-math
 +	CFLAGS += -mcpu=cortex-a35 -mtune=cortex-a35
 +	CFLAGS += -ftree-vectorize -ftree-loop-vectorize
@@ -29,10 +28,9 @@ index 9455929..d28601f 100644
 +	TARGET := $(TARGET_NAME)_libretro.so
 +	fpic := -fPIC
 +	SHARED := -shared -Wl,--version-script=libretro/link.T -Wl,--no-undefined
-+	RK3326_SDK ?= ../rk3326-sdk/gcc-arm
-+	CC = $(RK3326_SDK)/bin/arm-linux-gnueabihf-gcc
-+	CXX = $(RK3326_SDK)/bin/arm-linux-gnueabihf-g++
-+	AR = $(RK3326_SDK)/bin/arm-linux-gnueabihf-ar
++	CC ?= arm-linux-gnueabihf-gcc
++	CXX ?= arm-linux-gnueabihf-g++
++	AR ?= arm-linux-gnueabihf-ar
 +	CFLAGS += -O3 -fomit-frame-pointer -ffast-math
 +	CFLAGS += -mcpu=cortex-a7 -mtune=cortex-a7
 +	CFLAGS += -mfpu=neon-vfpv4 -mfloat-abi=hard
@@ -394,7 +392,7 @@ index d2c50be..5e0a5d0 100644
     {
        "snes9x_2010_overclock_cycles",
        "Yavaşlamayı Azalt (Hack, Güvensiz)",
--      "Yavaslamayi Azalt (G�vensiz)",
+-      "Yavaslamayi Azalt (G�vensiz)",
 +      "Yavaslamayi Azalt (G�vensiz)",
        "SNES İşlemcisi için hız aşırtmadır. Oyunların çökmesine neden olabilir! Daha kısa yükleme süreleri için 'Hafif'i, yavaşlama gösteren oyunların çoğunda' Uyumlu 've yalnızca kesinlikle gerekliyse' Maks 'kullanın (Gradius 3, Süper R tipi ...).",
        NULL,

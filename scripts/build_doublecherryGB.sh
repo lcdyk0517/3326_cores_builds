@@ -6,7 +6,7 @@ CORE_NAME="doublecherryGB-libretro"
 CORE_DIR="${ROOT_DIR}/${CORE_NAME}"
 OUTPUT_DIR="${ROOT_DIR}/output"
 PATCH_FILE="${ROOT_DIR}/patch/${CORE_NAME}.patch"
-SDK_DIR="${ROOT_DIR}/rk3326-sdk"
+SDK_DIR="${ROOT_DIR}/rk3326-sdk-proper"
 COMMIT="fd3bcb67ee1da98d6c5ed9f71ee8d88b566084f3"
 
 if [ ! -d "${CORE_DIR}" ]; then
@@ -25,15 +25,22 @@ git apply "${ABS_PATCH}"
 
 mkdir -p "${OUTPUT_DIR}/64" "${OUTPUT_DIR}/32"
 
-echo "=== Building 64-bit (Cortex-A35, aarch64) ==="
-make clean
-RK3326_SDK="${SDK_DIR}/gcc-aarch64" make platform=rk3326 -j$(nproc)
-mv DoubleCherryGB_libretro.so "${OUTPUT_DIR}/64/"
+build_doublecherrygb() {
+    local arch=$1
+    local platform=$2
+    local output_sub=$3
 
-echo "=== Building 32-bit (Cortex-A7, NEON, armhf) ==="
-make clean
-RK3326_SDK="${SDK_DIR}/gcc-arm" make platform=rk3326-armhf -j$(nproc)
-mv DoubleCherryGB_libretro.so "${OUTPUT_DIR}/32/"
+    echo "=== Building ${output_sub}-bit (${arch}) ==="
+    make clean
+
+    source "${SDK_DIR}/environment-setup" "${arch}"
+    make platform=${platform} -j$(nproc)
+
+    mv DoubleCherryGB_libretro.so "${OUTPUT_DIR}/${output_sub}/"
+}
+
+build_doublecherrygb "aarch64" "rk3326" "64"
+build_doublecherrygb "arm" "rk3326-armhf" "32"
 
 echo "=== Done ==="
 ls -lh "${OUTPUT_DIR}/64/" "${OUTPUT_DIR}/32/"

@@ -6,7 +6,7 @@ CORE_NAME="snes9x2002"
 CORE_DIR="${ROOT_DIR}/${CORE_NAME}"
 OUTPUT_DIR="${ROOT_DIR}/output"
 PATCH_FILE="${ROOT_DIR}/patch/${CORE_NAME}.patch"
-SDK_DIR="${ROOT_DIR}/rk3326-sdk"
+SDK_DIR="${ROOT_DIR}/rk3326-sdk-proper"
 COMMIT="5bd8bd6d449be8a2ef7909e1aeb2bd8c9c0da8cb"
 
 if [ ! -d "${CORE_DIR}" ]; then
@@ -21,19 +21,30 @@ cd "${CORE_DIR}"
 git fetch --depth 1 origin "${COMMIT}"
 git checkout FETCH_HEAD
 git reset --hard FETCH_HEAD
-git apply "${ABS_PATCH}"
+
+if [ -f "${ABS_PATCH}" ]; then
+    echo "Applying patch..."
+    git apply "${ABS_PATCH}"
+fi
 
 mkdir -p "${OUTPUT_DIR}/64" "${OUTPUT_DIR}/32"
 
-echo "=== Building 64-bit (Cortex-A35, aarch64) ==="
-make clean
-RK3326_SDK="${SDK_DIR}/gcc-aarch64" make platform=rk3326 -j$(nproc)
-mv snes9x2002_libretro.so "${OUTPUT_DIR}/64/"
+build_snes9x2002() {
+    local arch=$1
+    local platform=$2
+    local output_sub=$3
 
-echo "=== Building 32-bit (Cortex-A7, NEON, armhf) ==="
-make clean
-RK3326_SDK="${SDK_DIR}/gcc-arm" make platform=rk3326-armhf -j$(nproc)
-mv snes9x2002_libretro.so "${OUTPUT_DIR}/32/"
+    echo "=== Building ${output_sub}-bit (${arch}) ==="
+    make clean 2>/dev/null || true
+
+    source "${SDK_DIR}/environment-setup" "${arch}"
+    make platform=${platform} -j$(nproc)
+
+    mv snes9x2002_libretro.so "${OUTPUT_DIR}/${output_sub}/"
+}
+
+build_snes9x2002 "aarch64" "rk3326" "64"
+build_snes9x2002 "arm" "rk3326-armhf" "32"
 
 echo "=== Done ==="
 ls -lh "${OUTPUT_DIR}/64/" "${OUTPUT_DIR}/32/"

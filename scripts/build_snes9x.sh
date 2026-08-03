@@ -6,7 +6,7 @@ CORE_NAME="snes9x"
 CORE_DIR="${ROOT_DIR}/${CORE_NAME}"
 OUTPUT_DIR="${ROOT_DIR}/output"
 PATCH_FILE="${ROOT_DIR}/patch/${CORE_NAME}.patch"
-SDK_DIR="${ROOT_DIR}/rk3326-sdk"
+SDK_DIR="${ROOT_DIR}/rk3326-sdk-proper"
 COMMIT="185488cd83aaf274752a742c94d45561cbecb7af"
 
 if [ ! -d "${CORE_DIR}" ]; then
@@ -17,23 +17,37 @@ fi
 
 ABS_PATCH="$(cd "$(dirname "${PATCH_FILE}")" && pwd)/$(basename "${PATCH_FILE}")"
 
-cd "${CORE_DIR}/libretro"
-git -C "${CORE_DIR}" fetch --depth 1 origin "${COMMIT}"
-git -C "${CORE_DIR}" checkout FETCH_HEAD
-git -C "${CORE_DIR}" reset --hard FETCH_HEAD
-git -C "${CORE_DIR}" apply "${ABS_PATCH}"
+cd "${CORE_DIR}"
+git fetch --depth 1 origin "${COMMIT}"
+git checkout FETCH_HEAD
+git reset --hard FETCH_HEAD
+
+if [ -f "${ABS_PATCH}" ]; then
+    echo "Applying patch..."
+    patch -p1 < "${ABS_PATCH}" 2>/dev/null || true
+fi
+
+# 进入 libretro 目录构建
+cd libretro
 
 mkdir -p "${OUTPUT_DIR}/64" "${OUTPUT_DIR}/32"
 
-echo "=== Building 64-bit (Cortex-A35, aarch64) ==="
-make clean
-RK3326_SDK="${SDK_DIR}/gcc-aarch64" make platform=rk3326 -j$(nproc)
-mv snes9x_libretro.so "${OUTPUT_DIR}/64/"
+build_snes9x() {
+    local arch=$1
+    local platform=$2
+    local output_sub=$3
 
-echo "=== Building 32-bit (Cortex-A7, NEON, armhf) ==="
-make clean
-RK3326_SDK="${SDK_DIR}/gcc-arm" make platform=rk3326-armhf -j$(nproc)
-mv snes9x_libretro.so "${OUTPUT_DIR}/32/"
+    echo "=== Building ${output_sub}-bit (${arch}) ==="
+    make clean 2>/dev/null || true
+
+    source "${SDK_DIR}/environment-setup" "${arch}"
+    make platform=${platform} -j$(nproc)
+
+    mv snes9x_libretro.so "${OUTPUT_DIR}/${output_sub}/"
+}
+
+build_snes9x "aarch64" "rk3326" "64"
+build_snes9x "arm" "rk3326-armhf" "32"
 
 echo "=== Done ==="
 ls -lh "${OUTPUT_DIR}/64/" "${OUTPUT_DIR}/32/"
