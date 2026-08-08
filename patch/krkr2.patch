@@ -1,0 +1,83 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f4902e1..734992e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -168,6 +168,7 @@ if(TARGET ${PROJECT_NAME})
+             PkgConfig::SDL2_HOST
+             PkgConfig::AVUTIL_HOST
+             JPEG::JPEG
++            stdc++fs
+         )
+         if(TARGET engine_api)
+             target_link_libraries(${PROJECT_NAME} PRIVATE engine_api)
+diff --git a/cmake/toolchains/arkos-rk3326-aarch64.cmake b/cmake/toolchains/arkos-rk3326-aarch64.cmake
+index 64afb7b..58d621e 100644
+--- a/cmake/toolchains/arkos-rk3326-aarch64.cmake
++++ b/cmake/toolchains/arkos-rk3326-aarch64.cmake
+@@ -1,36 +1,29 @@
+ set(CMAKE_SYSTEM_NAME Linux)
+ set(CMAKE_SYSTEM_PROCESSOR aarch64)
+ 
+-# ArkOS cross-compilation toolchain for RK3326 (ODROID-GO Advance, etc.)
+-set(ARKOS_TOOLCHAIN_ROOT
+-    "/opt/toolchains/gcc-arm-9.2-2019.12-x86_64-aarch64-none-linux-gnu"
+-    CACHE PATH "ArkOS cross toolchain root")
+-set(ARKOS_TARGET_TRIPLE "aarch64-none-linux-gnu")
+-set(ARKOS_SYSROOT
+-    "/home/lcdyk/flycast/sysroot"
+-    CACHE PATH "ArkOS sysroot with libraries")
++set(SDK_DIR "${CMAKE_CURRENT_LIST_DIR}/../../../rk3326-sdk-proper")
++set(SYSROOT "${SDK_DIR}/gcc-aarch64/aarch64-linux-gnu/libc")
+ 
+-set(CMAKE_C_COMPILER
+-    "${ARKOS_TOOLCHAIN_ROOT}/bin/aarch64-none-linux-gnu-gcc")
+-set(CMAKE_CXX_COMPILER
+-    "${ARKOS_TOOLCHAIN_ROOT}/bin/aarch64-none-linux-gnu-g++")
+-set(CMAKE_SYSROOT "${ARKOS_SYSROOT}")
++set(CMAKE_C_COMPILER "${SDK_DIR}/gcc-aarch64/bin/aarch64-linux-gnu-gcc")
++set(CMAKE_CXX_COMPILER "${SDK_DIR}/gcc-aarch64/bin/aarch64-linux-gnu-g++")
++set(CMAKE_AR "${SDK_DIR}/gcc-aarch64/bin/aarch64-linux-gnu-ar")
++set(CMAKE_RANLIB "${SDK_DIR}/gcc-aarch64/bin/aarch64-linux-gnu-ranlib")
++set(CMAKE_STRIP "${SDK_DIR}/gcc-aarch64/bin/aarch64-linux-gnu-strip")
++set(CMAKE_SYSROOT "${SYSROOT}")
+ 
+-list(APPEND CMAKE_FIND_ROOT_PATH "${ARKOS_SYSROOT}")
++set(CMAKE_C_FLAGS "--sysroot=${SYSROOT} -march=armv8-a+crc -mtune=cortex-a35 -DEGL_NO_X11 -DMESA_EGL_NO_X11_HEADERS")
++set(CMAKE_CXX_FLAGS "--sysroot=${SYSROOT} -march=armv8-a+crc -mtune=cortex-a35 -DEGL_NO_X11 -DMESA_EGL_NO_X11_HEADERS -fpermissive")
++set(CMAKE_EXE_LINKER_FLAGS "--sysroot=${SYSROOT} -L${SYSROOT}/usr/lib/aarch64-linux-gnu -ldl -lstdc++fs -lfmt -Wl,--allow-shlib-undefined -Wl,-Bstatic -lfmt -Wl,-Bdynamic")
++set(CMAKE_SHARED_LINKER_FLAGS "--sysroot=${SYSROOT} -L${SYSROOT}/usr/lib/aarch64-linux-gnu -Wl,--allow-shlib-undefined")
++
++list(APPEND CMAKE_FIND_ROOT_PATH "${SYSROOT}")
+ set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+ set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+ set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+ set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+ 
+-set(ENV{PKG_CONFIG_SYSROOT_DIR} "${ARKOS_SYSROOT}")
+-set(ENV{PKG_CONFIG_LIBDIR}
+-    "${ARKOS_SYSROOT}/usr/lib/aarch64-linux-gnu/pkgconfig:${ARKOS_SYSROOT}/usr/lib/pkgconfig:${ARKOS_SYSROOT}/usr/share/pkgconfig")
+-
+-# ArkOS-specific flags for RK3326 (Cortex-A35)
+-set(CMAKE_C_FLAGS_INIT "-mcpu=cortex-a53 -mtune=cortex-a53 -DEGL_NO_X11 -DMESA_EGL_NO_X11_HEADERS")
+-set(CMAKE_CXX_FLAGS_INIT "-mcpu=cortex-a53 -mtune=cortex-a53 -DEGL_NO_X11 -DMESA_EGL_NO_X11_HEADERS -fpermissive")
+-set(CMAKE_EXE_LINKER_FLAGS_INIT "-static-libstdc++ -ldl -Wl,--allow-shlib-undefined -L${ARKOS_SYSROOT}/usr/lib/aarch64-linux-gnu")
+-set(CMAKE_SHARED_LINKER_FLAGS_INIT "-static-libstdc++ -Wl,--allow-shlib-undefined -L${ARKOS_SYSROOT}/usr/lib/aarch64-linux-gnu")
+-
+ set(CMAKE_LIBRARY_ARCHITECTURE "aarch64-linux-gnu")
+ set(LINUX ON CACHE BOOL "Build the Linux platform host" FORCE)
++
++# Add deps install dir to find root path
++list(APPEND CMAKE_FIND_ROOT_PATH "${CMAKE_CURRENT_LIST_DIR}/../../../krkr2-deps/install")
+diff --git a/cpp/core/tjs2/CMakeLists.txt b/cpp/core/tjs2/CMakeLists.txt
+index 2428546..0a3286d 100644
+--- a/cpp/core/tjs2/CMakeLists.txt
++++ b/cpp/core/tjs2/CMakeLists.txt
+@@ -136,7 +136,7 @@ target_include_directories(${PROJECT_NAME}
+         $<INSTALL_INTERFACE:include/tjs2/parser>
+ )
+ 
+-find_package(Boost COMPONENTS locale REQUIRED NO_MODULE)
++find_package(Boost REQUIRED COMPONENTS locale MODULE)
+ find_package(fmt CONFIG REQUIRED)
+ find_package(spdlog CONFIG REQUIRED)
+ find_package(oniguruma CONFIG REQUIRED)
