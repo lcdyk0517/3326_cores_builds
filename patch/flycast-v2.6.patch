@@ -1,0 +1,40 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8340288..580d0fc 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -60,7 +60,7 @@ if(CMAKE_CXX_COMPILER MATCHES "webos" OR
+ 	set(WEBOS ON)
+ endif()
+ 
+-set(USE_HOST_SDL_DEFAULT OFF)
++set(USE_HOST_SDL_DEFAULT ON)
+ if(NOT APPLE AND (NOT UNIX OR CMAKE_SYSTEM_NAME MATCHES "(FreeBSD|OpenBSD|NetBSD)"))
+ 	set(USE_HOST_SDL_DEFAULT ON)
+ endif()
+@@ -520,8 +520,15 @@ if(NOT LIBRETRO)
+ 		add_subdirectory(core/sdl)
+ 
+ 		if((UNIX AND NOT APPLE) OR NINTENDO_SWITCH)
+-			find_package(CURL REQUIRED)
+-			target_link_libraries(${PROJECT_NAME} PRIVATE CURL::libcurl)
++			find_package(CURL QUIET)
++			if(CURL_FOUND)
++				target_link_libraries(${PROJECT_NAME} PRIVATE CURL::libcurl)
++			else()
++				find_library(CURL_LIBRARY curl)
++				if(CURL_LIBRARY)
++					target_link_libraries(${PROJECT_NAME} PRIVATE ${CURL_LIBRARY})
++				endif()
++			endif()
+ 		endif()
+ 	endif()
+ 
+@@ -758,7 +765,7 @@ if(WIN32)
+ endif()
+ 
+ if(NOT LIBRETRO AND NOT NINTENDO_SWITCH)
+-	target_compile_definitions(${PROJECT_NAME} PRIVATE USE_ICE)
++	#target_compile_definitions(${PROJECT_NAME} PRIVATE USE_ICE)
+ 	# libjuice
+ 	option(BUILD_SHARED_LIBS "Build shared libraries" OFF)
+ 	option(NO_SERVER "Disable server support" ON)
