@@ -30,7 +30,7 @@ build_branch() {
     cd "${CORE_DIR}"
 
     # Clean and switch branch
-    git checkout -- . 2>/dev/null || true
+    git reset --hard HEAD 2>/dev/null || true
     git clean -fd 2>/dev/null || true
 
     # Fetch the branch
@@ -95,6 +95,16 @@ build_branch() {
         ${extra_cmake_args} \
         -DGIT_EXECUTABLE=/usr/bin/git \
         -DPKG_CONFIG_EXECUTABLE=${PKG_CONFIG}
+
+    # Fix Json ExternalProject git issue
+    if [ -d "src/retro_arena/Json/src/Json" ]; then
+        cd src/retro_arena/Json/src/Json
+        git init 2>/dev/null || true
+        git add -A 2>/dev/null || true
+        git commit -m "init" 2>/dev/null || true
+        git tag -f v3.2.0 HEAD 2>/dev/null || true
+        cd "${CORE_DIR}/build"
+    fi
 
     make -j$(nproc)
     # make -j2
