@@ -1,0 +1,51 @@
+diff --git a/Makefile b/Makefile
+index 34b050e..56a1b0d 100644
+--- a/Makefile
++++ b/Makefile
+@@ -331,9 +331,45 @@ else ifeq ($(platform), classic_armv8_a35)
+ 	CPU_ARCH := arm
+ 	ARM = 1
+ 	HAVE_ARMv6 = 1
+-	CFLAGS += -march=armv8-a
++ 	CFLAGS += -march=armv8-a
+ 	LDFLAGS += -static-libgcc -static-libstdc++
+ 
++# RK3326 (Cortex-A35, aarch64)
++else ifeq ($(platform), rk3326)
++	TARGET := $(TARGET_NAME)_libretro.so
++	fpic := -fPIC
++	CC ?= aarch64-linux-gnu-gcc
++	CXX ?= aarch64-linux-gnu-g++
++	AR ?= aarch64-linux-gnu-ar
++	LD = $(CC)
++	LDFLAGS += $(fpic) -shared -Wl,--version-script=link.T
++	CXXFLAGS += -O3 -fomit-frame-pointer -ffast-math
++	CXXFLAGS += -mcpu=cortex-a35 -mtune=cortex-a35
++	CXXFLAGS += -ftree-vectorize -ftree-loop-vectorize
++	CXXFLAGS += -fipa-pta -fno-signaling-nans -fno-math-errno
++	CXXFLAGS += -fmerge-all-constants
++	CFLAGS += $(CXXFLAGS)
++
++# RK3326 (Cortex-A7, armhf, 32-bit, NEON)
++else ifeq ($(platform), rk3326-armhf)
++	TARGET := $(TARGET_NAME)_libretro.so
++	fpic := -fPIC
++	CC ?= arm-linux-gnueabihf-gcc
++	CXX ?= arm-linux-gnueabihf-g++
++	AR ?= arm-linux-gnueabihf-ar
++	LD = $(CC)
++	LDFLAGS += $(fpic) -shared -Wl,--version-script=link.T
++	CXXFLAGS += -O3 -fomit-frame-pointer -ffast-math
++	CXXFLAGS += -mcpu=cortex-a7 -mtune=cortex-a7
++	CXXFLAGS += -mfpu=neon-vfpv4 -mfloat-abi=hard
++	CXXFLAGS += -ftree-vectorize -ftree-loop-vectorize -ftree-loop-distribute-patterns
++	CXXFLAGS += -funsafe-math-optimizations -fno-trapping-math -ffinite-math-only -fno-signed-zeros -fassociative-math -freciprocal-math
++	CXXFLAGS += -fipa-pta -fno-signaling-nans -fno-math-errno
++	CXXFLAGS += -fmerge-all-constants
++	CFLAGS += $(CXXFLAGS)
++	HAVE_NEON = 1
++	ARCH = arm
++
+ # Generic ARM-hf
+ else ifeq ($(platform), armhf)
+ 	CFLAGS += $(fpic)

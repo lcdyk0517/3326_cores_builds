@@ -1,0 +1,61 @@
+diff --git a/Makefile b/Makefile
+index 7ab9c6c..715eaf7 100644
+--- a/Makefile
++++ b/Makefile
+@@ -435,6 +435,56 @@ else ifeq ($(platform), classic_armv8_a35)
+    LDFLAGS += $(SHARED)
+ #######################################
+ 
++# RK3326 (Cortex-A35, aarch64)
++else ifeq ($(platform), rk3326)
++	TARGETLIB := $(TARGET_NAME)_libretro.so
++	PTR64 = 1
++	TARGETOS=linux
++	EXTRA_RULES = 1
++	ARM_ENABLED = 1
++	fpic := -fPIC
++	CC ?= aarch64-linux-gnu-gcc
++	CXX ?= aarch64-linux-gnu-g++
++	AR ?= aarch64-linux-gnu-ar
++	LD = $(CC)
++	SHARED := -shared -Wl,--version-script=src/osd/retro/link.T
++	CXXFLAGS += -O3 -fomit-frame-pointer -ffast-math
++	CXXFLAGS += -mcpu=cortex-a35 -mtune=cortex-a35
++	CXXFLAGS += -ftree-vectorize -ftree-loop-vectorize
++	CXXFLAGS += -fipa-pta -fno-signaling-nans -fno-math-errno
++	CXXFLAGS += -fmerge-all-constants
++	CFLAGS += $(CXXFLAGS)
++	BUILD_ZLIB=1
++	LIBS += -lstdc++ -lpthread
++	LDFLAGS += $(SHARED)
++
++# RK3326 (Cortex-A7, armhf, 32-bit, NEON)
++else ifeq ($(platform), rk3326-armhf)
++	TARGETLIB := $(TARGET_NAME)_libretro.so
++	PTR64 = 0
++	TARGETOS=linux
++	EXTRA_RULES = 1
++	ARM_ENABLED = 1
++	fpic := -fPIC
++	CC ?= arm-linux-gnueabihf-gcc
++	CXX ?= arm-linux-gnueabihf-g++
++	AR ?= arm-linux-gnueabihf-ar
++	LD = $(CC)
++	SHARED := -shared -Wl,--version-script=src/osd/retro/link.T
++	CXXFLAGS += -O3 -fomit-frame-pointer -ffast-math
++	CXXFLAGS += -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard
++	CXXFLAGS += -ftree-vectorize -ftree-loop-vectorize -ftree-loop-distribute-patterns
++	CXXFLAGS += -funsafe-math-optimizations -fno-trapping-math -ffinite-math-only -fno-signed-zeros -fassociative-math -freciprocal-math
++	CXXFLAGS += -fipa-pta -fno-signaling-nans -fno-math-errno
++	CXXFLAGS += -fmerge-all-constants
++	CFLAGS += $(CXXFLAGS)
++	HAVE_NEON = 1
++	ARCH = arm
++	BUILTIN_GPU = neon
++	BUILD_ZLIB=1
++	LIBS += -lstdc++ -lpthread
++	LDFLAGS += $(SHARED)
++
+ #   LITE:=1
+ # Raspberry Pi 2/3
+ else ifneq (,$(findstring rpi,$(platform)))

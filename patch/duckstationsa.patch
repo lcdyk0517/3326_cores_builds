@@ -1,0 +1,703 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a02270e70..dbb489534 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -40,6 +40,7 @@ if(SUPPORTS_WAYLAND)
+ endif()
+ if((LINUX OR FREEBSD) OR ANDROID)
+   option(USE_EGL "Support EGL OpenGL context creation" ON)
++  option(USE_MALI "Link with libmali for EGL support" OFF)
+ endif()
+ if((LINUX OR FREEBSD) AND NOT ANDROID)
+   option(USE_DRMKMS "Support DRM/KMS OpenGL contexts" OFF)
+@@ -232,7 +233,7 @@ elseif(${CMAKE_SYSTEM_PROCESSOR} STREQUAL "x86" OR ${CMAKE_SYSTEM_PROCESSOR} STR
+ elseif(${CMAKE_SYSTEM_PROCESSOR} STREQUAL "aarch64" OR ${CMAKE_SYSTEM_PROCESSOR} STREQUAL "arm64")
+   set(CPU_ARCH "aarch64")
+ elseif(${CMAKE_SYSTEM_PROCESSOR} STREQUAL "arm" OR ${CMAKE_SYSTEM_PROCESSOR} STREQUAL "armv7-a" OR
+-       ${CMAKE_SYSTEM_PROCESSOR} STREQUAL "armv7l")
++       ${CMAKE_SYSTEM_PROCESSOR} STREQUAL "armv7l" OR ${CMAKE_SYSTEM_PROCESSOR} STREQUAL "armv8l")
+   set(CPU_ARCH "aarch32")
+   if(ANDROID)
+     # Force ARM mode, since apparently ANDROID_ARM_MODE isn't working..
+@@ -240,8 +241,13 @@ elseif(${CMAKE_SYSTEM_PROCESSOR} STREQUAL "arm" OR ${CMAKE_SYSTEM_PROCESSOR} STR
+     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -marm")
+   else()
+     # Enable NEON.
+-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -marm -march=armv7-a")
+-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -marm -march=armv7-a")
++    if(${CMAKE_SYSTEM_PROCESSOR} STREQUAL "armv8l")
++      set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -marm -mtune=cortex-a35")
++      set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -marm -mtune=cortex-a35")
++    else()
++      set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -marm -march=armv7-a")
++      set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -marm -march=armv7-a")
++    endif()
+   endif()
+ else()
+   message(FATAL_ERROR "Unknown system processor: " ${CMAKE_SYSTEM_PROCESSOR})
+diff --git a/CMakeModules/FindEGL.cmake b/CMakeModules/FindEGL.cmake
+index 48e517287..978c8d4c6 100644
+--- a/CMakeModules/FindEGL.cmake
++++ b/CMakeModules/FindEGL.cmake
+@@ -86,6 +86,17 @@ find_library(EGL_LIBRARY
+         ${PKG_EGL_LIBRARY_DIRS}
+ )
+ 
++if(USE_MALI)
++pkg_check_modules(PKG_MALI QUIET mali)
++find_library(MALI_LIBRARY
++    NAMES
++        mali
++    HINTS
++        ${PKG_MALI_LIBRARY_DIRS}
++)
++endif()
++
++
+ # NB: We do *not* use the version information from pkg-config, as that
+ #     is the implementation version (eg: the Mesa version)
+ if(EGL_INCLUDE_DIR)
+@@ -117,7 +128,11 @@ endif()
+ 
+ cmake_push_check_state(RESET)
+ list(APPEND CMAKE_REQUIRED_LIBRARIES "${EGL_LIBRARY}")
++if(USE_MALI)
++list(APPEND CMAKE_REQUIRED_LIBRARIES "${MALI_LIBRARY}")
++endif()
+ list(APPEND CMAKE_REQUIRED_INCLUDES "${EGL_INCLUDE_DIR}")
++list(APPEND CMAKE_REQUIRED_DEFINITIONS "-DEGL_NO_X11 -DUSE_X11=NO")
+ 
+ check_cxx_source_compiles("
+ #include <EGL/egl.h>
+@@ -161,7 +176,11 @@ endif()
+ mark_as_advanced(EGL_LIBRARY EGL_INCLUDE_DIR HAVE_EGL)
+ 
+ # compatibility variables
++if (USE_MALI)
++set(EGL_LIBRARIES ${EGL_LIBRARY} ${MALI_LIBRARY})
++else()
+ set(EGL_LIBRARIES ${EGL_LIBRARY})
++endif()
+ set(EGL_INCLUDE_DIRS ${EGL_INCLUDE_DIR})
+ set(EGL_VERSION_STRING ${EGL_VERSION})
+ 
+diff --git a/CMakeModules/FindLIBEVDEV.cmake b/CMakeModules/FindLIBEVDEV.cmake
+index b560a27f6..f2c8adce6 100644
+--- a/CMakeModules/FindLIBEVDEV.cmake
++++ b/CMakeModules/FindLIBEVDEV.cmake
+@@ -11,8 +11,7 @@ FIND_PATH(
+     LIBEVDEV_INCLUDE_DIR libevdev/libevdev.h
+     HINTS ${PC_LIBEVDEV_INCLUDEDIR} ${PC_LIBEVDEV_INCLUDE_DIRS}
+     /usr/include
+-    /usr/local/include
+-    /usr/local/include/libevdev-1.0
++    /usr/include/libevdev-1.0
+     ${LIBEVDEV_PATH_INCLUDES}
+ )
+ 
+diff --git a/dep/glad/CMakeLists.txt b/dep/glad/CMakeLists.txt
+index 24a4fb45f..59eb66e5e 100644
+--- a/dep/glad/CMakeLists.txt
++++ b/dep/glad/CMakeLists.txt
+@@ -17,8 +17,9 @@ if(WIN32)
+   target_sources(glad PRIVATE src/glad_wgl.c)
+ else()
+   if(USE_EGL)
++    target_compile_definitions(glad PRIVATE -DEGL_NO_X11)
+     target_sources(glad PRIVATE src/glad_egl.c)
+-    target_link_libraries(glad PRIVATE EGL::EGL)
++    target_link_libraries(glad PRIVATE EGL)
+   endif()
+   if(USE_X11)
+     target_sources(glad PRIVATE src/glad_glx.c)
+diff --git a/src/common/CMakeLists.txt b/src/common/CMakeLists.txt
+index f3b2de432..16d72d259 100644
+--- a/src/common/CMakeLists.txt
++++ b/src/common/CMakeLists.txt
+@@ -204,12 +204,13 @@ if(USE_EGL)
+     )
+   endif()
+   if(USE_DRMKMS)
++    target_compile_definitions(common PRIVATE "-DEGL_NO_X11=1")
+     target_compile_definitions(common PRIVATE "-DUSE_GBM=1")
+     target_sources(common PRIVATE
+       gl/context_egl_gbm.cpp
+       gl/context_egl_gbm.h
+     )
+-    target_link_libraries(common PUBLIC GBM::GBM)
++    target_link_libraries(common PUBLIC gbm EGL)
+   endif()
+   if(USE_FBDEV)
+     target_compile_definitions(common PRIVATE "-DUSE_FBDEV=1")
+diff --git a/src/common/file_system.cpp b/src/common/file_system.cpp
+index 5642d17be..8aae48548 100644
+--- a/src/common/file_system.cpp
++++ b/src/common/file_system.cpp
+@@ -750,6 +750,9 @@ std::string GetDisplayNameFromPath(const std::string_view& path)
+ 
+ std::string_view GetPathDirectory(const std::string_view& path)
+ {
++
++  return "/home/ark/.config/duckstation";
++
+   std::string::size_type pos = GetLastSeperatorPosition(path, false);
+   if (pos == std::string_view::npos)
+     return {};
+@@ -1959,6 +1962,8 @@ bool FileSystem::DeleteDirectory(const char* Path, bool Recursive)
+ 
+ std::string GetProgramPath()
+ {
++  return "/home/ark/.config/duckstation";
++
+   std::wstring buffer;
+   buffer.resize(MAX_PATH);
+ 
+@@ -2405,6 +2410,8 @@ bool DeleteDirectory(const char* Path, bool Recursive)
+ 
+ std::string GetProgramPath()
+ {
++  return "/home/ark/.config/duckstation";
++
+ #if defined(__linux__)
+   static const char* exeFileName = "/proc/self/exe";
+ 
+diff --git a/src/common/gl/program.h b/src/common/gl/program.h
+index d877a4622..3fa9a7a74 100644
+--- a/src/common/gl/program.h
++++ b/src/common/gl/program.h
+@@ -40,6 +40,7 @@ public:
+   void Destroy();
+ 
+   int RegisterUniform(const char* name);
++  GLint GetUniformLocation(int index) const { return m_uniform_locations[index]; }
+   void Uniform1ui(int index, u32 x) const;
+   void Uniform2ui(int index, u32 x, u32 y) const;
+   void Uniform3ui(int index, u32 x, u32 y, u32 z) const;
+@@ -97,6 +98,6 @@ private:
+   GLuint m_fragment_shader_id = 0;
+ 
+   std::vector<GLint> m_uniform_locations;
+-};
++}; // namespace GL
+ 
+ } // namespace GL
+\ No newline at end of file
+diff --git a/src/core/host_display.cpp b/src/core/host_display.cpp
+index d0469fd3b..790be30f6 100644
+--- a/src/core/host_display.cpp
++++ b/src/core/host_display.cpp
+@@ -103,6 +103,11 @@ bool HostDisplay::GetHostRefreshRate(float* refresh_rate)
+   return WindowInfo::QueryRefreshRateForWindow(m_window_info, refresh_rate);
+ }
+ 
++bool HostDisplay::SetDisplayRotation(Rotation rotation)
++{
++  return false;
++}
++
+ void HostDisplay::SetSoftwareCursor(std::unique_ptr<HostDisplayTexture> texture, float scale /*= 1.0f*/)
+ {
+   m_cursor_texture = std::move(texture);
+diff --git a/src/core/host_display.h b/src/core/host_display.h
+index 17dac6a80..b73746c89 100644
+--- a/src/core/host_display.h
++++ b/src/core/host_display.h
+@@ -60,6 +60,15 @@ public:
+     std::vector<std::string> fullscreen_modes;
+   };
+ 
++  enum class Rotation
++  {
++    None,
++    R90Degrees,
++    R180Degrees,
++    R270Degrees,
++    Count
++  };
++
+   virtual ~HostDisplay();
+ 
+   ALWAYS_INLINE const WindowInfo& GetWindowInfo() const { return m_window_info; }
+@@ -199,6 +208,7 @@ public:
+   virtual bool SetDisplayPixels(HostDisplayPixelFormat format, u32 width, u32 height, const void* buffer, u32 pitch);
+ 
+   virtual bool GetHostRefreshRate(float* refresh_rate);
++  virtual bool SetDisplayRotation(Rotation rotation);
+ 
+   void SetDisplayLinearFiltering(bool enabled) { m_display_linear_filtering = enabled; }
+   void SetDisplayTopMargin(s32 height) { m_display_top_margin = height; }
+@@ -281,6 +291,7 @@ protected:
+ 
+   s32 m_display_top_margin = 0;
+   Alignment m_display_alignment = Alignment::Center;
++  Rotation m_display_rotation = Rotation::None;
+ 
+   std::unique_ptr<HostDisplayTexture> m_cursor_texture;
+   float m_cursor_texture_scale = 1.0f;
+diff --git a/src/duckstation-nogui/CMakeLists.txt b/src/duckstation-nogui/CMakeLists.txt
+index d362c7665..8022f62f9 100644
+--- a/src/duckstation-nogui/CMakeLists.txt
++++ b/src/duckstation-nogui/CMakeLists.txt
+@@ -27,6 +27,10 @@ if(USE_EVDEV)
+   target_compile_definitions(duckstation-nogui PRIVATE "-DUSE_LIBEVDEV=1")
+   target_include_directories(duckstation-nogui PRIVATE ${LIBEVDEV_INCLUDE_DIRS})
+   target_link_libraries(duckstation-nogui PRIVATE ${LIBEVDEV_LIBRARIES})
++if (USE_MALI)
++  target_link_libraries(duckstation-nogui PRIVATE ${MALI_LIBRARY})
++endif()
++
+ endif()
+ 
+ if(USE_DRMKMS)
+diff --git a/src/duckstation-nogui/nogui_host_interface.cpp b/src/duckstation-nogui/nogui_host_interface.cpp
+index ce6219065..5b28e3c9a 100644
+--- a/src/duckstation-nogui/nogui_host_interface.cpp
++++ b/src/duckstation-nogui/nogui_host_interface.cpp
+@@ -18,6 +18,8 @@
+ #include "imgui.h"
+ #include "imgui_internal.h"
+ #include "imgui_stdlib.h"
++#include <cstdio>
++#include <cstdlib>
+ #include <cinttypes>
+ #include <cmath>
+ Log_SetChannel(NoGUIHostInterface);
+@@ -105,10 +107,10 @@ bool NoGUIHostInterface::CreateDisplay(bool fullscreen)
+   Assert(!m_display);
+   switch (g_settings.gpu_renderer)
+   {
+-    case GPURenderer::HardwareVulkan:
++/*    case GPURenderer::HardwareVulkan:
+       m_display = std::make_unique<FrontendCommon::VulkanHostDisplay>();
+       break;
+-
++*/
+     case GPURenderer::HardwareOpenGL:
+ #ifndef _WIN32
+     default:
+@@ -140,6 +142,21 @@ bool NoGUIHostInterface::CreateDisplay(bool fullscreen)
+     return false;
+   }
+ 
++  FILE *fp = popen("/usr/local/bin/console_detect -o", "r");
++  if (fp) {
++    char rotbuf[16];
++    if (fgets(rotbuf, sizeof(rotbuf), fp)) {
++      int rotation = atoi(rotbuf);
++      switch(rotation) {
++        case 90:  m_display->SetDisplayRotation(HostDisplay::Rotation::R90Degrees); break;
++        case 180: m_display->SetDisplayRotation(HostDisplay::Rotation::R180Degrees); break;
++        case 270: m_display->SetDisplayRotation(HostDisplay::Rotation::R270Degrees); break;
++        default: break;
++      }
++    }
++    pclose(fp);
++  }
++
+   if (fullscreen)
+     SetFullscreen(true);
+ 
+diff --git a/src/duckstation-qt/qthostinterface.cpp b/src/duckstation-qt/qthostinterface.cpp
+index 5c39cb9d7..59e015f6d 100644
+--- a/src/duckstation-qt/qthostinterface.cpp
++++ b/src/duckstation-qt/qthostinterface.cpp
+@@ -138,7 +138,7 @@ void QtHostInterface::installTranslator()
+   const QString language(QString::fromStdString(GetStringSettingValue("Main", "Language", "en")));
+ 
+   // install the base qt translation first
+-  const QString base_dir(QStringLiteral("%1/translations").arg(qApp->applicationDirPath()));
++  const QString base_dir(QStringLiteral("%1/translations").arg("/home/ark/.config/duckstation"));
+   const QString base_path(QStringLiteral("%1/qtbase_%2.qm").arg(base_dir).arg(language));
+   if (QFile::exists(base_path))
+   {
+diff --git a/src/frontend-common/opengl_host_display.cpp b/src/frontend-common/opengl_host_display.cpp
+index 7092b455c..ff1c79396 100644
+--- a/src/frontend-common/opengl_host_display.cpp
++++ b/src/frontend-common/opengl_host_display.cpp
+@@ -203,6 +203,77 @@ void OpenGLHostDisplay::UpdateDisplayPixelsTextureFilter()
+   m_display_texture_is_linear_filtered = m_display_linear_filtering;
+ }
+ 
++bool OpenGLHostDisplay::SetDisplayRotation(Rotation rotation)
++{
++  m_display_rotation = rotation;
++  UpdateDisplayRotationFramebuffer();
++  return true;
++}
++
++void OpenGLHostDisplay::UpdateDisplayRotationFramebuffer()
++{
++  m_window_info.surface_width = m_gl_context->GetSurfaceWidth();
++  m_window_info.surface_height = m_gl_context->GetSurfaceHeight();
++
++  if (m_display_rotation_framebuffer_fbo != 0)
++  {
++    glDeleteFramebuffers(1, &m_display_rotation_framebuffer_fbo);
++    m_display_rotation_framebuffer_fbo = 0;
++    glDeleteTextures(1, &m_display_rotation_framebuffer_texture);
++    m_display_rotation_framebuffer_texture = 0;
++  }
++
++  if (m_display_rotation != Rotation::None)
++  {
++    if (m_display_rotation_framebuffer_texture == 0)
++      glGenTextures(1, &m_display_rotation_framebuffer_texture);
++    if (m_display_rotation_framebuffer_fbo == 0)
++      glGenFramebuffers(1, &m_display_rotation_framebuffer_fbo);
++
++    if (m_display_rotation == Rotation::R90Degrees || m_display_rotation == Rotation::R270Degrees)
++      std::swap(m_window_info.surface_width, m_window_info.surface_height);
++
++    GLint old_texture;
++    glGetIntegerv(GL_TEXTURE_BINDING_2D, &old_texture);
++
++    glBindTexture(GL_TEXTURE_2D, m_display_rotation_framebuffer_texture);
++
++    if (GLAD_GL_ARB_texture_storage || GLAD_GL_ES_VERSION_3_1)
++    {
++      glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, m_window_info.surface_width, m_window_info.surface_height);
++    }
++    else
++    {
++      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, m_window_info.surface_width, m_window_info.surface_height, 0, GL_RGBA,
++                   GL_UNSIGNED_BYTE, nullptr);
++    }
++
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1);
++
++    const GLenum framebuffer_binding = m_use_gles2_draw_path ? GL_FRAMEBUFFER : GL_DRAW_FRAMEBUFFER;
++    GLint old_framebuffer;
++    glGetIntegerv(m_use_gles2_draw_path ? GL_FRAMEBUFFER_BINDING : GL_DRAW_FRAMEBUFFER_BINDING, &old_framebuffer);
++
++    glBindFramebuffer(framebuffer_binding, m_display_rotation_framebuffer_fbo);
++    glFramebufferTexture2D(framebuffer_binding, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
++                           m_display_rotation_framebuffer_texture, 0);
++    Assert(glCheckFramebufferStatus(framebuffer_binding) == GL_FRAMEBUFFER_COMPLETE);
++
++    glBindFramebuffer(framebuffer_binding, old_framebuffer);
++    glBindTexture(GL_TEXTURE_2D, old_texture);
++  }
++
++  if (ImGui::GetCurrentContext())
++  {
++    ImGui::GetIO().DisplaySize =
++      ImVec2(static_cast<float>(m_window_info.surface_width), static_cast<float>(m_window_info.surface_height));
++  }
++}
++
+ bool OpenGLHostDisplay::SupportsDisplayPixelFormat(HostDisplayPixelFormat format) const
+ {
+   const auto [gl_internal_format, gl_format, gl_type] = GetPixelFormatMapping(m_gl_context->IsGLES(), format);
+@@ -435,7 +506,7 @@ bool OpenGLHostDisplay::InitializeRenderDevice(std::string_view shader_cache_dir
+       glDebugMessageCallback(GLDebugCallback, nullptr);
+ 
+     glEnable(GL_DEBUG_OUTPUT);
+-    // glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
++    glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
+   }
+ 
+   if (!CreateResources())
+@@ -484,7 +555,17 @@ bool OpenGLHostDisplay::ChangeRenderWindow(const WindowInfo& new_wi)
+     return false;
+   }
+ 
+-  m_window_info = m_gl_context->GetWindowInfo();
++  m_window_info = new_wi;
++  m_window_info.surface_width = m_gl_context->GetSurfaceWidth();
++  m_window_info.surface_height = m_gl_context->GetSurfaceHeight();
++
++  if (ImGui::GetCurrentContext())
++  {
++    ImGui::GetIO().DisplaySize.x = static_cast<float>(m_window_info.surface_width);
++    ImGui::GetIO().DisplaySize.y = static_cast<float>(m_window_info.surface_height);
++  }
++
++  UpdateDisplayRotationFramebuffer();
+   return true;
+ }
+ 
+@@ -494,7 +575,16 @@ void OpenGLHostDisplay::ResizeRenderWindow(s32 new_window_width, s32 new_window_
+     return;
+ 
+   m_gl_context->ResizeSurface(static_cast<u32>(new_window_width), static_cast<u32>(new_window_height));
+-  m_window_info = m_gl_context->GetWindowInfo();
++  m_window_info.surface_width = m_gl_context->GetSurfaceWidth();
++  m_window_info.surface_height = m_gl_context->GetSurfaceHeight();
++
++  if (ImGui::GetCurrentContext())
++  {
++    ImGui::GetIO().DisplaySize.x = static_cast<float>(m_window_info.surface_width);
++    ImGui::GetIO().DisplaySize.y = static_cast<float>(m_window_info.surface_height);
++  }
++
++  UpdateDisplayRotationFramebuffer();
+ }
+ 
+ bool OpenGLHostDisplay::SupportsFullscreen() const
+@@ -560,12 +650,17 @@ bool OpenGLHostDisplay::CreateResources()
+   {
+     static constexpr char fullscreen_quad_vertex_shader[] = R"(
+ uniform vec4 u_src_rect;
++uniform mat2 u_rotation_matrix;
+ out vec2 v_tex0;
+ 
+ void main()
+ {
+   vec2 pos = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+-  v_tex0 = u_src_rect.xy + pos * u_src_rect.zw;
++  v_tex0 = (u_src_rect.xy + pos * u_src_rect.zw);
++
++  vec2 center = vec2(0.5, 0.5);
++  v_tex0 = center + (u_rotation_matrix * (v_tex0 - center));
++
+   gl_Position = vec4(pos * vec2(2.0f, -2.0f) + vec2(-1.0f, 1.0f), 0.0f, 1.0f);
+ }
+ )";
+@@ -617,12 +712,14 @@ void main()
+ 
+     m_display_program.Bind();
+     m_display_program.RegisterUniform("u_src_rect");
++    m_display_program.RegisterUniform("u_rotation_matrix");
+     m_display_program.RegisterUniform("samp0");
+-    m_display_program.Uniform1i(1, 0);
++    m_display_program.Uniform1i(2, 0);
+     m_cursor_program.Bind();
+     m_cursor_program.RegisterUniform("u_src_rect");
++    m_cursor_program.RegisterUniform("u_rotation_matrix");
+     m_cursor_program.RegisterUniform("samp0");
+-    m_cursor_program.Uniform1i(1, 0);
++    m_cursor_program.Uniform1i(2, 0);
+ 
+     glGenVertexArrays(1, &m_display_vao);
+ 
+@@ -749,7 +846,7 @@ bool OpenGLHostDisplay::Render()
+   }
+ 
+   glDisable(GL_SCISSOR_TEST);
+-  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
++  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, m_display_rotation_framebuffer_fbo);
+   glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+   glClear(GL_COLOR_BUFFER_BIT);
+ 
+@@ -760,6 +857,12 @@ bool OpenGLHostDisplay::Render()
+ 
+   RenderSoftwareCursor();
+ 
++  if (m_display_rotation_framebuffer_fbo != 0)
++  {
++    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
++    RenderRotatedFramebuffer();
++  }
++
+   m_gl_context->SwapBuffers();
+   return true;
+ }
+@@ -833,6 +936,13 @@ void OpenGLHostDisplay::RenderDisplay()
+                 m_display_texture_view_width, m_display_texture_view_height, m_display_linear_filtering);
+ }
+ 
++static const std::array<std::array<float, 4>, static_cast<u32>(HostDisplay::Rotation::Count)> s_rotation_matrices = {{
++  {{1.0f, 0.0f, 0.0f, 1.0f}},
++  {{0.0f, 1.0f, 1.0f, 0.0f}},
++  {{-1.0f, 0.0f, 0.0f, 1.0f}},
++  {{0.0f, -1.0f, -1.0f, 0.0f}},
++}};
++
+ static void DrawFullscreenQuadES2(s32 tex_view_x, s32 tex_view_y, s32 tex_view_width, s32 tex_view_height,
+                                   s32 tex_width, s32 tex_height)
+ {
+@@ -879,6 +989,8 @@ void OpenGLHostDisplay::RenderDisplay(s32 left, s32 bottom, s32 width, s32 heigh
+       (static_cast<float>(texture_view_y) + (position_adjust * flip_adjust)) / static_cast<float>(texture_height),
+       (static_cast<float>(texture_view_width) - size_adjust) / static_cast<float>(texture_width),
+       (static_cast<float>(texture_view_height) - (size_adjust * flip_adjust)) / static_cast<float>(texture_height));
++    glUniformMatrix2fv(m_display_program.GetUniformLocation(1), 1, GL_TRUE,
++                       s_rotation_matrices[static_cast<u32>(HostDisplay::Rotation::None)].data());
+     glBindSampler(0, linear_filter ? m_display_linear_sampler : m_display_nearest_sampler);
+     glBindVertexArray(m_display_vao);
+     glDrawArrays(GL_TRIANGLES, 0, 3);
+@@ -894,6 +1006,30 @@ void OpenGLHostDisplay::RenderDisplay(s32 left, s32 bottom, s32 width, s32 heigh
+   }
+ }
+ 
++void OpenGLHostDisplay::RenderRotatedFramebuffer()
++{
++  const u32 width = m_gl_context->GetSurfaceWidth();
++  const u32 height = m_gl_context->GetSurfaceHeight();
++
++  glViewport(0, 0, width, height);
++  glDisable(GL_BLEND);
++  glDisable(GL_CULL_FACE);
++  glDisable(GL_DEPTH_TEST);
++  glDisable(GL_SCISSOR_TEST);
++  glDepthMask(GL_FALSE);
++
++  glClear(GL_COLOR_BUFFER_BIT);
++
++  m_display_program.Bind();
++  m_display_program.Uniform4f(0, 0.0f, 0.0f, 1.0f, 1.0f);
++  glUniformMatrix2fv(m_display_program.GetUniformLocation(1), 1, GL_TRUE,
++                     s_rotation_matrices[static_cast<u32>(m_display_rotation)].data());
++  glBindTexture(GL_TEXTURE_2D, m_display_rotation_framebuffer_texture);
++
++  glBindVertexArray(m_display_vao);
++  glDrawArrays(GL_TRIANGLES, 0, 3);
++}
++
+ void OpenGLHostDisplay::RenderSoftwareCursor()
+ {
+   if (!HasSoftwareCursor())
+diff --git a/src/frontend-common/opengl_host_display.h b/src/frontend-common/opengl_host_display.h
+index 23e8d7009..585ab4b50 100644
+--- a/src/frontend-common/opengl_host_display.h
++++ b/src/frontend-common/opengl_host_display.h
+@@ -51,6 +51,8 @@ public:
+ 
+   bool SetPostProcessingChain(const std::string_view& config) override;
+ 
++  bool SetDisplayRotation(Rotation rotation) override;
++
+   std::unique_ptr<HostDisplayTexture> CreateTexture(u32 width, u32 height, u32 layers, u32 levels, u32 samples,
+                                                     HostDisplayPixelFormat format, const void* data, u32 data_stride,
+                                                     bool dynamic = false) override;
+@@ -83,6 +85,8 @@ protected:
+ 
+   void BindDisplayPixelsTexture();
+   void UpdateDisplayPixelsTextureFilter();
++  void UpdateDisplayRotationFramebuffer();
++  void RenderRotatedFramebuffer();
+ 
+   void RenderDisplay();
+   void RenderImGui();
+@@ -121,6 +125,9 @@ protected:
+   u32 m_display_pixels_texture_pbo_map_size = 0;
+   std::vector<u8> m_gles_pixels_repack_buffer;
+ 
++  GLuint m_display_rotation_framebuffer_texture = 0;
++  GLuint m_display_rotation_framebuffer_fbo = 0;
++
+   PostProcessingChain m_post_processing_chain;
+   GL::Texture m_post_processing_input_texture;
+   std::unique_ptr<GL::StreamBuffer> m_post_processing_ubo;
+diff --git a/src/frontend-common/sdl_controller_interface.cpp b/src/frontend-common/sdl_controller_interface.cpp
+index e2958d274..6c8fca9d7 100644
+--- a/src/frontend-common/sdl_controller_interface.cpp
++++ b/src/frontend-common/sdl_controller_interface.cpp
+@@ -6,6 +6,7 @@
+ #include "core/host_interface.h"
+ #include "core/system.h"
+ #include "sdl_initializer.h"
++#include "fullscreen_ui.h"
+ #include <SDL.h>
+ #include <cmath>
+ Log_SetChannel(SDLControllerInterface);
+@@ -107,6 +108,8 @@ void SDLControllerInterface::PollEvents()
+ 
+ bool SDLControllerInterface::ProcessSDLEvent(const SDL_Event* event)
+ {
++  if (m_slots < 0) { m_host_interface->AddOSDMessage("State Slot set to #0", 5.f); m_slots = 0; }
++
+   switch (event->type)
+   {
+     case SDL_CONTROLLERDEVICEADDED:
+@@ -218,6 +221,7 @@ bool SDLControllerInterface::OpenGameController(int index)
+   cd.joystick_id = joystick_id;
+   cd.haptic_left_right_effect = -1;
+   cd.game_controller = gcontroller;
++  cd.hotkey_down = false;
+ 
+ #if SDL_VERSION_ATLEAST(2, 0, 9)
+   cd.use_game_controller_rumble = (SDL_GameControllerRumble(gcontroller, 0, 0, 0) == 0);
+@@ -726,15 +730,59 @@ bool SDLControllerInterface::HandleControllerButtonEvent(const SDL_ControllerBut
+     m_host_interface->SetControllerNavigationButtonState(nav_button_mapping[ev->button], pressed);
+   }
+ 
++  if (ev->button >= MAX_NUM_BUTTONS)
++    return false;
++
++  //------ Mimic Retroarch
++  if (ev->button == SDL_CONTROLLER_BUTTON_GUIDE || ev->button == SDL_CONTROLLER_BUTTON_BACK) it->hotkey_down = pressed;
++  else if (it->hotkey_down)
++  {
++    if (!pressed)
++      switch(ev->button)
++      {
++        case SDL_CONTROLLER_BUTTON_A            : m_host_interface->SaveScreenshot(); break;
++        case SDL_CONTROLLER_BUTTON_B            : m_host_interface->ResetSystem(); break;
++        case SDL_CONTROLLER_BUTTON_X            : if (FullscreenUI::HasActiveWindow()) FullscreenUI::CloseQuickMenu(); else FullscreenUI::OpenQuickMenu(); break;
++        case SDL_CONTROLLER_BUTTON_Y            : m_host_interface->ToggleWidescreen(); break;
++        case SDL_CONTROLLER_BUTTON_START        :
++        case SDL_CONTROLLER_BUTTON_LEFTSTICK    :
++        case SDL_CONTROLLER_BUTTON_RIGHTSTICK   : break;
++        case SDL_CONTROLLER_BUTTON_LEFTSHOULDER : m_host_interface->LoadState(false, m_slots); break;
++        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: m_host_interface->SaveState(false, m_slots); break;
++        case SDL_CONTROLLER_BUTTON_DPAD_UP      : m_slots = ++m_slots % 10; m_host_interface->AddOSDMessage(std::string("State Slot set to #") + (char)(0x30 + m_slots), 5.f); break;
++        case SDL_CONTROLLER_BUTTON_DPAD_DOWN    : m_slots = (m_slots + 9) % 10; m_host_interface->AddOSDMessage(std::string("State Slot set to #") + (char)(0x30 + m_slots), 5.f); break;
++        case SDL_CONTROLLER_BUTTON_DPAD_LEFT    : m_host_interface->SetRewindState(!System::IsRewinding()); break;
++        case SDL_CONTROLLER_BUTTON_DPAD_RIGHT   : m_host_interface->SetFastForwardEnabled(!m_host_interface->IsFastForwardEnabled()); break;
++        default: break;
++      }
++    else
++      switch(ev->button)
++      {
++        case SDL_CONTROLLER_BUTTON_START        : m_host_interface->RequestExit(); break;
++        case SDL_CONTROLLER_BUTTON_A            :
++        case SDL_CONTROLLER_BUTTON_B            :
++        case SDL_CONTROLLER_BUTTON_X            :
++        case SDL_CONTROLLER_BUTTON_Y            :
++        case SDL_CONTROLLER_BUTTON_LEFTSTICK    :
++        case SDL_CONTROLLER_BUTTON_RIGHTSTICK   :
++        case SDL_CONTROLLER_BUTTON_LEFTSHOULDER :
++        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:
++        case SDL_CONTROLLER_BUTTON_DPAD_UP      :
++        case SDL_CONTROLLER_BUTTON_DPAD_DOWN    :
++        case SDL_CONTROLLER_BUTTON_DPAD_LEFT    :
++        case SDL_CONTROLLER_BUTTON_DPAD_RIGHT   :
++        default: break;
++      }
++
++    return true;
++  }
++
+   if (m_host_interface->IsControllerNavigationActive())
+   {
+     // UI consumed the event
+     return true;
+   }
+ 
+-  if (ev->button >= MAX_NUM_BUTTONS)
+-    return false;
+-
+   const ButtonCallback& cb = it->button_mapping[ev->button];
+   if (cb)
+   {
+diff --git a/src/frontend-common/sdl_controller_interface.h b/src/frontend-common/sdl_controller_interface.h
+index 06963a5c8..f536533ee 100644
+--- a/src/frontend-common/sdl_controller_interface.h
++++ b/src/frontend-common/sdl_controller_interface.h
+@@ -46,7 +46,7 @@ private:
+   enum : int
+   {
+     MAX_NUM_AXES = 7,
+-    MAX_NUM_BUTTONS = 16,
++    MAX_NUM_BUTTONS = 256,
+   };
+ 
+   struct ControllerData
+@@ -57,6 +57,7 @@ private:
+     int joystick_id;
+     int player_id;
+     bool use_game_controller_rumble;
++    bool hotkey_down;
+ 
+     float deadzone = 0.25f;
+ 
+@@ -93,4 +94,5 @@ private:
+   Hook::Callback m_event_intercept_callback;
+ 
+   bool m_sdl_subsystem_initialized = false;
++  int m_slots = -1;
+ };
