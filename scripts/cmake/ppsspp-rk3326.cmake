@@ -16,8 +16,10 @@ set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
 set(PKG_CONFIG_EXECUTABLE /usr/bin/pkg-config)
-set(CMAKE_C_FLAGS_INIT "-O3")
-set(CMAKE_CXX_FLAGS_INIT "-O3 -fno-strict-aliasing")
+# On ARM64 Linux, Clang keeps a frame pointer in every function that calls another one, unless told not to. That costs
+# instructions and a register: 2-3% of the time of PPSSPP's graphics thread.
+set(CMAKE_C_FLAGS_INIT "-O3 -fomit-frame-pointer")
+set(CMAKE_CXX_FLAGS_INIT "-O3 -fomit-frame-pointer -fno-strict-aliasing")
 set(CMAKE_EXE_LINKER_FLAGS_INIT "--ld-path=/usr/bin/aarch64-linux-gnu-ld.bfd -Wl,-rpath-link,${SYSROOT}/usr/lib/aarch64-linux-gnu -Wl,-rpath-link,${SYSROOT}/lib/aarch64-linux-gnu")
 set(CMAKE_SHARED_LINKER_FLAGS_INIT "${CMAKE_EXE_LINKER_FLAGS_INIT}")
 set(CMAKE_CXX_STANDARD_LIBRARIES "-lstdc++fs")

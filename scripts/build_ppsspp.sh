@@ -122,9 +122,9 @@ build_ppsspp() {
             require_file "${SYSROOT}/usr/lib/cmake/SDL3_ttf/SDL3_ttfConfig.cmake" "The SDK's SDL3_ttf package is required to build against."
             require_file "${SYSROOT}/usr/lib/libSDL3_ttf.so.0" "The SDK's SDL3_ttf library is required to link against."
             # Clang profile of PPSSPP itself, about 20% faster with ThinLTO. It's from a build with
-            # -fprofile-instr-generate that ran the intro and fights of a game on the console (CPU
-            # limited, Vulkan). Code that changed since is just built without it, so it only needs
-            # a new one when the speed gain gets lost.
+            # -fprofile-instr-generate -fprofile-update=atomic that ran eight games on the console,
+            # half a minute each (Vulkan). Code that changed since is just built without it, so it only
+            # needs a new one when the speed gain gets lost.
             profile="${ROOT_DIR}/patch/ppsspp.profdata.xz"
             require_file "${profile}" "The PPSSPP profile is required."
             command -v xz >/dev/null || fail "Missing build tool: xz"
