@@ -129,6 +129,9 @@ Copies all available built cores, emulators, assets and runtime libraries into
 the ArkOS4Clone checkout's `rootfs/` layers. Missing builds are skipped.
 Launchers, user configuration and unbuilt cores are preserved; compressed
 cores are updated too.
+The exception is PPSSPP: its default settings are in
+`scripts/ppsspp-defaults/ppsspp.ini`, and installing its build replaces the ones
+in ArkOS4Clone. Change them here.
 
 The dArkOS layer is the shared base (ArkOS images apply the ArkOS layer on top
 of it), so cores are always installed into the dArkOS layer and into the ArkOS
