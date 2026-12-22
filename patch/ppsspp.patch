@@ -500,7 +500,7 @@ index e2052036f3..c55b24eef6 100644
  	bool ForceHLEPsmf;
  	bool SaveStatesNotRecommended;
 diff --git a/Core/Config.cpp b/Core/Config.cpp
-index 26bcd17ac1..01e02be86f 100644
+index 26bcd17ac1..d4f88d7849 100644
 --- a/Core/Config.cpp
 +++ b/Core/Config.cpp
 @@ -575,7 +575,7 @@ static constexpr ConfigSetting cpuSettings[] = {
@@ -512,7 +512,26 @@ index 26bcd17ac1..01e02be86f 100644
  		.Label(I18NCat::DEVELOPER, "Mix SAS audio on a separate thread"),
  	ConfigSetting("IOTimingMethod", SETTING(g_Config, iIOTimingMethod), IOTIMING_FAST, CfgFlag::PER_GAME | CfgFlag::REPORT)
  		.Label(I18NCat::SYSTEM, "I/O timing method").Choices(iOTimingMethodNames),
-@@ -970,6 +970,7 @@ static constexpr ConfigSetting graphicsSettings[] = {
+@@ -593,7 +593,8 @@ static constexpr ConfigSetting cpuSettings[] = {
+ };
+ 
+ static int DefaultInternalResolution() {
+-	// Auto on Windows and Linux, 2x on large screens and iOS, 1x elsewhere.
++	// 2x on large Android screens and iOS, 1x elsewhere. Auto rounds up, so that's 2x for a 640x480 screen, which is
++	// too much for the GPUs that tend to come with those.
+ #if PPSSPP_PLATFORM(ANDROID)
+ 	if (System_GetPropertyInt(SYSPROP_DEVICE_TYPE) == DEVICE_TYPE_VR) {
+ 		return 4;
+@@ -605,7 +606,7 @@ static int DefaultInternalResolution() {
+ #elif PPSSPP_PLATFORM(IOS)
+ 	return 2;
+ #else
+-	return 0;
++	return 1;
+ #endif
+ }
+ 
+@@ -970,6 +971,7 @@ static constexpr ConfigSetting graphicsSettings[] = {
  		.Label(I18NCat::GRAPHICS, "Framerate mode").Choices(androidFramerateModeNames),
  	ConfigSetting("VendorBugChecksEnabled", SETTING(g_Config, bVendorBugChecksEnabled), true, CfgFlag::DONT_SAVE)
  		.Label(I18NCat::DEVELOPER, "Enable driver bug workarounds"),
@@ -520,7 +539,7 @@ index 26bcd17ac1..01e02be86f 100644
  	ConfigSetting("SkipBufferEffects", SETTING(g_Config, bSkipBufferEffects), false, CfgFlag::PER_GAME | CfgFlag::REPORT)
  		.Label(I18NCat::GRAPHICS, "Skip Buffer Effects").OnChanged(&OnSkipBufferEffectsChanged),
  	ConfigSetting("DepthRasterMode", SETTING(g_Config, iDepthRasterMode), &DefaultDepthRaster, CfgFlag::PER_GAME | CfgFlag::REPORT)
-@@ -2230,11 +2231,6 @@ void Config::PostLoadCleanup() {
+@@ -2230,11 +2232,6 @@ void Config::PostLoadCleanup() {
  		bSkipBufferEffects = false;
  	}
  
