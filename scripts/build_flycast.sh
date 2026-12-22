@@ -188,8 +188,11 @@ build_version "v2.0" "0" "" "-DUSE_VULKAN=ON" \
     "${ROOT_DIR}/patch/flycast-v2.0.patch" \
     "${ROOT_DIR}/patch/flycast-v2.0-soundtouch.patch"
 
-# Build v2.7 with GCC 9.2 + ALSA FIFO/time-stretch audio
-build_version "v2.7" "1" "" "-DUSE_VULKAN=ON" "${ROOT_DIR}/patch/flycast-v2.7.patch"
+# Build v2.7 with GCC 9.2 + ALSA FIFO/time-stretch audio + speedups for the RK3326
+# (dynarec, wait loops, sound thread, fewer Vulkan draws)
+build_version "v2.7" "1" "" "-DUSE_VULKAN=ON" \
+    "${ROOT_DIR}/patch/flycast-v2.7.patch" \
+    "${ROOT_DIR}/patch/flycast-v2.7-speed.patch"
 
 echo "=== All flycast builds complete ==="
 ls -lh "${OUTPUT_DIR}"/flycast-*
