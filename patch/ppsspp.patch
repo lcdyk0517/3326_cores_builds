@@ -416,10 +416,20 @@ index 2c2652c..c5f9534 100644
  				vkCmdDraw(cmd, c.draw.count, 1, c.draw.offset, 0);
  			}
 diff --git a/Common/GPU/Vulkan/VulkanRenderManager.cpp b/Common/GPU/Vulkan/VulkanRenderManager.cpp
-index c85e3d1..4db58c9 100644
+index c85e3d1..fb4e7db 100644
 --- a/Common/GPU/Vulkan/VulkanRenderManager.cpp
 +++ b/Common/GPU/Vulkan/VulkanRenderManager.cpp
-@@ -2295,7 +2295,7 @@ void VKRPipelineLayout::FlushDescSets(VulkanContext *vulkan, int frame, QueuePro
+@@ -1329,6 +1329,9 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
+ 				} else if (c.cmd == VKRRenderCommand::SCISSOR) {
+ 					curStepHasScissor_ = true;
+ 				}
++				if (curStepHasViewport_ && curStepHasScissor_) {
++					break;
++				}
+ 			}
+ 			if (clearMask != 0 && !MergeDepthStencilClear(clearMask, clearDepth, clearStencil)) {
+ 				if (depthLoad == VKRRenderPassLoadAction::CLEAR || stencilLoad == VKRRenderPassLoadAction::CLEAR) {
+@@ -2295,7 +2298,7 @@ void VKRPipelineLayout::FlushDescSets(VulkanContext *vulkan, int frame, QueuePro
  		// This is where we look up to see if we already have an identical descriptor previously in the array.
  		// We could do a simple custom hash map here that doesn't handle collisions, since those won't matter.
  		// Instead, for now we just check history one item backwards. Good enough, it seems.
@@ -441,10 +451,18 @@ index e9a07bd..1aed9a6 100644
  #include <stddef.h>
  #include <vector>
 diff --git a/Core/Config.cpp b/Core/Config.cpp
-index 26bcd17..3e48b4d 100644
+index 26bcd17..24a8d11 100644
 --- a/Core/Config.cpp
 +++ b/Core/Config.cpp
-@@ -2230,11 +2230,6 @@ void Config::PostLoadCleanup() {
+@@ -970,6 +970,7 @@ static constexpr ConfigSetting graphicsSettings[] = {
+ 		.Label(I18NCat::GRAPHICS, "Framerate mode").Choices(androidFramerateModeNames),
+ 	ConfigSetting("VendorBugChecksEnabled", SETTING(g_Config, bVendorBugChecksEnabled), true, CfgFlag::DONT_SAVE)
+ 		.Label(I18NCat::DEVELOPER, "Enable driver bug workarounds"),
++	ConfigSetting("GeThread", SETTING(g_Config, bGeThread), true, CfgFlag::PER_GAME),
+ 	ConfigSetting("SkipBufferEffects", SETTING(g_Config, bSkipBufferEffects), false, CfgFlag::PER_GAME | CfgFlag::REPORT)
+ 		.Label(I18NCat::GRAPHICS, "Skip Buffer Effects").OnChanged(&OnSkipBufferEffectsChanged),
+ 	ConfigSetting("DepthRasterMode", SETTING(g_Config, iDepthRasterMode), &DefaultDepthRaster, CfgFlag::PER_GAME | CfgFlag::REPORT)
+@@ -2230,11 +2231,6 @@ void Config::PostLoadCleanup() {
  		bSkipBufferEffects = false;
  	}
  
@@ -456,6 +474,554 @@ index 26bcd17..3e48b4d 100644
  
  	// Automatically switch away from deprecated setting value.
  	if (iTexScalingLevel <= 0) {
+diff --git a/Core/Config.h b/Core/Config.h
+index 2631c10..4c69803 100644
+--- a/Core/Config.h
++++ b/Core/Config.h
+@@ -342,6 +342,7 @@ struct Config : public ConfigBlock {
+ 
+ 	// Speedhacks (more will be moved here):
+ 	bool bSkipBufferEffects;
++	bool bGeThread;  // Run display lists on their own thread. Vulkan only.
+ 	int iDepthRasterMode;
+ 
+ 	int iTexFiltering; // 1 = auto , 2 = nearest , 3 = linear , 4 = auto max quality
+diff --git a/Core/CoreTiming.cpp b/Core/CoreTiming.cpp
+index 76c737f..008f4de 100644
+--- a/Core/CoreTiming.cpp
++++ b/Core/CoreTiming.cpp
+@@ -31,10 +31,11 @@
+ #include "Core/CoreTiming.h"
+ #include "Core/Core.h"
+ #include "Core/Instance.h"
+-#include "Core/HLE/sceKernelThread.h"
+ #include "Core/HLE/__sceAudio.h"
+ #include "Core/MIPS/MIPS.h"
+ #include "Core/MIPS/MeCore.h"
++#include "GPU/GPU.h"
++#include "Core/HLE/sceKernelThread.h"
+ 
+ static const int initialHz = 222000000;
+ int CPU_HZ = 222000000;
+@@ -465,6 +466,9 @@ void ForceCheck(MIPSState *mips) {
+ 
+ void Advance(MIPSState *mips) {
+ 	PROFILE_THIS_SCOPE("advance");
++	if (g_geThreadActive.load(std::memory_order_relaxed)) {
++		GeThreadPoll();
++	}
+ 	int cyclesExecuted = slicelength - mips->downcount;
+ 	RunOtherCPUs(cyclesExecuted);
+ 	globalTimer += cyclesExecuted;
+@@ -537,6 +541,9 @@ void LogPendingEvents() {
+ }
+ 
+ void Idle(MIPSState *mips, int maxIdle) {
++	if (g_geThreadActive.load(std::memory_order_relaxed)) {
++		GeThreadBeforeIdle();
++	}
+ 	int cyclesDown = mips->downcount;
+ 	if (maxIdle != 0 && cyclesDown > maxIdle)
+ 		cyclesDown = maxIdle;
+diff --git a/Core/HLE/ReplaceTables.cpp b/Core/HLE/ReplaceTables.cpp
+index d16b42c..afdd7da 100644
+--- a/Core/HLE/ReplaceTables.cpp
++++ b/Core/HLE/ReplaceTables.cpp
+@@ -137,7 +137,9 @@ static int Replace_memcpy(MIPSState *mips) {
+ 			skip = gpu->PerformMemoryCopy(destPtr, srcPtr, bytes);
+ 		}
+ 	}
+-	gpu->NotifyVideoCopy(destPtr, srcPtr, bytes);
++	if (gpu.Unsynced()->HasVideos()) {
++		gpu->NotifyVideoCopy(destPtr, srcPtr, bytes);
++	}
+ 	if (!skip && bytes != 0 && !MMIO::Copy(mips, destPtr, srcPtr, bytes)) {
+ 		u8 *dst = Memory::GetPointerWriteRangeOrException(destPtr, bytes);
+ 		const u8 *src = Memory::GetPointerRangeOrException(srcPtr, bytes);
+@@ -200,7 +202,9 @@ static int Replace_memcpy_jak(MIPSState *mips) {
+ 			skip = gpu->PerformMemoryCopy(destPtr, srcPtr, bytes);
+ 		}
+ 	}
+-	gpu->NotifyVideoCopy(destPtr, srcPtr, bytes);
++	if (gpu.Unsynced()->HasVideos()) {
++		gpu->NotifyVideoCopy(destPtr, srcPtr, bytes);
++	}
+ 	if (!skip && bytes > SLICE_SIZE && bytes != 512 * 272 * 4 && !PSP_CoreParameter().compat.flags().DisableMemcpySlicing) {
+ 		// This is a very slow func.  To avoid thread blocking, do a slice at a time.
+ 		// Avoiding exactly 512 * 272 * 4 to detect videos, though.
+@@ -269,7 +273,9 @@ static int Replace_memcpy16(MIPSState *mips) {
+ 			skip = gpu->PerformMemoryCopy(destPtr, srcPtr, bytes);
+ 		}
+ 	}
+-	gpu->NotifyVideoCopy(destPtr, srcPtr, bytes);
++	if (gpu.Unsynced()->HasVideos()) {
++		gpu->NotifyVideoCopy(destPtr, srcPtr, bytes);
++	}
+ 	if (!skip && bytes != 0 && !MMIO::Copy(mips, destPtr, srcPtr, bytes)) {
+ 		u8 *dst = Memory::GetPointerWriteRangeOrException(destPtr, bytes);
+ 		const u8 *src = Memory::GetPointerRangeOrException(srcPtr, bytes);
+@@ -341,7 +347,9 @@ static int Replace_memmove(MIPSState *mips) {
+ 			skip = gpu->PerformMemoryCopy(destPtr, srcPtr, bytes);
+ 		}
+ 	}
+-	gpu->NotifyVideoCopy(destPtr, srcPtr, bytes);
++	if (gpu.Unsynced()->HasVideos()) {
++		gpu->NotifyVideoCopy(destPtr, srcPtr, bytes);
++	}
+ 	if (!skip && bytes != 0 && !MMIO::Copy(mips, destPtr, srcPtr, bytes)) {
+ 		u8 *dst = Memory::GetPointerWriteRangeOrException(destPtr, bytes);
+ 		const u8 *src = Memory::GetPointerRangeOrException(srcPtr, bytes);
+diff --git a/Core/HLE/sceDisplay.cpp b/Core/HLE/sceDisplay.cpp
+index 2d79b5c..5b57784 100644
+--- a/Core/HLE/sceDisplay.cpp
++++ b/Core/HLE/sceDisplay.cpp
+@@ -222,7 +222,12 @@ static u64 nextFlipCycles = 0;
+ static u64 lastVblankTicks = 0;
+ // When the GE was done with the last frame, paced or not. 0 when there's none yet.
+ static u64 pacedFrameDoneTicks = 0;
+-static bool flippedSincePacedFrame = false;
++static u32 paceFlips = 0;
++// The flip of a vblank that came while the GE thread was busy (GeThread.h).
++static bool flipDeferred = false;
++static bool deferredFramebufSet = false;
++static FrameBufferState deferredFramebuf;
++static u32 pacedFrameFlips = 0;
+ // Times the game switched to a different framebuffer: its real frame rate, for headless's
+ // --frame-stats. Setting the same buffer again (some games do it every vblank) doesn't count.
+ static u32 lastSetTopaddr = 0;
+@@ -330,8 +335,9 @@ void __DisplayInit() {
+ 	nextFlipCycles = 0;
+ 	lastVblankTicks = 0;
+ 	pacedFrameDoneTicks = 0;
+-	flippedSincePacedFrame = false;
++	pacedFrameFlips = paceFlips;
+ 	wasPaused = false;
++	flipDeferred = false;
+ 
+ 	enterVblankEvent = CoreTiming::RegisterEvent("EnterVBlank", &hleEnterVblank);
+ 	leaveVblankEvent = CoreTiming::RegisterEvent("LeaveVBlank", &hleLeaveVblank);
+@@ -474,7 +480,7 @@ void __DisplayDoState(PointerWrap &p) {
+ 		lastFlipsTooFrequent = 0;
+ 		lastVblankTicks = 0;
+ 		pacedFrameDoneTicks = 0;
+-		flippedSincePacedFrame = false;
++		pacedFrameFlips = paceFlips;
+ 	}
+ 
+ 	gpu->DoState(p);
+@@ -829,6 +835,23 @@ void hleEnterVblank(u64 userdata, int cyclesLate) {
+ 	numVBlanksSinceFlip++;
+ 
+ 	// TODO: Should this be done here or in hleLeaveVblank?
++	if (GeThreadBusy() && (framebufIsLatched || !flippedThisFrame)) {
++		if (!flipDeferred) {
++			// The flip has to come after what's already being drawn. Do it once that's done, and let the
++			// CPU get on with the next frame.
++			flipDeferred = true;
++			deferredFramebufSet = framebufIsLatched;
++			if (framebufIsLatched) {
++				framebuf = latchedFramebuf;
++				framebufIsLatched = false;
++				deferredFramebuf = framebuf;
++			}
++			flippedThisFrame = true;
++			return;
++		}
++		// Not another one, that's too far ahead. This does the deferred flip too.
++		GeThreadSync();
++	}
+ 	if (framebufIsLatched) {
+ 		DEBUG_LOG(Log::sceDisplay, "Setting latched framebuffer %08x (prev: %08x)", latchedFramebuf.topaddr, framebuf.topaddr);
+ 		framebuf = latchedFramebuf;
+@@ -841,6 +864,20 @@ void hleEnterVblank(u64 userdata, int cyclesLate) {
+ 	}
+ }
+ 
++void __DisplayFinishDeferredFlip() {
++	if (!flipDeferred) {
++		return;
++	}
++	flipDeferred = false;
++	if (deferredFramebufSet) {
++		gpu->SetDisplayFramebuffer(deferredFramebuf.topaddr, deferredFramebuf.stride, deferredFramebuf.fmt);
++	}
++	// This belongs to an earlier vblank.
++	const bool flipped = flippedThisFrame;
++	__DisplayFlip(0);
++	flippedThisFrame = flipped;
++}
++
+ static void NotifyUserIfSlow() {
+ 	// Let the user know if we're running slow, so they know to adjust settings.
+ 	// Sometimes users just think the sound emulation is broken.
+@@ -1029,7 +1066,7 @@ void __DisplayFlip(int cyclesLate) {
+ }
+ 
+ void hleAfterFlip(u64 userdata, int cyclesLate) {
+-	gpu->PSPFrame();
++	gpu.Unsynced()->QueuePSPFrame();
+ 
+ 	PPGeNotifyFrame();
+ 
+@@ -1267,7 +1304,7 @@ int sceDisplaySetFramebuf(MIPSState *mips, u32 topaddr, int linesize, int pixelf
+ 	__DisplaySetFramebuf(topaddr, linesize, pixelformat, sync);
+ 
+ 	if (topaddr != 0) {
+-		flippedSincePacedFrame = true;
++		paceFlips++;
+ 		if (topaddr != lastSetTopaddr) {
+ 			framebufChanges++;
+ 			lastSetTopaddr = topaddr;
+@@ -1290,7 +1327,7 @@ int sceDisplaySetFramebuf(MIPSState *mips, u32 topaddr, int linesize, int pixelf
+ }
+ 
+ // The start of the vblank that ticks falls in (it can be in the future, for a list the GE isn't done with).
+-static s64 VblankAtOrBefore(u64 ticks, s64 frameCycles) {
++static s64 VblankAtOrBefore(u64 lastVblankTicks, u64 ticks, s64 frameCycles) {
+ 	s64 offset = (s64)(ticks - lastVblankTicks);
+ 	s64 frames = offset >= 0 ? offset / frameCycles : -((-offset + frameCycles - 1) / frameCycles);
+ 	return (s64)lastVblankTicks + frames * frameCycles;
+@@ -1308,26 +1345,30 @@ bool __DisplayLimitTo30FPS() {
+ 	}
+ }
+ 
+-u64 __DisplayPaceFrameEnd(u64 listStartTicks, u64 doneTicks) {
+-	if (lastVblankTicks == 0) {
++DisplayPaceInfo __DisplayGetPaceInfo() {
++	return { lastVblankTicks, paceFlips };
++}
++
++u64 __DisplayPaceFrameEnd(u64 listStartTicks, u64 doneTicks, const DisplayPaceInfo &info) {
++	if (info.lastVblankTicks == 0) {
+ 		return doneTicks;
+ 	}
+ 	const s64 frameCycles = msToCycles(frameMs);
+ 	// The first list after a flip starts a new frame. Some games (Midnight Club) never flip during
+ 	// gameplay, and enqueue each frame's list from the vblank interrupt instead, so a list that starts
+ 	// after a vblank does too. Other lists are part of the frame before.
+-	if (pacedFrameDoneTicks != 0 && !flippedSincePacedFrame && (s64)listStartTicks < VblankAtOrBefore(pacedFrameDoneTicks, frameCycles) + frameCycles) {
++	if (pacedFrameDoneTicks != 0 && info.flips == pacedFrameFlips && (s64)listStartTicks < VblankAtOrBefore(info.lastVblankTicks, pacedFrameDoneTicks, frameCycles) + frameCycles) {
+ 		return doneTicks;
+ 	}
+ 	u64 endTicks = doneTicks;
+ 	if (pacedFrameDoneTicks != 0) {
+ 		// Just after the vblank two on from the one the previous frame was done in. Whether the game flips
+ 		// as soon as it's done or waits for a vblank, latched or not, the flip lands every other vblank.
+-		const s64 paceTicks = VblankAtOrBefore(pacedFrameDoneTicks, frameCycles) + 2 * frameCycles + msToCycles(PACE_MARGIN_MS);
++		const s64 paceTicks = VblankAtOrBefore(info.lastVblankTicks, pacedFrameDoneTicks, frameCycles) + 2 * frameCycles + msToCycles(PACE_MARGIN_MS);
+ 		endTicks = std::max(endTicks, (u64)paceTicks);
+ 	}
+ 	pacedFrameDoneTicks = endTicks;
+-	flippedSincePacedFrame = false;
++	pacedFrameFlips = info.flips;
+ 	return endTicks;
+ }
+ 
+diff --git a/Core/HLE/sceDisplay.h b/Core/HLE/sceDisplay.h
+index 4a95172..dc4b821 100644
+--- a/Core/HLE/sceDisplay.h
++++ b/Core/HLE/sceDisplay.h
+@@ -35,7 +35,15 @@ void __DisplaySetFramebuf(u32 topaddr, int linesize, int pixelformat, int sync);
+ bool __DisplayLimitTo30FPS();
+ // For that: when the GE should be done with a list that started at listStartTicks and would be done
+ // at doneTicks, so its frame goes up every other vblank. Returns doneTicks or later.
+-u64 __DisplayPaceFrameEnd(u64 listStartTicks, u64 doneTicks);
++// Does the flip of an earlier vblank, if that had to wait for the GE thread.
++void __DisplayFinishDeferredFlip();
++struct DisplayPaceInfo {
++	u64 lastVblankTicks;
++	u32 flips;
++};
++// What the display looked like when the list was started. It may run on another thread (GeThread).
++DisplayPaceInfo __DisplayGetPaceInfo();
++u64 __DisplayPaceFrameEnd(u64 listStartTicks, u64 doneTicks, const DisplayPaceInfo &info);
+ // How many times the game has switched to a different framebuffer, its real frame rate (headless's
+ // --frame-stats). Setting the same one again doesn't count.
+ int __DisplayGetFramebufChanges();
+diff --git a/Core/HLE/sceDmac.cpp b/Core/HLE/sceDmac.cpp
+index 810c912..9b515ed 100644
+--- a/Core/HLE/sceDmac.cpp
++++ b/Core/HLE/sceDmac.cpp
+@@ -51,7 +51,9 @@ static int __DmacMemcpy(MIPSState *mips, u32 dst, u32 src, u32 size) {
+ 		// We let the GPU deal with invalid range.
+ 		skip = gpu->PerformMemoryCopy(dst, src, size);
+ 	}
+-	gpu->NotifyVideoCopy(dst, src, size);
++	if (gpu.Unsynced()->HasVideos()) {
++		gpu->NotifyVideoCopy(dst, src, size);
++	}
+ 	if (!skip && size != 0) {
+ 		if (Memory::IsValidRange(dst, size) && Memory::IsValidRange(src, size)) {
+ 			// Into VRAM's depth mirrors as the CPU writes there (pspautotests video/mpeg/cscmirror).
+diff --git a/Core/HLE/sceGe.cpp b/Core/HLE/sceGe.cpp
+index 511aff4..26f289e 100644
+--- a/Core/HLE/sceGe.cpp
++++ b/Core/HLE/sceGe.cpp
+@@ -61,6 +61,12 @@ static int geSyncEvent;
+ static int geInterruptEvent;
+ static int geCycleEvent;
+ 
++// Whether the callbacks of this game wake up threads. For the GE thread: then an idle CPU may be waiting for it.
++static bool geCallbackRunning;
++static bool geCallbackWokeThread;
++static int geCallbacksSinceWake;
++static constexpr int GE_CALLBACK_WAKE_MEMORY = 200;
++
+ class GeIntrHandler : public IntrHandler {
+ public:
+ 	GeIntrHandler() : IntrHandler(PSP_GE_INTR) {}
+@@ -133,6 +139,8 @@ class GeIntrHandler : public IntrHandler {
+ 				gpu->WaitForSubmittedDepth();
+ 			}
+ 			DEBUG_LOG(Log::CPU, "Entering GE interrupt handler %08x", handler->handlerAddress);
++			geCallbackRunning = true;
++			geCallbackWokeThread = false;
+ 			currentMIPS->pc = handler->handlerAddress;
+ 			u32 data = dl->subIntrToken;
+ 			currentMIPS->r[MIPS_REG_A0] = data & 0xFFFF;
+@@ -150,6 +158,8 @@ class GeIntrHandler : public IntrHandler {
+ 			}
+ 		}
+ 
++		// No callback, so nothing for it to wake.
++		geCallbacksSinceWake++;
+ 		ge_pending_cb.pop_front();
+ 		gpu->InterruptEnd(intrdata.listid);
+ 		// Seen in GoW.
+@@ -157,12 +167,13 @@ class GeIntrHandler : public IntrHandler {
+ 			DEBUG_LOG(Log::sceGe, "Ignoring interrupt for display list %d, already been released.", intrdata.listid);
+ 		}
+ 
+-		DLResult result = gpu->ProcessDLQueue();
+-		_dbg_assert_(result != DLResult::DebugBreak);
++		gpu->StartDLQueue();
+ 		return false;
+ 	}
+ 
+ 	void handleResult(PendingInterrupt& pend) override {
++		geCallbackRunning = false;
++		geCallbacksSinceWake = geCallbackWokeThread ? 0 : geCallbacksSinceWake + 1;
+ 		// Only from a broken savestate: the interrupt was running, but nothing is pending.
+ 		if (ge_pending_cb.empty()) {
+ 			ERROR_LOG(Log::sceGe, "GE interrupt finished with nothing pending");
+@@ -213,8 +224,7 @@ class GeIntrHandler : public IntrHandler {
+ 		if (gpu->ShouldSplitOverGe()) {
+ 			hleSplitSyscallOverGe();
+ 		} else {
+-			DLResult result = gpu->ProcessDLQueue();
+-			_dbg_assert_(result != DLResult::DebugBreak);
++			gpu->StartDLQueue();
+ 		}
+ 	}
+ };
+@@ -248,6 +258,10 @@ void __GeInit() {
+ 
+ 	listWaitingThreads.clear();
+ 	drawWaitingThreads.clear();
++
++	geCallbackRunning = false;
++	// Until we know better.
++	geCallbacksSinceWake = 0;
+ }
+ 
+ struct GeInterruptData_v1 {
+@@ -299,6 +313,22 @@ void __GeDoState(PointerWrap &p) {
+ 	// Everything else is done in sceDisplay.
+ }
+ 
++void __GeNotifyThreadWoken() {
++	geCallbackWokeThread = geCallbackWokeThread || geCallbackRunning;
++}
++
++bool __GeMayWakeThreads() {
++	if (geCallbacksSinceWake < GE_CALLBACK_WAKE_MEMORY || !drawWaitingThreads.empty()) {
++		return true;
++	}
++	for (const auto &iter : listWaitingThreads) {
++		if (!iter.second.empty()) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ void __GeShutdown() {
+ }
+ 
+@@ -329,17 +359,16 @@ void __GeCancelRaisedInterrupts(bool interruptRunning) {
+ 	}
+ }
+ 
+-bool __GeTriggerInterrupt(int listid, u32 pc, u64 atTicks) {
++void __GeTriggerInterrupt(int listid, u32 pc, u32 cmd, u64 atTicks) {
+ 	GeInterruptData intrdata;
+ 	intrdata.listid = listid;
+ 	intrdata.pc = pc;
+-	intrdata.cmd = Memory::ReadUnchecked_U32(pc - 4) >> 24;
++	intrdata.cmd = cmd;
+ 
+ 	ge_pending_cb.push_back(intrdata);
+ 
+ 	u64 userdata = (u64)listid << 32 | (u64) pc;
+ 	CoreTiming::ScheduleEvent(atTicks - CoreTiming::GetTicks(currentMIPS), geInterruptEvent, userdata);
+-	return true;
+ }
+ 
+ void __GeWaitCurrentThread(GPUSyncType type, SceUID waitId, const char *reason) {
+@@ -420,7 +449,7 @@ u32 sceGeListEnQueue(MIPSState *mips, u32 listAddress, u32 stallAddress, int cal
+ 		if (gpu->ShouldSplitOverGe()) {
+ 			hleSplitSyscallOverGe();
+ 		} else {
+-			gpu->ProcessDLQueue();
++			gpu->StartDLQueue();
+ 		}
+ 	}
+ 	hleEatCycles(490);
+@@ -445,7 +474,7 @@ u32 sceGeListEnQueueHead(MIPSState *mips, u32 listAddress, u32 stallAddress, int
+ 		if (gpu->ShouldSplitOverGe()) {
+ 			hleSplitSyscallOverGe();
+ 		} else {
+-			gpu->ProcessDLQueue();
++			gpu->StartDLQueue();
+ 		}
+ 	}
+ 	hleEatCycles(480);
+@@ -467,13 +496,16 @@ static int sceGeListUpdateStallAddr(u32 displayListID, u32 stallAddress) {
+ 	hleCoreTimingForceCheck();
+ 
+ 	DEBUG_LOG(Log::sceGe, "sceGeListUpdateStallAddr(dlid=%i, stalladdr=%08x)", displayListID, stallAddress);
++	if (gpu.Unsynced()->QueueUpdateStall(LIST_ID_MAGIC ^ displayListID, stallAddress)) {
++		return hleNoLog(0);
++	}
+ 	bool runList;
+ 	int retval = gpu->UpdateStall(LIST_ID_MAGIC ^ displayListID, stallAddress, &runList);
+ 	if (runList) {
+ 		if (gpu->ShouldSplitOverGe()) {
+ 			hleSplitSyscallOverGe();
+ 		} else {
+-			gpu->ProcessDLQueue();
++			gpu->StartDLQueue(true);
+ 		}
+ 	}
+ 	return hleNoLog(retval);
+@@ -512,7 +544,7 @@ static int sceGeContinue() {
+ 		if (gpu->ShouldSplitOverGe()) {
+ 			hleSplitSyscallOverGe();
+ 		} else {
+-			gpu->ProcessDLQueue();
++			gpu->StartDLQueue();
+ 		}
+ 	}
+ 	hleEatCycles(220);
+@@ -644,6 +676,7 @@ static int sceGeGetMtx(int type, u32 matrixPtr) {
+ }
+ 
+ static u32 sceGeGetCmd(int cmd) {
++	GeThreadSync();
+ 	if (cmd >= 0 && cmd < (int)ARRAY_SIZE(gstate.cmdmem)) {
+ 		// Does not mask away the high bits.  But matrix regs don't read back.
+ 		u32 val = gstate.cmdmem[cmd];
+diff --git a/Core/HLE/sceGe.h b/Core/HLE/sceGe.h
+index 324803a..1b0775b 100644
+--- a/Core/HLE/sceGe.h
++++ b/Core/HLE/sceGe.h
+@@ -54,7 +54,11 @@ void __GeInit();
+ void __GeDoState(PointerWrap &p);
+ void __GeShutdown();
+ bool __GeTriggerSync(GPUSyncType waitType, int id, u64 atTicks);
+-bool __GeTriggerInterrupt(int listid, u32 pc, u64 atTicks);
++// A thread was woken up, possibly by a GE callback.
++void __GeNotifyThreadWoken();
++// Whether some thread might be waiting for the GE, as far as we can tell.
++bool __GeMayWakeThreads();
++void __GeTriggerInterrupt(int listid, u32 pc, u32 cmd, u64 atTicks);
+ // Forgets the GE interrupts that have been raised but not taken, as resetting the GE does.
+ void __GeCancelRaisedInterrupts(bool interruptRunning);
+ void __GeWaitCurrentThread(GPUSyncType type, SceUID waitId, const char *reason);
+diff --git a/Core/HLE/sceKernel.cpp b/Core/HLE/sceKernel.cpp
+index 42d852d..b39f267 100644
+--- a/Core/HLE/sceKernel.cpp
++++ b/Core/HLE/sceKernel.cpp
+@@ -450,7 +450,7 @@ int sceKernelDcacheInvalidateRange(u32 addr, int size)
+ 		}
+ 
+ 		if (addr != 0) {
+-			gpu->InvalidateCache(addr, size, GPU_INVALIDATE_HINT);
++			gpu.Unsynced()->QueueInvalidateCache(addr, size, GPU_INVALIDATE_HINT);
+ 		}
+ 	}
+ 	hleEatCycles(190);
+@@ -472,7 +472,7 @@ int sceKernelDcacheWritebackAll()
+ #endif
+ 	// Some games seem to use this a lot, it doesn't make sense
+ 	// to zap the whole texture cache.
+-	gpu->InvalidateCache(0, -1, GPU_INVALIDATE_ALL);
++	gpu.Unsynced()->QueueInvalidateCache(0, -1, GPU_INVALIDATE_ALL);
+ 	hleEatCycles(3524);
+ 	hleReSchedule("dcache writeback all");
+ 	return hleNoLog(0);
+@@ -487,7 +487,7 @@ int sceKernelDcacheWritebackRange(u32 addr, int size)
+ 		return hleLogError(Log::sceKernel, SCE_KERNEL_ERROR_INVALID_SIZE);
+ 
+ 	if (size > 0 && addr != 0) {
+-		gpu->InvalidateCache(addr, size, GPU_INVALIDATE_HINT);
++		gpu.Unsynced()->QueueInvalidateCache(addr, size, GPU_INVALIDATE_HINT);
+ 	}
+ 	hleEatCycles(165);
+ 	return hleNoLog(0);
+@@ -502,7 +502,7 @@ int sceKernelDcacheWritebackInvalidateRange(u32 addr, int size)
+ 		return hleLogError(Log::sceKernel, SCE_KERNEL_ERROR_INVALID_SIZE);
+ 
+ 	if (size > 0 && addr != 0) {
+-		gpu->InvalidateCache(addr, size, GPU_INVALIDATE_HINT);
++		gpu.Unsynced()->QueueInvalidateCache(addr, size, GPU_INVALIDATE_HINT);
+ 	}
+ 	hleEatCycles(165);
+ 	return hleNoLog(0);
+@@ -512,7 +512,7 @@ int sceKernelDcacheWritebackInvalidateAll() {
+ #ifdef LOG_CACHE
+ 	NOTICE_LOG(Log::CPU,"sceKernelDcacheInvalidateAll()");
+ #endif
+-	gpu->InvalidateCache(0, -1, GPU_INVALIDATE_ALL);
++	gpu.Unsynced()->QueueInvalidateCache(0, -1, GPU_INVALIDATE_ALL);
+ 	hleEatCycles(1165);
+ 	hleReSchedule("dcache invalidate all");
+ 	return hleLogDebug(Log::CPU, 0, "Dcache invalidated");
+diff --git a/Core/HLE/sceKernelInterrupt.cpp b/Core/HLE/sceKernelInterrupt.cpp
+index c8344c2..ec17f6f 100644
+--- a/Core/HLE/sceKernelInterrupt.cpp
++++ b/Core/HLE/sceKernelInterrupt.cpp
+@@ -806,7 +806,9 @@ static u32 sceKernelMemcpy(u32 dst, u32 src, u32 size) {
+ 	if (Memory::IsVRAMAddress(src) || Memory::IsVRAMAddress(dst)) {
+ 		skip = gpu->PerformMemoryCopy(dst, src, size);
+ 	}
+-	gpu->NotifyVideoCopy(dst, src, size);
++	if (gpu.Unsynced()->HasVideos()) {
++		gpu->NotifyVideoCopy(dst, src, size);
++	}
+ 
+ 	// Technically should crash if these are invalid and size > 0...
+ 	// Checking just the two ends isn't enough: a range can start and end in valid memory with a gap in between.
+diff --git a/Core/HLE/sceKernelThread.cpp b/Core/HLE/sceKernelThread.cpp
+index 6b81dca..7172fb4 100644
+--- a/Core/HLE/sceKernelThread.cpp
++++ b/Core/HLE/sceKernelThread.cpp
+@@ -46,6 +46,7 @@
+ #include "Core/HLE/sceKernel.h"
+ #include "Core/HLE/sceKernelMemory.h"
+ #include "Core/HLE/sceKernelThread.h"
++#include "Core/HLE/sceGe.h"
+ #include "Core/HLE/sceKernelModule.h"
+ #include "Core/HLE/sceKernelInterrupt.h"
+ #include "Core/HLE/KernelThreadDebugInterface.h"
+@@ -3286,6 +3287,7 @@ void PSPThread::setReturnValue(u64 retval) {
+ }
+ 
+ void PSPThread::resumeFromWait() {
++	__GeNotifyThreadWoken();
+ 	nt.status &= ~THREADSTATUS_WAIT;
+ 	waitPausedForCallback = false;
+ 	if (!(nt.status & (THREADSTATUS_WAITSUSPEND | THREADSTATUS_DORMANT | THREADSTATUS_DEAD)))
 diff --git a/Core/HW/MediaEngine.cpp b/Core/HW/MediaEngine.cpp
 index 1b01a89..c723c93 100644
 --- a/Core/HW/MediaEngine.cpp
@@ -469,11 +1035,51 @@ index 1b01a89..c723c93 100644
  		// Fallback to old behavior.  Reads too much and corrupts when game doesn't read fast enough.
  		// SetupStreams sometimes work for newer FFmpeg 3.1+ now, but sometimes framerate is missing.
  		WARN_LOG_REPORT_ONCE(setupStreams, Log::ME, "Failed to read valid video stream data from header");
+diff --git a/Core/SaveState.cpp b/Core/SaveState.cpp
+index 8473c39..ec401df 100644
+--- a/Core/SaveState.cpp
++++ b/Core/SaveState.cpp
+@@ -230,8 +230,10 @@ int g_screenshotFailures;
+ 		__UtilityWaitForIO();
+ 		__SasWaitForMix();
+ 		__IoWaitForAsync();
+-		if (gpu)
++		if (gpu) {
++			GeThreadFinish();
+ 			gpu->FlushPendingDrawing();
++		}
+ 
+ 		auto s = p.Section("SaveStart", 1, 6);
+ 		if (!s)
+diff --git a/Core/System.cpp b/Core/System.cpp
+index 5fd1c2d..ef457a8 100644
+--- a/Core/System.cpp
++++ b/Core/System.cpp
+@@ -1161,7 +1161,10 @@ void PSP_RunLoopWhileState() {
+ 
+ void PSP_RunLoopFor(int cycles) {
+ 	__DisplayStartHostFrame();
++	GeThreadEnterRunLoop();
+ 	Core_RunLoopUntil(CoreTiming::GetTicks(currentMIPS) + cycles);
++	// What follows draws the UI and presents, using the same draw context.
++	GeThreadLeaveRunLoop();
+ }
+ 
+ const char *DumpFileTypeToString(DumpFileType type) {
 diff --git a/GPU/CMakeLists.txt b/GPU/CMakeLists.txt
-index 7a23a6d..337cf1b 100644
+index 7a23a6d..62deefb 100644
 --- a/GPU/CMakeLists.txt
 +++ b/GPU/CMakeLists.txt
-@@ -219,6 +219,11 @@ set(GPU_SOURCES
+@@ -180,6 +180,8 @@ set(GPU_SOURCES
+ 	GPUCommon.cpp
+ 	GPUCommon.h
+ 	GPUCommonHW.cpp
++	GeThread.cpp
++	GeThread.h
+ 	GPUCommonHW.h
+ 	GPUState.cpp
+ 	GPUState.h
+@@ -219,6 +221,11 @@ set(GPU_SOURCES
  # from an archive, which sidesteps the GNU ld single-pass archive-ordering problem a normal
  # two-way STATIC dependency would hit. Core links this PUBLICLY so consumers of Core get it.
  add_library(GPU OBJECT ${GPU_SOURCES})
@@ -485,6 +1091,800 @@ index 7a23a6d..337cf1b 100644
  target_compile_features(GPU PUBLIC cxx_std_17)
  
  if(LIBRETRO)
+diff --git a/GPU/GPU.cpp b/GPU/GPU.cpp
+index ddd4121..439fc69 100644
+--- a/GPU/GPU.cpp
++++ b/GPU/GPU.cpp
+@@ -19,6 +19,7 @@
+ 
+ #include "Common/TimeUtil.h"
+ #include "Common/GPU/GraphicsContext.h"
++#include "Core/Config.h"
+ #include "Core/Core.h"
+ #include "Core/System.h"
+ 
+@@ -42,7 +43,7 @@
+ #endif
+ 
+ GPUStatistics gpuStats;
+-GPUCommon *gpu;
++GPUPointer gpu;
+ 
+ #ifdef USE_CRT_DBG
+ #undef new
+@@ -95,6 +96,11 @@ bool GPU_Init(GPUCore gpuCore, GraphicsContext *ctx, Draw::DrawContext *draw) {
+ 
+ 	gpu = createdGPU;
+ 
++	// The others either have thread affinities (OpenGL) or threads of their own.
++	if (gpuCore == GPUCORE_VULKAN && createdGPU && g_Config.bGeThread) {
++		createdGPU->StartGeThread();
++	}
++
+ 	return gpu != nullptr;
+ }
+ 
+@@ -104,7 +110,10 @@ bool GPU_Init(GPUCore gpuCore, GraphicsContext *ctx, Draw::DrawContext *draw) {
+ 
+ void GPU_Shutdown() {
+ 	GPUStepping::Reset();
+-	delete gpu;
++	if (gpu) {
++		gpu->StopGeThread();
++	}
++	delete gpu.Unsynced();
+ 	gpu = nullptr;
+ }
+ 
+diff --git a/GPU/GPU.h b/GPU/GPU.h
+index e640e7a..19daeae 100644
+--- a/GPU/GPU.h
++++ b/GPU/GPU.h
+@@ -19,6 +19,7 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstring>
+ #include <cstdint>
+ 
+@@ -201,8 +202,44 @@ struct GPUStatistics {
+ };
+ 
+ extern GPUStatistics gpuStats;
+-extern GPUCommon *gpu;
+-extern GPUCommon *gpu;
++// Set while the GE thread (GeThread.h) may be using the GPU.
++extern std::atomic<bool> g_geThreadActive;
++// Waits for the GE thread to finish what it has been given. Does nothing on the GE thread itself.
++void GeThreadSync();
++// Whether the GE thread still has something to do. CPU thread only.
++bool GeThreadBusy();
++// Schedules the events of finished work, without waiting.
++void GeThreadPoll();
++// Waits if one of the emulated threads might be waiting for the GE.
++void GeThreadBeforeIdle();
++// Around running the CPU. In between, the GE thread doesn't run.
++void GeThreadEnterRunLoop();
++void GeThreadLeaveRunLoop();
++// For save states: finishes everything, including what was left for the next time the CPU runs.
++void GeThreadFinish();
++
++// The global GPU pointer. Going through it waits for the GE thread first, so that everyone can use the
++// GPU, gstate, gstate_c and gpuStats afterwards. Unsynced() is for the few calls that queue work instead.
++class GPUPointer {
++public:
++	GPUPointer &operator=(GPUCommon *ptr) { ptr_ = ptr; return *this; }
++	GPUCommon *operator->() const { return Synced(); }
++	operator GPUCommon *() const { return Synced(); }
++	explicit operator bool() const { return ptr_ != nullptr; }
++	GPUCommon *Unsynced() const { return ptr_; }
++
++private:
++	GPUCommon *Synced() const {
++		if (g_geThreadActive.load(std::memory_order_relaxed)) {
++			GeThreadSync();
++		}
++		return ptr_;
++	}
++
++	GPUCommon *ptr_ = nullptr;
++};
++
++extern GPUPointer gpu;
+ 
+ namespace Draw {
+ 	class DrawContext;
+diff --git a/GPU/GPUCommon.cpp b/GPU/GPUCommon.cpp
+index 063828b..bc64b1a 100644
+--- a/GPU/GPUCommon.cpp
++++ b/GPU/GPUCommon.cpp
+@@ -131,6 +131,7 @@ void GPUCommon::Reinitialize() {
+ 	busyTicks = 0;
+ 	interruptsEnabled_ = true;
+ 	videos_.clear();
++	hasVideos_ = false;
+ 
+ 	if (textureCache_)
+ 		textureCache_->Clear(true);
+@@ -323,6 +324,7 @@ void GPUCommon::NoteVideoRange(u32 addr, u32 size, u32 rowBytes) {
+ 		}
+ 	}
+ 	videos_.push_back({ addr, size, gpuStats.totals.numFlips, rowBytes });
++	hasVideos_ = true;
+ }
+ 
+ // So the list doesn't grow unboundedly, and a buffer reused for something else once the movie is
+@@ -335,6 +337,7 @@ void GPUCommon::DecimateVideos() {
+ 			++iter;
+ 		}
+ 	}
++	hasVideos_ = !videos_.empty();
+ }
+ 
+ void GPUCommon::PopDLQueue() {
+@@ -967,8 +970,13 @@ inline void GPUCommon::UpdateState(GPURunState state) {
+ 
+ // This is now called when coreState == CORE_RUNNING_GE, in addition to from the various sceGe commands.
+ DLResult GPUCommon::ProcessDLQueue() {
++	return ProcessDLQueue(CoreTiming::GetTicks(currentMIPS), __DisplayGetPaceInfo());
++}
++
++DLResult GPUCommon::ProcessDLQueue(u64 nowTicks, const DisplayPaceInfo &pace) {
++	pace_ = pace;
+ 	if (!resumingFromDebugBreak_) {
+-		startingTicks = CoreTiming::GetTicks(currentMIPS);
++		startingTicks = nowTicks;
+ 		cyclesExecuted = 0;
+ 
+ 		// Still busy with earlier work (e.g. the part of a list before its stall address): run the
+@@ -1109,7 +1117,7 @@ DLResult GPUCommon::ProcessDLQueue() {
+ 					// that comes after this, but before we get to deliver the interrupt, shouldn't wait.
+ 					drawCompleteTicks = startingTicks + cyclesExecuted;
+ 					busyTicks = std::max(busyTicks, drawCompleteTicks);
+-					__GeTriggerSync(GPU_SYNC_DRAW, 1, drawCompleteTicks);
++					TriggerSync(GPU_SYNC_DRAW, 1, drawCompleteTicks);
+ 				}
+ 				if (g_coreCollectDebugStats) {
+ 					gpuStats.perFrame.otherGPUCycles += cyclesExecuted;
+@@ -1147,11 +1155,135 @@ DLResult GPUCommon::ProcessDLQueue() {
+ 	drawCompleteTicks = startingTicks + cyclesExecuted;
+ 	busyTicks = std::max(busyTicks, drawCompleteTicks);
+ 
+-	__GeTriggerSync(GPU_SYNC_DRAW, 1, drawCompleteTicks);
++	TriggerSync(GPU_SYNC_DRAW, 1, drawCompleteTicks);
+ 	// Since the event is in CoreTiming, we're in sync.  Just set 0 now.
+ 	return DLResult::Done;
+ }
+ 
++GPUCommon::~GPUCommon() {
++	// Jobs call virtual functions, so it has to be stopped before the backend goes away.
++	_dbg_assert_(!geThread_);
++}
++
++void GPUCommon::StartGeThread() {
++	_dbg_assert_(!geThread_);
++	geThread_ = std::make_unique<GeThread>(this);
++}
++
++void GPUCommon::StopGeThread() {
++	geThread_.reset();
++}
++
++bool GPUCommon::CanUseGeThread() const {
++	// The debugging tools expect to see things happen in order.
++	return geThread_ && !resumingFromDebugBreak_ && !dumpThisFrame_ && !dumpNextFrame_ && !recorder_.IsActivePending() && !ShouldSplitOverGe();
++}
++
++void GPUCommon::StartDLQueue(bool lazy) {
++	if (!CanUseGeThread()) {
++		DLResult result = ProcessDLQueue();
++		_dbg_assert_(result != DLResult::DebugBreak);
++		return;
++	}
++	GeThread::Job job{};
++	job.type = GeThread::JobType::RUN;
++	job.ticks = CoreTiming::GetTicks(currentMIPS);
++	job.pace = __DisplayGetPaceInfo();
++	geThread_->Push(job, lazy);
++}
++
++bool GPUCommon::QueueUpdateStall(int listid, u32 newstall) {
++	// If there's nothing running, it's just as fast to do it right away, and that gets errors right.
++	if (!geThread_ || !geThread_->Busy() || !IsValidListId(listid)) {
++		return false;
++	}
++	GeThread::Job job{};
++	job.type = GeThread::JobType::STALL;
++	job.listOrSize = listid;
++	job.addr = newstall;
++	job.ticks = CoreTiming::GetTicks(currentMIPS);
++	job.pace = __DisplayGetPaceInfo();
++	geThread_->Push(job, true);
++	return true;
++}
++
++void GPUCommon::QueueInvalidateCache(u32 addr, int size, GPUInvalidationType type) {
++	if (!geThread_ || !geThread_->Busy()) {
++		InvalidateCache(addr, size, type);
++		return;
++	}
++	GeThread::Job job{};
++	job.type = GeThread::JobType::INVALIDATE;
++	job.invalidationType = type;
++	job.addr = addr;
++	job.listOrSize = size;
++	geThread_->Push(job, true);
++}
++
++void GPUCommon::QueuePSPFrame() {
++	if (!geThread_ || !geThread_->Busy()) {
++		PSPFrame();
++		return;
++	}
++	GeThread::Job job{};
++	job.type = GeThread::JobType::FRAME;
++	geThread_->Push(job, true);
++}
++
++void GPUCommon::RunGeThreadJob(const GeThread::Job &job) {
++	switch (job.type) {
++	case GeThread::JobType::STALL:
++	{
++		bool runList;
++		UpdateStall(job.listOrSize, job.addr, &runList);
++		if (!runList) {
++			break;
++		}
++		[[fallthrough]];
++	}
++	case GeThread::JobType::RUN:
++		ProcessDLQueue(job.ticks, job.pace);
++		break;
++	case GeThread::JobType::INVALIDATE:
++		InvalidateCache(job.addr, job.listOrSize, job.invalidationType);
++		break;
++	case GeThread::JobType::FRAME:
++		PSPFrame();
++		break;
++	}
++}
++
++void GPUCommon::TriggerSync(GPUSyncType type, int listid, u64 atTicks) {
++	if (GeThread::IsCurrent()) {
++		geThread_->AddResult({ false, type, listid, 0, 0, atTicks });
++	} else {
++		__GeTriggerSync(type, listid, atTicks);
++	}
++}
++
++void GPUCommon::TriggerInterrupt(int listid, u32 pc, u64 atTicks) {
++	const u32 cmd = Memory::ReadUnchecked_U32(pc - 4) >> 24;
++	if (GeThread::IsCurrent()) {
++		geThread_->AddResult({ true, GPU_SYNC_LIST, listid, pc, cmd, atTicks });
++	} else {
++		__GeTriggerInterrupt(listid, pc, cmd, atTicks);
++	}
++}
++
++void GPUCommon::DelaySync(GPUSyncType type, int listid, u64 ticks) {
++	if (type == GPU_SYNC_DRAW) {
++		// Unless there's already more to draw.
++		if (drawCompleteTicks != (u64)-1) {
++			drawCompleteTicks = std::max(drawCompleteTicks, ticks);
++		}
++	} else {
++		DisplayList &dl = dls[listid];
++		if (dl.waitUntilTicks != (u64)-1) {
++			dl.waitUntilTicks = std::max(dl.waitUntilTicks, ticks);
++		}
++	}
++}
++
+ bool GPUCommon::ShouldSplitOverGe() const {
+ 	// Check for debugger active.
+ 	// We only need to do this if we want to be able to step through Ge display lists using the Ge debuggers.
+@@ -1415,10 +1547,9 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
+ 			}
+ 			// TODO: Technically, jump/call/ret should generate an interrupt, but before the pc change maybe?
+ 			if (currentList->interruptsEnabled && trigger) {
+-				if (__GeTriggerInterrupt(currentList->id, currentList->pc, startingTicks + cyclesExecuted)) {
+-					currentList->pendingInterrupt = true;
+-					UpdateState(GPUSTATE_INTERRUPT);
+-				}
++				TriggerInterrupt(currentList->id, currentList->pc, startingTicks + cyclesExecuted);
++				currentList->pendingInterrupt = true;
++				UpdateState(GPUSTATE_INTERRUPT);
+ 			}
+ 		}
+ 		break;
+@@ -1427,10 +1558,9 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
+ 		case PSP_GE_SIGNAL_HANDLER_PAUSE:
+ 			currentList->state = PSP_GE_DL_STATE_PAUSED;
+ 			if (currentList->interruptsEnabled) {
+-				if (__GeTriggerInterrupt(currentList->id, currentList->pc, startingTicks + cyclesExecuted)) {
+-					currentList->pendingInterrupt = true;
+-					UpdateState(GPUSTATE_INTERRUPT);
+-				}
++				TriggerInterrupt(currentList->id, currentList->pc, startingTicks + cyclesExecuted);
++				currentList->pendingInterrupt = true;
++				UpdateState(GPUSTATE_INTERRUPT);
+ 			}
+ 			break;
+ 
+@@ -1449,10 +1579,11 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
+ 				// to 30fps when they can't make 60 then do. Everything that follows (interrupt, list
+ 				// and draw sync, busy time) is timed from here.
+ 				const u64 doneTicks = startingTicks + cyclesExecuted;
+-				cyclesExecuted += (int)(__DisplayPaceFrameEnd(paceListStartTicks_, doneTicks) - doneTicks);
++				cyclesExecuted += (int)(__DisplayPaceFrameEnd(paceListStartTicks_, doneTicks, pace_) - doneTicks);
+ 			}
+ 
+-			if (currentList->interruptsEnabled && __GeTriggerInterrupt(currentList->id, currentList->pc, startingTicks + cyclesExecuted)) {
++			if (currentList->interruptsEnabled) {
++				TriggerInterrupt(currentList->id, currentList->pc, startingTicks + cyclesExecuted);
+ 				// The context is restored once the finish callback has run, which gets to see the state
+ 				// the list left behind.  Nothing else runs before then, see InterruptEnd().
+ 				currentList->pendingInterrupt = true;
+@@ -1467,7 +1598,7 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
+ 				currentList->state = PSP_GE_DL_STATE_COMPLETED;
+ 				currentList->waitUntilTicks = startingTicks + cyclesExecuted;
+ 				busyTicks = std::max(busyTicks, currentList->waitUntilTicks);
+-				__GeTriggerSync(GPU_SYNC_LIST, currentList->id, currentList->waitUntilTicks);
++				TriggerSync(GPU_SYNC_LIST, currentList->id, currentList->waitUntilTicks);
+ 			}
+ 			break;
+ 		}
+@@ -1489,7 +1620,7 @@ void GPUCommon::CompleteFailedList(DisplayList &list) {
+ 	list.state = PSP_GE_DL_STATE_COMPLETED;
+ 	list.waitUntilTicks = startingTicks + cyclesExecuted;
+ 	busyTicks = std::max(busyTicks, list.waitUntilTicks);
+-	__GeTriggerSync(GPU_SYNC_LIST, list.id, list.waitUntilTicks);
++	TriggerSync(GPU_SYNC_LIST, list.id, list.waitUntilTicks);
+ }
+ 
+ void GPUCommon::Execute_BoundingBox(u32 op, u32 diff) {
+@@ -2097,6 +2228,7 @@ void GPUCommon::DoState(PointerWrap &p) {
+ 		}
+ 		// Video frames aren't saved, and the ones before the load are no longer in memory.
+ 		videos_.clear();
++	hasVideos_ = false;
+ 	}
+ 	// List 0 looks the same as no list here, but no list means an empty queue.
+ 	if (currentID == 0 && (dlQueue.empty() || dlQueue.front() != 0)) {
+diff --git a/GPU/GPUCommon.h b/GPU/GPUCommon.h
+index 278aee8..0dd203d 100644
+--- a/GPU/GPUCommon.h
++++ b/GPU/GPUCommon.h
+@@ -2,6 +2,7 @@
+ 
+ #include <vector>
+ #include <list>
++#include <memory>
+ 
+ #include "ppsspp_config.h"
+ #include "Common/Common.h"
+@@ -9,6 +10,7 @@
+ #include "Core/MemMap.h"
+ #include "Common/MemoryUtil.h"
+ #include "GPU/GPU.h"
++#include "GPU/GeThread.h"
+ #include "GPU/Debugger/Record.h"
+ #include "GPU/Debugger/Breakpoints.h"
+ #include "GPU/GPUDefinitions.h"
+@@ -61,7 +63,7 @@ class GPUCommon {
+ 	GPUCommon &operator=(const GPUCommon &) = delete;
+ 	// The constructor might run on the loader thread.
+ 	GPUCommon(GraphicsContext *gfxCtx, Draw::DrawContext *draw);
+-	virtual ~GPUCommon() = default;
++	virtual ~GPUCommon();
+ 
+ 	virtual void GetStats(StringWriter &w) = 0;
+ 	virtual std::vector<const VirtualFramebuffer *> GetFramebufferList() const = 0;
+@@ -122,6 +124,27 @@ class GPUCommon {
+ 
+ 	DLResult ProcessDLQueue();
+ 
++	// Like ProcessDLQueue, but on the GE thread if there is one. What comes out of it is only known after
++	// getting to the GPU through the gpu pointer. A lazy run may wait a little for more work.
++	void StartDLQueue(bool lazy = false);
++	// These may be called without waiting for the GE thread (gpu.Unsynced()).
++	// Queues a stall address update, if that's possible. Otherwise it has to be done the normal way.
++	bool QueueUpdateStall(int listid, u32 newstall);
++	void QueueInvalidateCache(u32 addr, int size, GPUInvalidationType type);
++	void QueuePSPFrame();
++	bool HasVideos() const {
++		return hasVideos_.load(std::memory_order_relaxed);
++	}
++
++	void StartGeThread();
++	void StopGeThread();
++	GeThread *GetGeThread() {
++		return geThread_.get();
++	}
++	void RunGeThreadJob(const GeThread::Job &job);
++	// Drawing got done later than what it was accounted as, in emulated time.
++	void DelaySync(GPUSyncType type, int listid, u64 ticks);
++
+ 	u32 UpdateStall(int listid, u32 newstall, bool *runList);
+ 	u32 EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<PspGeListArgs> args, bool head, bool *runList);
+ 	u32 DequeueList(int listid);
+@@ -432,6 +455,7 @@ class GPUCommon {
+ 	void NoteVideoRange(u32 addr, u32 size, u32 rowBytes = 0);
+ 	void DecimateVideos();
+ 	std::vector<VideoInfo> videos_;
++	std::atomic<bool> hasVideos_{false};
+ 
+ 	int downcount;
+ 	u64 startingTicks;
+@@ -505,6 +529,15 @@ class GPUCommon {
+ 	std::string restrictPrimRule_;
+ 
+ private:
++	DLResult ProcessDLQueue(u64 nowTicks, const DisplayPaceInfo &pace);
++	// To the kernel, or to the CPU thread if we're on the GE thread.
++	void TriggerSync(GPUSyncType type, int listid, u64 atTicks);
++	void TriggerInterrupt(int listid, u32 pc, u64 atTicks);
++	bool CanUseGeThread() const;
++
++	std::unique_ptr<GeThread> geThread_;
++	DisplayPaceInfo pace_{};
++
+ 	void DoExecuteCall(u32 target);
+ 	void PopDLQueue();
+ 	void CompleteFailedList(DisplayList &list);
+diff --git a/GPU/GeThread.cpp b/GPU/GeThread.cpp
+new file mode 100644
+index 0000000..9063d34
+--- /dev/null
++++ b/GPU/GeThread.cpp
+@@ -0,0 +1,239 @@
++#include "ppsspp_config.h"
++
++#include "Common/Thread/ThreadUtil.h"
++#include "Core/Core.h"
++#include "Core/CoreTiming.h"
++#include "Core/HLE/sceGe.h"
++#include "Core/MIPS/MIPS.h"
++#include "GPU/GPUCommon.h"
++#include "GPU/GeThread.h"
++
++#if defined(__aarch64__) || defined(__arm__)
++#define GE_THREAD_YIELD() __asm__ volatile("yield")
++#else
++#define GE_THREAD_YIELD() std::this_thread::yield()
++#endif
++
++std::atomic<bool> g_geThreadActive;
++
++static thread_local bool t_isGeThread;
++// The thread that queues the work, the only one that may schedule events.
++static thread_local bool t_isCpuThread;
++
++// How often to look for more work, or for the end of it, before sleeping. Going to sleep and waking up
++// again takes tens of microseconds, and small jobs tend to come in groups.
++static constexpr int SPIN_COUNT = 2000;
++
++GeThread::GeThread(GPUCommon *gpu) : gpu_(gpu) {
++	results_.reserve(16);
++	thread_ = std::thread([this] { Loop(); });
++}
++
++GeThread::~GeThread() {
++	WaitIdle();
++	{
++		std::lock_guard<std::mutex> guard(mutex_);
++		quit_ = true;
++	}
++	wakeCond_.notify_one();
++	thread_.join();
++	g_geThreadActive.store(false);
++}
++
++bool GeThread::IsCurrent() {
++	return t_isGeThread;
++}
++
++void GeThread::Loop() {
++	SetCurrentThreadName("GE");
++	t_isGeThread = true;
++
++	u32 done = 0;
++	while (true) {
++		for (int i = 0; i < SPIN_COUNT && released_.load(std::memory_order_acquire) == done; i++) {
++			GE_THREAD_YIELD();
++		}
++		if (released_.load(std::memory_order_acquire) == done) {
++			std::unique_lock<std::mutex> lock(mutex_);
++			// Pairs with Push(), which writes released_ before looking at sleeping_: one of us sees the other.
++			sleeping_.store(true, std::memory_order_seq_cst);
++			wakeCond_.wait(lock, [&] { return quit_ || released_.load(std::memory_order_seq_cst) != done; });
++			sleeping_.store(false, std::memory_order_relaxed);
++			if (quit_) {
++				return;
++			}
++		}
++
++		gpu_->RunGeThreadJob(jobs_[done & (QUEUE_SIZE - 1)]);
++
++		done_.store(++done, std::memory_order_seq_cst);
++		if (waiters_.load(std::memory_order_seq_cst) != 0) {
++			// Taking the lock makes sure that the waiter is either not yet checking, or asleep already.
++			std::lock_guard<std::mutex> guard(mutex_);
++			doneCond_.notify_all();
++		}
++	}
++}
++
++void GeThread::Wake() {
++	if (sleeping_.load(std::memory_order_seq_cst)) {
++		{
++			std::lock_guard<std::mutex> guard(mutex_);
++		}
++		wakeCond_.notify_one();
++	}
++}
++
++void GeThread::Release() {
++	released_.store(pushed_, std::memory_order_seq_cst);
++	Wake();
++}
++
++void GeThread::Push(const Job &job, bool lazy) {
++	t_isCpuThread = true;
++	if (pushed_ - done_.load(std::memory_order_acquire) == QUEUE_SIZE) {
++		// Only to make room. There's always something to come after this, so results can wait.
++		Release();
++		WaitIdle();
++	}
++	jobs_[pushed_ & (QUEUE_SIZE - 1)] = job;
++	pushed_++;
++	g_geThreadActive.store(true, std::memory_order_relaxed);
++	if (!inRunLoop_ || coreState == CORE_NEXTFRAME) {
++		// We're about to leave the run loop to present a frame, and would only have to wait for this first.
++		// Keep it for when we're back instead.
++		return;
++	}
++	if (lazy) {
++		released_.store(pushed_, std::memory_order_seq_cst);
++	} else {
++		Release();
++	}
++}
++
++void GeThread::WaitIdle() {
++	const u32 target = released_.load(std::memory_order_acquire);
++	auto reached = [&] { return (s32)(done_.load(std::memory_order_seq_cst) - target) >= 0; };
++	if (reached()) {
++		return;
++	}
++	// For lazy jobs.
++	Wake();
++	for (int i = 0; i < SPIN_COUNT; i++) {
++		if (reached()) {
++			return;
++		}
++		GE_THREAD_YIELD();
++	}
++	std::unique_lock<std::mutex> lock(mutex_);
++	waiters_.fetch_add(1, std::memory_order_seq_cst);
++	doneCond_.wait(lock, reached);
++	waiters_.fetch_sub(1, std::memory_order_relaxed);
++}
++
++void GeThread::Sync() {
++	if (Busy()) {
++		if (inRunLoop_) {
++			Release();
++		}
++		WaitIdle();
++	}
++	// Outside the run loop, there may be something left for the next time it runs.
++	g_geThreadActive.store(Busy(), std::memory_order_relaxed);
++	ApplyResults();
++}
++
++void GeThread::Poll() {
++	if (!Busy()) {
++		g_geThreadActive.store(false, std::memory_order_relaxed);
++		ApplyResults();
++	} else if (coreState != CORE_NEXTFRAME) {
++		// For lazy jobs.
++		Release();
++	}
++}
++
++void GeThread::EnterRunLoop() {
++	inRunLoop_ = true;
++	if (Busy()) {
++		Release();
++	}
++}
++
++void GeThread::LeaveRunLoop() {
++	inRunLoop_ = false;
++	if (g_geThreadActive.load(std::memory_order_relaxed)) {
++		Sync();
++	}
++}
++
++void GeThread::ApplyResults() {
++	// The CPU may have run past the time the GE got done at. That can't be changed anymore, so make it look
++	// like the GE got done just now: a wait for the drawing must not return before the finish callback has run.
++	const u64 earliest = CoreTiming::GetTicks(currentMIPS) + 100;
++	for (const Result &result : results_) {
++		const u64 ticks = std::max(result.ticks, earliest);
++		if (result.interrupt) {
++			__GeTriggerInterrupt(result.listid, result.pc, result.cmd, ticks);
++		} else {
++			if (ticks != result.ticks) {
++				gpu_->DelaySync(result.syncType, result.listid, ticks);
++			}
++			__GeTriggerSync(result.syncType, result.listid, ticks);
++		}
++	}
++	results_.clear();
++	__DisplayFinishDeferredFlip();
++}
++
++void GeThreadSync() {
++	if (t_isGeThread) {
++		return;
++	}
++	GeThread *thread = gpu.Unsynced() ? gpu.Unsynced()->GetGeThread() : nullptr;
++	if (!thread) {
++		return;
++	}
++	if (t_isCpuThread) {
++		thread->Sync();
++	} else {
++		thread->WaitIdle();
++	}
++}
++
++static GeThread *GetGeThread() {
++	return gpu.Unsynced() ? gpu.Unsynced()->GetGeThread() : nullptr;
++}
++
++bool GeThreadBusy() {
++	return g_geThreadActive.load(std::memory_order_relaxed) && GetGeThread()->Busy();
++}
++
++void GeThreadPoll() {
++	if (GeThread *thread = GetGeThread()) {
++		thread->Poll();
++	}
++}
++
++void GeThreadBeforeIdle() {
++	if (__GeMayWakeThreads()) {
++		GeThreadSync();
++	}
++}
++
++void GeThreadEnterRunLoop() {
++	if (GeThread *thread = GetGeThread()) {
++		thread->EnterRunLoop();
++	}
++}
++
++void GeThreadLeaveRunLoop() {
++	if (GeThread *thread = GetGeThread()) {
++		thread->LeaveRunLoop();
++	}
++}
++
++void GeThreadFinish() {
++	GeThreadEnterRunLoop();
++	GeThreadLeaveRunLoop();
++}
+diff --git a/GPU/GeThread.h b/GPU/GeThread.h
+new file mode 100644
+index 0000000..0427e95
+--- /dev/null
++++ b/GPU/GeThread.h
+@@ -0,0 +1,101 @@
++#pragma once
++
++// Runs the GE (display lists) on its own thread, in parallel with the emulated CPU.
++//
++// The CPU thread queues work here in the order it would otherwise have done it. The worker owns all GPU
++// state (GPUCommon, gstate, gstate_c, the draw engine and the caches) while anything is queued. The CPU
++// thread gets it back by waiting for the queue to run dry, which going through the global gpu pointer
++// does automatically (GPUPointer in GPU.h), so code that isn't aware of the thread stays correct.
++//
++// The worker can't touch CoreTiming or the kernel. The interrupts and sync events that lists cause are
++// collected, and scheduled by the CPU thread when it notices that the queue is done.
++
++#include <atomic>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++#include "Common/CommonTypes.h"
++#include "Core/HLE/sceDisplay.h"
++#include "GPU/GPU.h"
++#include "GPU/GPUDefinitions.h"
++
++class GPUCommon;
++
++class GeThread {
++public:
++	enum class JobType : u8 {
++		RUN,         // Run whatever is in the display list queue.
++		STALL,       // Move a list's stall address, then run.
++		INVALIDATE,  // Texture cache invalidation.
++		FRAME,       // PSPFrame.
++	};
++
++	struct Job {
++		JobType type;
++		GPUInvalidationType invalidationType;
++		int listOrSize;
++		u32 addr;
++		u64 ticks;  // Emulated time at which this was queued.
++		DisplayPaceInfo pace;
++	};
++
++	struct Result {
++		bool interrupt;  // Otherwise a sync event.
++		GPUSyncType syncType;
++		int listid;
++		u32 pc;
++		u32 cmd;
++		u64 ticks;
++	};
++
++	explicit GeThread(GPUCommon *gpu);
++	~GeThread();
++
++	// All of these are for the CPU thread only, except for WaitIdle().
++
++	// A lazy job doesn't wake up a sleeping worker: it runs when the next one that does comes, at the next
++	// Poll() or when someone waits, whichever is first. For work that's too small to be worth it.
++	void Push(const Job &job, bool lazy);
++	// Whether there's something that hasn't been done yet.
++	bool Busy() const { return done_.load(std::memory_order_acquire) != pushed_; }
++	// Waits for the queue to run dry, and schedules what came out of it.
++	void Sync();
++	// Same, but only if that doesn't mean waiting. Called on every CoreTiming slice.
++	void Poll();
++	void EnterRunLoop();
++	void LeaveRunLoop();
++	// Waits for what the worker has been allowed to start. Any thread.
++	void WaitIdle();
++
++	// Worker only.
++	void AddResult(const Result &result) { results_.push_back(result); }
++	static bool IsCurrent();
++
++private:
++	void Loop();
++	void Wake();
++	void Release();
++	void ApplyResults();
++
++	enum { QUEUE_SIZE = 1024 };  // Power of two.
++
++	GPUCommon *gpu_;
++	Job jobs_[QUEUE_SIZE];
++	// Counts of all jobs ever: queued, allowed to run, and done.
++	u32 pushed_ = 0;
++	alignas(64) std::atomic<u32> released_{0};
++	alignas(64) std::atomic<u32> done_{0};
++	std::atomic<bool> sleeping_{false};
++	std::atomic<int> waiters_{0};
++	bool inRunLoop_ = false;
++	bool quit_ = false;
++	// Handed over with done_.
++	std::vector<Result> results_;
++
++	std::mutex mutex_;
++	std::condition_variable wakeCond_;
++	std::condition_variable doneCond_;
++	std::thread thread_;
++};
 diff --git a/GPU/Vulkan/GPU_Vulkan.cpp b/GPU/Vulkan/GPU_Vulkan.cpp
 index 2afb635..437d77f 100644
 --- a/GPU/Vulkan/GPU_Vulkan.cpp
@@ -620,6 +2020,19 @@ index d363f07..869b919 100644
  	if (errorMessage) {
  		*errorMessage = "Unable to determine Vulkan window system from SDL3 window properties";
  	}
+diff --git a/UI/DevScreens.cpp b/UI/DevScreens.cpp
+index 0378b3c..71f3256 100644
+--- a/UI/DevScreens.cpp
++++ b/UI/DevScreens.cpp
+@@ -662,7 +662,7 @@ const bool IsSameExceptForVertexFormat(const VulkanPipelineKey &a, const VulkanP
+ 
+ void ShaderListScreen::AddPipelineAnalysis(UI::LinearLayout *tabContent) {
+ #if !PPSSPP_PLATFORM(UWP)
+-	GPU_Vulkan *vgpu = dynamic_cast<GPU_Vulkan *>(gpu);
++	GPU_Vulkan *vgpu = dynamic_cast<GPU_Vulkan *>((GPUCommon *)gpu);
+ 	// The software renderer can run on the Vulkan backend too.
+ 	if (!vgpu) {
+ 		return;
 diff --git a/UI/FirmwareScreen.cpp b/UI/FirmwareScreen.cpp
 index d936f8f..a8265cd 100644
 --- a/UI/FirmwareScreen.cpp
