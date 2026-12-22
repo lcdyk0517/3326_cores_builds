@@ -476,25 +476,27 @@ index e9a07bd104..1aed9a68a6 100644
  #include <stddef.h>
  #include <vector>
 diff --git a/Core/Compatibility.cpp b/Core/Compatibility.cpp
-index bf713ef32c..98bdd6df60 100644
+index bf713ef32c..925af64b95 100644
 --- a/Core/Compatibility.cpp
 +++ b/Core/Compatibility.cpp
-@@ -164,6 +164,7 @@ void Compatibility::CheckSettings(IniFile &iniFile, const std::string &gameID) {
+@@ -164,6 +164,8 @@ void Compatibility::CheckSettings(IniFile &iniFile, const std::string &gameID) {
  	CheckSetting(iniFile, gameID, "UseFFMPEGFindStreamInfo", &flags_.UseFFMPEGFindStreamInfo);
  	CheckSetting(iniFile, gameID, "SoftwareRasterDepth", &flags_.SoftwareRasterDepth);
  	CheckSetting(iniFile, gameID, "DepthRasterNoCallbackWait", &flags_.DepthRasterNoCallbackWait);
++	CheckSetting(iniFile, gameID, "LimitFlipsTo30", &flags_.LimitFlipsTo30);
 +	CheckSetting(iniFile, gameID, "PaceToBeforeVblank", &flags_.PaceToBeforeVblank);
  	CheckSetting(iniFile, gameID, "DisableHLESceFont", &flags_.DisableHLESceFont);
  	CheckSetting(iniFile, gameID, "ForceHLEPsmf", &flags_.ForceHLEPsmf);
  	CheckSetting(iniFile, gameID, "SaveStatesNotRecommended", &flags_.SaveStatesNotRecommended);
 diff --git a/Core/Compatibility.h b/Core/Compatibility.h
-index e2052036f3..c55b24eef6 100644
+index e2052036f3..0e5cd711f2 100644
 --- a/Core/Compatibility.h
 +++ b/Core/Compatibility.h
-@@ -119,6 +119,7 @@ struct CompatFlags {
+@@ -119,6 +119,8 @@ struct CompatFlags {
  	bool UseFFMPEGFindStreamInfo;
  	bool SoftwareRasterDepth;
  	bool DepthRasterNoCallbackWait;
++	bool LimitFlipsTo30;
 +	bool PaceToBeforeVblank;
  	bool DisableHLESceFont;
  	bool ForceHLEPsmf;
@@ -649,7 +651,7 @@ index d16b42c786..afdd7daf21 100644
  		u8 *dst = Memory::GetPointerWriteRangeOrException(destPtr, bytes);
  		const u8 *src = Memory::GetPointerRangeOrException(srcPtr, bytes);
 diff --git a/Core/HLE/sceDisplay.cpp b/Core/HLE/sceDisplay.cpp
-index 2d79b5c87f..73dc4eb015 100644
+index 2d79b5c87f..6c8b43236f 100644
 --- a/Core/HLE/sceDisplay.cpp
 +++ b/Core/HLE/sceDisplay.cpp
 @@ -222,7 +222,15 @@ static u64 nextFlipCycles = 0;
@@ -747,7 +749,7 @@ index 2d79b5c87f..73dc4eb015 100644
  
  	PPGeNotifyFrame();
  
-@@ -1204,6 +1246,13 @@ void __DisplaySetFramebuf(u32 topaddr, int linesize, int pixelFormat, int sync)
+@@ -1204,6 +1246,21 @@ void __DisplaySetFramebuf(u32 topaddr, int linesize, int pixelFormat, int sync)
  	}
  }
  
@@ -755,13 +757,21 @@ index 2d79b5c87f..73dc4eb015 100644
 +// have to be tricked, as it halves the work of the CPU too. And some of them (God of War) don't mind the GE being
 +// late, they just keep enqueuing 60 frames a second.
 +static bool LimitFlipsTo30() {
-+	return (FrameRateLimit30)g_Config.iLimitFrameRateTo30 == FrameRateLimit30::ALWAYS && !PSP_CoreParameter().compat.flags().LimitFrameRateTo30;
++	const CompatFlags &flags = PSP_CoreParameter().compat.flags();
++	if (flags.LimitFrameRateTo30) {
++		return false;
++	}
++	switch ((FrameRateLimit30)g_Config.iLimitFrameRateTo30) {
++	case FrameRateLimit30::ALWAYS: return true;
++	case FrameRateLimit30::OFF: return false;
++	default: return flags.LimitFlipsTo30;
++	}
 +}
 +
  // Some games (GTA) never call this during gameplay, so bad place to put a framerate counter.
  int sceDisplaySetFramebuf(MIPSState *mips, u32 topaddr, int linesize, int pixelformat, int sync) {
  	if (sync != PSP_DISPLAY_SETBUF_IMMEDIATE && sync != PSP_DISPLAY_SETBUF_NEXTFRAME) {
-@@ -1231,11 +1280,12 @@ int sceDisplaySetFramebuf(MIPSState *mips, u32 topaddr, int linesize, int pixelf
+@@ -1231,11 +1288,12 @@ int sceDisplaySetFramebuf(MIPSState *mips, u32 topaddr, int linesize, int pixelf
  	hleEatCycles(290);
  
  	s64 delayCycles = 0;
@@ -775,7 +785,7 @@ index 2d79b5c87f..73dc4eb015 100644
  		// sceDisplaySetFramebuf() isn't supposed to delay threads at all.  This is a hack.
  		// So let's only delay when it's more than 1ms.
  		const s64 FLIP_DELAY_CYCLES_MIN = usToCycles(1000);
-@@ -1259,15 +1309,22 @@ int sceDisplaySetFramebuf(MIPSState *mips, u32 topaddr, int linesize, int pixelf
+@@ -1259,15 +1317,22 @@ int sceDisplaySetFramebuf(MIPSState *mips, u32 topaddr, int linesize, int pixelf
  		}
  
  		// 1001 to account for NTSC timing (59.94 fps.)
@@ -801,7 +811,7 @@ index 2d79b5c87f..73dc4eb015 100644
  		if (topaddr != lastSetTopaddr) {
  			framebufChanges++;
  			lastSetTopaddr = topaddr;
-@@ -1290,7 +1347,7 @@ int sceDisplaySetFramebuf(MIPSState *mips, u32 topaddr, int linesize, int pixelf
+@@ -1290,7 +1355,7 @@ int sceDisplaySetFramebuf(MIPSState *mips, u32 topaddr, int linesize, int pixelf
  }
  
  // The start of the vblank that ticks falls in (it can be in the future, for a list the GE isn't done with).
@@ -810,7 +820,7 @@ index 2d79b5c87f..73dc4eb015 100644
  	s64 offset = (s64)(ticks - lastVblankTicks);
  	s64 frames = offset >= 0 ? offset / frameCycles : -((-offset + frameCycles - 1) / frameCycles);
  	return (s64)lastVblankTicks + frames * frameCycles;
-@@ -1300,37 +1357,61 @@ int __DisplayGetFramebufChanges() {
+@@ -1300,37 +1365,61 @@ int __DisplayGetFramebufChanges() {
  	return framebufChanges;
  }
  
@@ -2555,13 +2565,49 @@ index d936f8f0cd..a8265cd255 100644
  
  	if (info_.anythingInstalled) {
 diff --git a/assets/compat.ini b/assets/compat.ini
-index 2a6e09ec6d..616119bfac 100644
+index 2a6e09ec6d..1194a36116 100644
 --- a/assets/compat.ini
 +++ b/assets/compat.ini
-@@ -2421,6 +2421,18 @@ NPJH50440 = true
+@@ -2421,6 +2421,54 @@ NPJH50440 = true
  ULUS10021 = true
  ULES00108 = true
  
++[LimitFlipsTo30]
++# Limits these to 30fps by holding back their flips, unless the 30fps limit is off. For games that want to run at 60fps
++# but are too heavy for it on slow devices, so they'd run in slow motion.
++# GOW : Ghost of Sparta
++UCUS98737 = true
++UCAS40323 = true
++NPHG00092 = true
++NPEG00044 = true
++NPEG00045 = true
++NPJG00120 = true
++NPUG80508 = true
++UCJS10114 = true
++UCES01401 = true
++UCES01473 = true
++# GOW : Ghost of Sparta Demo
++NPEG90035 = true
++NPUG70125 = true
++NPJG90095 = true
++# GOW : Chains Of Olympus
++UCAS40198 = true
++UCUS98653 = true
++UCES00842 = true
++ULJM05438 = true
++ULJM05348 = true
++UCKS45084 = true
++NPUG80325 = true
++NPEG00023 = true
++NPHG00027 = true
++NPHG00028 = true
++NPJH50170 = true
++UCET00844 = true
++# GOW: Chains of Olympus Demo
++UCUS98705 = true
++UCED00971 = true
++UCUS98713 = true
++
 +[PaceToBeforeVblank]
 +# With LimitFrameRateTo30, makes a frame's GE work finish just before the second vblank after it started, instead of
 +# just after the first one. These then prepare the next frame while the GE draws, like at 60fps, instead of after it.
