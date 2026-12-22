@@ -476,9 +476,18 @@ index e9a07bd104..1aed9a68a6 100644
  #include <stddef.h>
  #include <vector>
 diff --git a/Core/Config.cpp b/Core/Config.cpp
-index 26bcd17ac1..24a8d11f78 100644
+index 26bcd17ac1..01e02be86f 100644
 --- a/Core/Config.cpp
 +++ b/Core/Config.cpp
+@@ -575,7 +575,7 @@ static constexpr ConfigSetting cpuSettings[] = {
+ 	ConfigSetting("CPUCore", SETTING(g_Config, iCpuCore), &DefaultCpuCore, CfgFlag::PER_GAME | CfgFlag::REPORT)
+ 		.Label(I18NCat::SYSTEM, "CPU Core").Choices(cPUCoreNames),
+ 	// Was SeparateSASThread, which defaulted to on. Renamed so that the new default also applies to old configs.
+-	ConfigSetting("SASMixingThread", SETTING(g_Config, bSASMixingThread), false, CfgFlag::PER_GAME | CfgFlag::REPORT)
++	ConfigSetting("SASMixingThread", SETTING(g_Config, bSASMixingThread), true, CfgFlag::PER_GAME | CfgFlag::REPORT)
+ 		.Label(I18NCat::DEVELOPER, "Mix SAS audio on a separate thread"),
+ 	ConfigSetting("IOTimingMethod", SETTING(g_Config, iIOTimingMethod), IOTIMING_FAST, CfgFlag::PER_GAME | CfgFlag::REPORT)
+ 		.Label(I18NCat::SYSTEM, "I/O timing method").Choices(iOTimingMethodNames),
 @@ -970,6 +970,7 @@ static constexpr ConfigSetting graphicsSettings[] = {
  		.Label(I18NCat::GRAPHICS, "Framerate mode").Choices(androidFramerateModeNames),
  	ConfigSetting("VendorBugChecksEnabled", SETTING(g_Config, bVendorBugChecksEnabled), true, CfgFlag::DONT_SAVE)
@@ -1143,6 +1152,67 @@ index 6b81dca1f3..7172fb4b2a 100644
  	nt.status &= ~THREADSTATUS_WAIT;
  	waitPausedForCallback = false;
  	if (!(nt.status & (THREADSTATUS_WAITSUSPEND | THREADSTATUS_DORMANT | THREADSTATUS_DEAD)))
+diff --git a/Core/HLE/sceSas.cpp b/Core/HLE/sceSas.cpp
+index 71066b7815..bafbddebc1 100644
+--- a/Core/HLE/sceSas.cpp
++++ b/Core/HLE/sceSas.cpp
+@@ -180,8 +180,8 @@ void __SasInit() {
+ 
+ 	sasMixEvent = CoreTiming::RegisterEvent("SasMix", sasMixFinish);
+ 
+-	// Off by default. The mix is short, and the game soon waits for it, so it's usually faster on the emulation thread:
+-	// phones tend to run this thread on a slow core.
++	// The mix is short, and the game soon waits for it, so on phones, that tend to run this thread on a slow core, it's
++	// usually faster on the emulation thread. With four equal cores that have some time left, it's better here.
+ 	if (g_Config.bSASMixingThread) {
+ 		sasThreadState = SasThreadState::READY;
+ 		g_sasThread = std::thread(__SasThread);
+@@ -270,12 +270,19 @@ static u32 sceSasGetEndFlag(u32 core) {
+ 	return hleLogVerbose(Log::sceSas, endFlag);
+ }
+ 
+-static int delaySasResult(int result) {
++// Before the mix gets queued: that ends voices, and it may do so on the thread.
++static int estimateMix() {
++	__SasDrain();
++	return sas->EstimateMixUs();
++}
++
++static int delaySasResult(int result, int mixUs) {
+ 	// The mix runs on the Media Engine, after anything else it's busy with.
+-	const int usec = MEScheduleJob(sas->EstimateMixUs());
++	const int usec = MEScheduleJob(mixUs);
+ 
+ 	// Nothing can wait in an interrupt handler (the wait would go to the idle thread it runs on.)
+ 	if (__IsInInterrupt()) {
++		__SasDrain();
+ 		return result;
+ 	}
+ 
+@@ -300,9 +307,10 @@ static u32 _sceSasCore(u32 core, u32 outAddr) {
+ 		return hleLogError(Log::sceSas, SCE_KERNEL_ERROR_CAN_NOT_WAIT, "dispatch disabled");
+ 	}
+ 
++	const int mixUs = estimateMix();
+ 	__SasEnqueueMix(outAddr);
+ 
+-	return hleLogVerbose(Log::sceSas, delaySasResult(0));
++	return hleLogVerbose(Log::sceSas, delaySasResult(0, mixUs));
+ }
+ 
+ // Another way of running the mixer, the inoutAddr should be both input and output
+@@ -319,9 +327,10 @@ static u32 _sceSasCoreWithMix(u32 core, u32 inoutAddr, int leftVolume, int right
+ 		return hleLogError(Log::sceSas, SCE_KERNEL_ERROR_CAN_NOT_WAIT, "dispatch disabled");
+ 	}
+ 
++	const int mixUs = estimateMix();
+ 	__SasEnqueueMix(inoutAddr, inoutAddr, leftVolume, rightVolume);
+ 
+-	return delaySasResult(hleLogVerbose(Log::sceSas, 0));
++	return delaySasResult(hleLogVerbose(Log::sceSas, 0), mixUs);
+ }
+ 
+ static u32 sceSasSetVoice(u32 core, int voiceNum, u32 vagAddr, int size, int loop) {
 diff --git a/Core/HW/MediaEngine.cpp b/Core/HW/MediaEngine.cpp
 index 1b01a8951e..c723c9367c 100644
 --- a/Core/HW/MediaEngine.cpp
