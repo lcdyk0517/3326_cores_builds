@@ -107,6 +107,7 @@ add_gamepad_mapping() {
 build_ppsspp() {
     local version="$1" base source_dir patch_file output_name binary test_target
     local component ffmpeg_dir actual submodule_status
+    local profile=""
     local extra_cmake_args=()
     case "${version}" in
         modern)
@@ -120,7 +121,15 @@ build_ppsspp() {
                 "Run scripts/build_sdl3.sh first: it installs the SDL3 stage to build against."
             require_file "${SYSROOT}/usr/lib/cmake/SDL3_ttf/SDL3_ttfConfig.cmake" "The SDK's SDL3_ttf package is required to build against."
             require_file "${SYSROOT}/usr/lib/libSDL3_ttf.so.0" "The SDK's SDL3_ttf library is required to link against."
+            # Clang profile of PPSSPP itself, about 20% faster with ThinLTO. It's from a build with
+            # -fprofile-instr-generate that ran the intro and fights of a game on the console (CPU
+            # limited, Vulkan). Code that changed since is just built without it, so it only needs
+            # a new one when the speed gain gets lost.
+            profile="${ROOT_DIR}/patch/ppsspp.profdata.xz"
+            require_file "${profile}" "The PPSSPP profile is required."
+            command -v xz >/dev/null || fail "Missing build tool: xz"
             extra_cmake_args+=(
+                "-DPPSSPP_PROFILE:FILEPATH=${source_dir}/build-rk3326-vulkan/ppsspp.profdata"
                 "-DSDL3_DIR=${SDL3_STAGE}/lib/cmake/SDL3"
                 "-DSDL3_ttf_DIR=${SYSROOT}/usr/lib/cmake/SDL3_ttf"
                 # An empty override selects modern PPSSPP's bundled ext/ffmpeg-build.
@@ -195,6 +204,10 @@ build_ppsspp() {
     if [ -f "${build_dir}/CMakeCache.txt" ]; then
         grep -Eq "^CMAKE_TOOLCHAIN_FILE:[A-Z]+=${TOOLCHAIN}\$" "${build_dir}/CMakeCache.txt" || \
             fail "${build_dir} uses a different toolchain; move it aside manually before retrying"
+    fi
+    if [ -n "${profile}" ]; then
+        mkdir -p "${build_dir}"
+        xz -dc "${profile}" > "${build_dir}/ppsspp.profdata"
     fi
     cmake -S "${source_dir}" -B "${build_dir}" -G Ninja \
         "-DCMAKE_TOOLCHAIN_FILE:FILEPATH=${TOOLCHAIN}" \

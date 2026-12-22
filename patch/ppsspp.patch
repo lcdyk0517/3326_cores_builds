@@ -18,6 +18,31 @@ index 0000000..af0bb9c
 +set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE BOTH)
 +
 +set(CMAKE_STRIP /usr/bin/aarch64-linux-gnu-strip)
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 773b7c9..b3c88de 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1165,6 +1165,20 @@ endif()
+ add_subdirectory(GPU)
+ add_subdirectory(Core)
+ 
++# Clang profile (from llvm-profdata) and LTO, for the emulator itself. Not for ext/: glslang fails to parse its own
++# built-ins when it's built with the profile (the ShaderGenerators test catches it).
++set(PPSSPP_PROFILE "" CACHE FILEPATH "Clang profile to optimize for, also enables ThinLTO")
++if(PPSSPP_PROFILE)
++	foreach(_target Common GPU Core)
++		target_compile_options(${_target} PRIVATE
++			$<$<COMPILE_LANGUAGE:CXX>:-flto=thin>
++			$<$<COMPILE_LANGUAGE:CXX>:-fprofile-instr-use=${PPSSPP_PROFILE}>
++			$<$<COMPILE_LANGUAGE:CXX>:-Wno-profile-instr-out-of-date>
++			$<$<COMPILE_LANGUAGE:CXX>:-Wno-profile-instr-unprofiled>)
++	endforeach()
++	add_link_options(-flto=thin)
++endif()
++
+ if(ANDROID AND NOT LIBRETRO)
+ 	add_subdirectory(ext/oboe-build)
+ 	add_library(ppsspp_jni SHARED ${AndroidJniSource})
 diff --git a/Common/GPU/Vulkan/VulkanContext.cpp b/Common/GPU/Vulkan/VulkanContext.cpp
 index 2b4cee7..f74939c 100644
 --- a/Common/GPU/Vulkan/VulkanContext.cpp
