@@ -51,6 +51,52 @@ index 773b7c9043..4ef444a8e3 100644
  		unittest/TestVertexJit.cpp
  		unittest/TestVertexJit.h
  		unittest/TestVFS.cpp
+diff --git a/Common/Arm64Emitter.cpp b/Common/Arm64Emitter.cpp
+index 307965cacf..5b0386f9ac 100644
+--- a/Common/Arm64Emitter.cpp
++++ b/Common/Arm64Emitter.cpp
+@@ -3266,6 +3266,26 @@ void ARM64FloatEmitter::UMULL2(u8 src_size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg R
+ {
+ 	Write32(EncodeUMULLByElement(true, src_size, Rd, Rn, Rm, index));
+ }
++void ARM64FloatEmitter::MUL(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm)
++{
++	_assert_msg_(size < 64, "MUL: no 64-bit lanes");
++	EmitThreeSame(0, EncodeSize(size), 0x13, Rd, Rn, Rm);
++}
++void ARM64FloatEmitter::MLA(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm)
++{
++	_assert_msg_(size < 64, "MLA: no 64-bit lanes");
++	EmitThreeSame(0, EncodeSize(size), 0x12, Rd, Rn, Rm);
++}
++void ARM64FloatEmitter::MUL(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm, u8 index)
++{
++	_assert_msg_(size == 32 && index < 4, "MUL by element: only 32-bit lanes for now");
++	EmitVectorxElement(0, 2, index & 1, 0x8, (index >> 1) & 1, Rd, Rn, Rm);
++}
++void ARM64FloatEmitter::SQDMULH(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm, u8 index)
++{
++	_assert_msg_(size == 32 && index < 4, "SQDMULH by element: only 32-bit lanes for now");
++	EmitVectorxElement(0, 2, index & 1, 0xC, (index >> 1) & 1, Rd, Rn, Rm);
++}
+ void ARM64FloatEmitter::ADDV(u8 size, ARM64Reg Rd, ARM64Reg Rn)
+ {
+ 	_assert_msg_(size < 64 && (size < 32 || IsQuad(Rn)), "%s: bad size", __FUNCTION__);
+diff --git a/Common/Arm64Emitter.h b/Common/Arm64Emitter.h
+index b5d0f644a0..06b1e4e88f 100644
+--- a/Common/Arm64Emitter.h
++++ b/Common/Arm64Emitter.h
+@@ -915,6 +915,10 @@ class ARM64FloatEmitter
+ 	// By element: the low (or for UMULL2, high) 32-bit lanes of Rn times lane index of Rm.
+ 	void UMULL(u8 src_size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm, u8 index);
+ 	void UMULL2(u8 src_size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm, u8 index);
++	void MUL(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm);
++	void MLA(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm);
++	void MUL(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm, u8 index);
++	void SQDMULH(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm, u8 index);
+ 	// Sum of all lanes, into a scalar of the lane size.
+ 	void ADDV(u8 size, ARM64Reg Rd, ARM64Reg Rn);
+ 	void SMIN(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm);
 diff --git a/Common/GPU/Vulkan/VulkanContext.cpp b/Common/GPU/Vulkan/VulkanContext.cpp
 index 2b4cee77c6..f74939cc4c 100644
 --- a/Common/GPU/Vulkan/VulkanContext.cpp
@@ -1537,6 +1583,328 @@ index 1b01a8951e..c723c9367c 100644
  		// Fallback to old behavior.  Reads too much and corrupts when game doesn't read fast enough.
  		// SetupStreams sometimes work for newer FFmpeg 3.1+ now, but sometimes framerate is missing.
  		WARN_LOG_REPORT_ONCE(setupStreams, Log::ME, "Failed to read valid video stream data from header");
+diff --git a/Core/MIPS/ARM64/Arm64IRAsm.cpp b/Core/MIPS/ARM64/Arm64IRAsm.cpp
+index 258f568bc9..f8d8cc59d3 100644
+--- a/Core/MIPS/ARM64/Arm64IRAsm.cpp
++++ b/Core/MIPS/ARM64/Arm64IRAsm.cpp
+@@ -317,8 +317,12 @@ void Arm64JitBackend::GenerateFixedCode(MIPSState *mipsState) {
+ 
+ 	vfpuDotSpecial_ = GenerateArm64VfpuDotSpecial(this, &fp_, CTXREG);
+ 	vfpuDot_ = GenerateArm64VfpuDotCall(this, &fp_, CTXREG, vfpuDotSpecial_);
++	const u8 *generalMultiDot[5]{};
+ 	for (int terms = 2; terms <= 4; terms++)
+-		vfpuMultiDot_[terms] = GenerateArm64VfpuMultiDot(this, &fp_, CTXREG, terms);
++		generalMultiDot[terms] = GenerateArm64VfpuMultiDot(this, &fp_, CTXREG, terms);
++	// The ones that are used most, next to each other.
++	for (int terms = 2; terms <= 4; terms++)
++		vfpuMultiDot_[terms] = GenerateArm64VfpuMultiDotFast(this, &fp_, terms, generalMultiDot[terms]);
+ 
+ 	// Leave this at the end, add more stuff above.
+ 	if (enableDisasm) {
+diff --git a/Core/MIPS/ARM64/Arm64IRCompBranch.cpp b/Core/MIPS/ARM64/Arm64IRCompBranch.cpp
+index 60d0de1a41..814a458aa8 100644
+--- a/Core/MIPS/ARM64/Arm64IRCompBranch.cpp
++++ b/Core/MIPS/ARM64/Arm64IRCompBranch.cpp
+@@ -56,15 +56,25 @@ void Arm64JitBackend::CompIR_Exit(IRInst inst) {
+ 		MovToPC(SCRATCH1);
+ 		{
+ 			// Out of the downcount, or no block yet: the dispatcher, with the PC stored.
+-			FixupBranch inTime = TBZ(DOWNCOUNTREG, 31);
+-			B(hooks_.dispatcher);
+-			SetJumpTarget(inTime);
++			// TBNZ reaches 32 KB.
++			const bool coldInReach = coldPtr_ && GetCodePointer() - coldDispatcher_ < 0x7FF0;
++			if (coldInReach) {
++				TBNZ(DOWNCOUNTREG, 31, coldDispatcher_);
++			} else {
++				FixupBranch inTime = TBZ(DOWNCOUNTREG, 31);
++				B(hooks_.dispatcher);
++				SetJumpTarget(inTime);
++			}
+ 			ANDI2R(SCRATCH1, SCRATCH1, Memory::BLOCK_SHADOW_ENTRY_MASK);
+ 			MOVP2R(SCRATCH2_64, mips_->space->blockShadow);
+ 			LDR(SCRATCH1, SCRATCH2_64, SCRATCH1_64);
+-			FixupBranch found = CBNZ(SCRATCH1);
+-			B(dispatcherNoCheck_);
+-			SetJumpTarget(found);
++			if (coldInReach) {
++				CBZ(SCRATCH1, coldDispatcher_);
++			} else {
++				FixupBranch found = CBNZ(SCRATCH1);
++				B(dispatcherNoCheck_);
++				SetJumpTarget(found);
++			}
+ 			ADD(SCRATCH1_64, JITBASEREG, SCRATCH1_64);
+ 			BR(SCRATCH1_64);
+ 		}
+diff --git a/Core/MIPS/ARM64/Arm64IRJit.cpp b/Core/MIPS/ARM64/Arm64IRJit.cpp
+index 1c7a773357..fcd5037915 100644
+--- a/Core/MIPS/ARM64/Arm64IRJit.cpp
++++ b/Core/MIPS/ARM64/Arm64IRJit.cpp
+@@ -39,6 +39,12 @@ static constexpr int MIN_BLOCK_NORMAL_LEN = 12;
+ // As long as we can fit a B, we should be fine.
+ static constexpr int MIN_BLOCK_EXIT_LEN = 4;
+ 
++// A block starts at most this far after the end of a cold area it uses, which TBNZ has to reach (32 KB).
++static constexpr ptrdiff_t COLD_AREA_REACH = 0x7000;
++static constexpr int COLD_AREA_SIZE = 0x2000;
++// Two MOVs and B.
++static constexpr int COLD_JUMP_LEN = 12;
++
+ Arm64JitBackend::Arm64JitBackend(JitOptions &jitopt)
+ 	: jo(jitopt), regs_(&jo), fp_(this) {
+ 	// Automatically disable incompatible options. Pointerify also depends on the CPU's memory base,
+@@ -97,6 +103,8 @@ bool Arm64JitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *ins
+ 		}
+ 	}
+ 	BeginWrite(std::min(GetSpaceLeft(), sizeEstimate));
++	PrepareColdArea();
++	const u8 *coldStart = coldPtr_;
+ 
+ 	bool wroteCheckedOffset = false;
+ 	if (jo.enableBlocklink && !jo.useBackJump) {
+@@ -106,10 +114,14 @@ bool Arm64JitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *ins
+ 		WriteDebugPC(startPC);
+ 
+ 		// Check the sign bit to check if negative.
+-		FixupBranch normalEntry = TBZ(DOWNCOUNTREG, 31);
+-		MOVI2R(SCRATCH1, startPC);
+-		B(outerLoopPCInSCRATCH1_);
+-		SetJumpTarget(normalEntry);
++		if (coldPtr_) {
++			TBNZ(DOWNCOUNTREG, 31, WriteColdJump(startPC, outerLoopPCInSCRATCH1_));
++		} else {
++			FixupBranch normalEntry = TBZ(DOWNCOUNTREG, 31);
++			MOVI2R(SCRATCH1, startPC);
++			B(outerLoopPCInSCRATCH1_);
++			SetJumpTarget(normalEntry);
++		}
+ 	}
+ 
+ 	// Don't worry, the codespace isn't large enough to overflow offsets.
+@@ -219,6 +231,8 @@ bool Arm64JitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *ins
+ 	const u8 *flushStart, *flushEnd;
+ 	TakeIcacheFlushRange(&flushStart, &flushEnd);
+ 	AddPendingIcacheFlush(flushStart, flushEnd);
++	if (coldPtr_ != coldStart)
++		AddPendingIcacheFlush(coldStart, coldPtr_);
+ 	compilingBlockNum_ = -1;
+ 
+ 	return true;
+@@ -239,6 +253,34 @@ void Arm64JitBackend::FlushPendingIcache() {
+ 	numPendingFlushes_ = 0;
+ }
+ 
++// Makes sure the block about to be written has a cold area in reach, with space for all its jumps.
++void Arm64JitBackend::PrepareColdArea() {
++	// Those are written out of order, which the write protection of whole pages isn't made for.
++	if (PlatformIsWXExclusive() || !jo.enableBlocklink)
++		return;
++	constexpr int NEEDED = (IRNativeBlock::MAX_EXITS + 1) * COLD_JUMP_LEN;
++	if (coldPtr_ && coldEnd_ - coldPtr_ >= NEEDED && GetCodePointer() - coldPtr_ < COLD_AREA_REACH)
++		return;
++	coldPtr_ = nullptr;
++	coldEnd_ = nullptr;
++	if (GetSpaceLeft() < COLD_AREA_SIZE + 0x1000)
++		return;
++	coldDispatcher_ = GetCodePointer();
++	B(hooks_.dispatcher);
++	coldPtr_ = GetCodePointer();
++	ReserveCodeSpace(COLD_AREA_SIZE);
++	coldEnd_ = GetCodePointer();
++}
++
++const u8 *Arm64JitBackend::WriteColdJump(uint32_t pc, const u8 *target) {
++	const u8 *start = coldPtr_;
++	ARM64XEmitter emitter(start, GetWritablePtrFromCodePtr(start));
++	emitter.MOVI2R(SCRATCH1, pc);
++	emitter.B(target);
++	coldPtr_ = emitter.GetCodePointer();
++	return start;
++}
++
+ void Arm64JitBackend::WriteConstExit(uint32_t pc) {
+ 	int block_num = FindBlockByStart(pc);
+ 	const IRNativeBlock *nativeBlock = GetNativeBlock(block_num);
+@@ -246,6 +288,8 @@ void Arm64JitBackend::WriteConstExit(uint32_t pc) {
+ 	int exitStart = (int)GetOffset(GetCodePointer());
+ 	if (block_num >= 0 && jo.enableBlocklink && nativeBlock && nativeBlock->checkedOffset != 0) {
+ 		B(GetBasePtr() + nativeBlock->checkedOffset);
++	} else if (coldPtr_ && coldEnd_ - coldPtr_ >= COLD_JUMP_LEN) {
++		B(WriteColdJump(pc, dispatcherPCInSCRATCH1_));
+ 	} else {
+ 		MOVI2R(SCRATCH1, pc);
+ 		B(dispatcherPCInSCRATCH1_);
+@@ -374,6 +418,8 @@ bool Arm64JitBackend::DescribeCodePtr(const u8 *ptr, std::string &name) const {
+ 
+ void Arm64JitBackend::ClearAllBlocks() {
+ 	const size_t end = ClearCodeSpace(jitStartOffset_);
++	coldPtr_ = nullptr;
++	coldEnd_ = nullptr;
+ 	// Whatever was pending is in there.
+ 	numPendingFlushes_ = 0;
+ 	FlushIcacheSection(region + jitStartOffset_, region + end);
+diff --git a/Core/MIPS/ARM64/Arm64IRJit.h b/Core/MIPS/ARM64/Arm64IRJit.h
+index 3fe7b65b90..7d5b52fe67 100644
+--- a/Core/MIPS/ARM64/Arm64IRJit.h
++++ b/Core/MIPS/ARM64/Arm64IRJit.h
+@@ -75,6 +75,8 @@ class Arm64JitBackend : public Arm64Gen::ARM64CodeBlock, public IRNativeBackend
+ 	void FlushAll();
+ 
+ 	void WriteConstExit(uint32_t pc);
++	void PrepareColdArea();
++	const u8 *WriteColdJump(uint32_t pc, const u8 *target);
+ 	void OverwriteExit(int srcOffset, int len, int block_num) override;
+ 
+ 	void CompIR_Arith(IRInst inst) override;
+@@ -173,6 +175,14 @@ class Arm64JitBackend : public Arm64Gen::ARM64CodeBlock, public IRNativeBackend
+ 	const u8 *currentRoundingFunc_ = nullptr;
+ 
+ 	int jitStartOffset_ = 0;
++
++	// Where the code that rarely runs goes, a piece at a time: jumps to the dispatcher with a PC, which a block needs
++	// at its start and for each exit until it's linked. In the blocks, they'd be a sixth of what the instruction cache
++	// holds. Null if there's no such area.
++	const u8 *coldPtr_ = nullptr;
++	const u8 *coldEnd_ = nullptr;
++	// A jump to the dispatcher in there, for whatever has stored the PC.
++	const u8 *coldDispatcher_ = nullptr;
+ 	int compilingBlockNum_ = -1;
+ 	// The block's instructions while compiling, for looking at the next one.
+ 	const IRInst *compilingInsts_ = nullptr;
+diff --git a/Core/MIPS/ARM64/Arm64VfpuDot.h b/Core/MIPS/ARM64/Arm64VfpuDot.h
+index a2d31d84e4..e69767c799 100644
+--- a/Core/MIPS/ARM64/Arm64VfpuDot.h
++++ b/Core/MIPS/ARM64/Arm64VfpuDot.h
+@@ -410,4 +410,128 @@ inline const u8 *GenerateArm64VfpuMultiDot(Arm64Gen::ARM64XEmitter *e, Arm64Gen:
+ 	return start;
+ }
+ 
++// GenerateArm64VfpuMultiDot() for ordinary numbers, in a quarter less time. Anything else goes to general, which is
++// what that returned: a vector lane that's below 2^-47 but not zero, a product from about 2^53, inf, NaN, or a rounding
++// mode that's not to nearest. Same registers, and the operands stay as they are until it's decided.
++//
++// On a Cortex-A35 each instruction on a full register takes two cycles, whichever it is, and on half a register one.
++inline const u8 *GenerateArm64VfpuMultiDotFast(Arm64Gen::ARM64XEmitter *e, Arm64Gen::ARM64FloatEmitter *fp, int terms, const u8 *general) {
++	using namespace Arm64Gen;
++	auto D = [](ARM64Reg q) { return EncodeRegToDouble(q); };
++	const u8 *start = e->AlignCode16();
++	const ARM64Reg X[4] = { Q0, Q1, Q2, Q3 };
++	const ARM64Reg Y = Q4;
++	const ARM64Reg E[4] = { Q19, Q20, Q21, Q22 };
++	const ARM64Reg P[4] = { Q23, Q24, Q25, Q26 };
++	const ARM64Reg T[4] = { Q28, Q29, Q30, Q31 };
++	const ARM64Reg YE = Q5, YM = Q6, ONE = Q7, TOP = Q16, TOPMASK = Q17, SIGNEXP = Q18, small = Q27;
++
++	// The signs and exponents alone are floats, powers of two, so one multiply adds the exponents, multiplies the signs
++	// and makes zero of zeroes and denormals. The vector's are scaled by 2^75, so that no product that's not zero gets
++	// an exponent below 28. Then a zero is always shifted out completely below.
++	e->MRS(X16, FIELD_FPCR);
++	fp->MVNI(32, SIGNEXP, 0x7F, 16, true);  // 0xFF800000
++	fp->MOVI(32, D(T[0]), 0x65, 24);  // 2^75
++	fp->SHL(32, YM, Y, 8);
++	fp->AND(YE, Y, SIGNEXP);
++	// Whether a lane of the vector is too small for that, in its upper half without the sign, but not zero.
++	fp->SHRN(16, D(small), Y, 16);
++	fp->MOVI(32, TOP, 0x40, 24);
++	fp->ORR(32, YM, 0x80, 24);
++	fp->FMUL(32, YE, YE, T[0], 0);
++	fp->SHL(16, D(small), D(small), 1);
++	fp->MOVI(16, D(T[1]), 0x50, 8);
++	fp->MOVI(32, TOPMASK, 0xC0, 24);
++	fp->USHR(32, YM, YM, 5);
++	fp->CMHI(16, D(T[1]), D(T[1]), D(small));
++	e->TSTI2R(X16, 3 << 22);
++	for (int i = 0; i < terms; i++)
++		fp->SHL(32, P[i], X[i], 7);
++	fp->AND(D(small), D(small), D(T[1]));
++	FixupBranch nearest = e->B(CC_EQ);
++	e->B(general);
++	e->SetJumpTarget(nearest);
++	for (int i = 0; i < terms; i++)
++		fp->AND(E[i], X[i], SIGNEXP);
++	for (int i = 0; i < terms; i++)
++		fp->BIT(P[i], TOP, TOPMASK);
++	for (int i = 0; i < terms; i++)
++		fp->FMUL(32, E[i], E[i], YE, i);
++
++	// The significands, shifted up by 7 and 3, so the top half of twice the product is the product with 2 extra bits.
++	// The low half of the product has the bits dropped, and the lowest one kept on top, which may be there for the
++	// round-to-odd.
++	fp->MOVI(32, ONE, 1);
++	for (int i = 0; i < terms; i++) {
++		fp->MUL(32, T[i], P[i], YM, i);
++		fp->SQDMULH(32, P[i], P[i], YM, i);
++	}
++	for (int i = 0; i < terms; i++)
++		fp->UMIN(32, T[i], T[i], ONE);
++	for (int i = 0; i < terms; i++)
++		fp->ORR(P[i], P[i], T[i]);
++
++	// The signs as 1 or -1 (T), and the exponents. Those are in the lowest byte, where the shift takes them from, with
++	// the sign above it, which working in bytes leaves alone.
++	const ARM64Reg emax = YE, least = YM, tmp = ONE, C28 = TOP, bad = TOPMASK;
++	for (int i = 0; i < terms; i++)
++		fp->SSHR(32, T[i], E[i], 31);
++	fp->MOVI(32, C28, 28);
++	for (int i = 0; i < terms; i++)
++		fp->USHR(32, E[i], E[i], 23);
++	for (int i = 0; i < terms; i++)
++		fp->ORR(32, T[i], 1, 0);
++	fp->UMAX(8, emax, E[0], E[1]);
++	if (terms >= 3)
++		fp->UMAX(8, tmp, E[2], terms == 4 ? E[3] : C28);
++	if (terms != 3)
++		fp->UMAX(8, emax, emax, C28);
++	if (terms >= 3)
++		fp->UMAX(8, emax, emax, tmp);
++	fp->MOVI(8, bad, 0xFF);
++	fp->SUB(8, least, emax, C28);
++	fp->CMEQ(8, bad, bad, emax);
++	for (int i = 0; i < terms; i++)
++		fp->UMAX(8, E[i], E[i], least);
++	fp->XTN(16, D(bad), bad);
++	for (int i = 0; i < terms; i++)
++		fp->SUB(8, E[i], E[i], emax);
++	fp->ORR(D(bad), D(bad), D(small));
++
++	// Align to the largest exponent by truncation, apply the signs, and sum exactly.
++	for (int i = 0; i < terms; i++)
++		fp->USHL(32, P[i], P[i], E[i]);
++	fp->UMOV(64, X17, bad, 0);
++	fp->BIC(32, emax, 1, 8);
++	fp->MOVI(32, tmp, 225);
++	const ARM64Reg sum = P[0];
++	fp->MUL(32, P[0], P[0], T[0]);
++	fp->MUL(32, P[1], P[1], T[1]);
++	if (terms >= 3)
++		fp->MLA(32, P[0], P[2], T[2]);
++	if (terms == 4)
++		fp->MLA(32, P[1], P[3], T[3]);
++	FixupBranch ordinary = e->CBZ(X17);
++	e->B(general);
++	e->SetJumpTarget(ordinary);
++	fp->SUB(32, emax, emax, tmp);
++	fp->ADD(32, sum, P[0], P[1]);
++
++	// As in the general one, but the exponent can't get too large.
++	fp->MOVI(32, Q1, 0x80, 24);
++	fp->ABS(32, Q3, sum);
++	fp->USHR(32, Q3, Q3, 2);
++	fp->UCVTF(32, Q0, Q3);
++	fp->CMTST(32, Q3, Q3, Q3);
++	fp->USHR(32, Q2, Q0, 23);
++	fp->ADD(32, Q2, Q2, emax);
++	fp->SLI(32, Q0, Q2, 23);
++	fp->CMGT(32, Q2, Q2);
++	fp->AND(Q3, Q3, Q2);
++	fp->AND(Q0, Q0, Q3);
++	fp->BIT(Q0, sum, Q1);
++	e->RET();
++	return start;
++}
++
+ }  // namespace MIPSComp
 diff --git a/Core/SaveState.cpp b/Core/SaveState.cpp
 index 8473c39303..ec401dff39 100644
 --- a/Core/SaveState.cpp
@@ -1593,11 +1961,380 @@ index 7a23a6dc9a..62deefb37f 100644
  target_compile_features(GPU PUBLIC cxx_std_17)
  
  if(LIBRETRO)
+diff --git a/GPU/Common/DepthRaster.cpp b/GPU/Common/DepthRaster.cpp
+index 2b89c014e2..8d77e1f4a2 100644
+--- a/GPU/Common/DepthRaster.cpp
++++ b/GPU/Common/DepthRaster.cpp
+@@ -271,52 +271,78 @@ void DepthRaster4Triangles(int stats[3], uint16_t *depthBuf, int stride, DepthSc
+ }
+ 
+ // This will always run on the main thread. Though, might consider moving the transforms out and just storing verts instead?
++template<u32 posFmt>
++static inline Vec4F32 LoadUnscaledPos(const u8 *data) {
++	switch (posFmt) {
++	case GE_VTYPE_POS_8BIT: return Vec4F32::LoadConvertS8((const s8 *)data);
++	case GE_VTYPE_POS_16BIT: return Vec4F32::LoadConvertS16((const s16 *)data);
++	default: return Vec4F32::Load((const float *)data);
++	}
++}
++
++// Four at a time, a step of each in turn: one by one, an in-order CPU spends most of its time waiting for the last step.
++template<u32 posFmt>
++static void TransformPositions(float *dest, const float *worldviewproj, const u8 *src, int stride, int count) {
++	// The scale of the position goes into the matrix.
++	const float scale = posFmt == GE_VTYPE_POS_8BIT ? 1.0f / 128.0f : (posFmt == GE_VTYPE_POS_16BIT ? 1.0f / 32768.0f : 1.0f);
++	const Vec4F32 col0 = Vec4F32::Load(worldviewproj) * scale;
++	const Vec4F32 col1 = Vec4F32::Load(worldviewproj + 4) * scale;
++	const Vec4F32 col2 = Vec4F32::Load(worldviewproj + 8) * scale;
++	const Vec4F32 col3 = Vec4F32::Load(worldviewproj + 12);
++
++	int i = 0;
++	for (; i + 4 <= count; i += 4) {
++		const Vec4F32 p0 = LoadUnscaledPos<posFmt>(src);
++		const Vec4F32 p1 = LoadUnscaledPos<posFmt>(src + stride);
++		const Vec4F32 p2 = LoadUnscaledPos<posFmt>(src + stride * 2);
++		const Vec4F32 p3 = LoadUnscaledPos<posFmt>(src + stride * 3);
++		const Vec4F32 xy0 = col0.MulLane<0>(p0) + col1.MulLane<1>(p0);
++		const Vec4F32 xy1 = col0.MulLane<0>(p1) + col1.MulLane<1>(p1);
++		const Vec4F32 xy2 = col0.MulLane<0>(p2) + col1.MulLane<1>(p2);
++		const Vec4F32 xy3 = col0.MulLane<0>(p3) + col1.MulLane<1>(p3);
++		const Vec4F32 z0 = col2.MulLane<2>(p0) + col3;
++		const Vec4F32 z1 = col2.MulLane<2>(p1) + col3;
++		const Vec4F32 z2 = col2.MulLane<2>(p2) + col3;
++		const Vec4F32 z3 = col2.MulLane<2>(p3) + col3;
++		(xy0 + z0).Store(dest);
++		(xy1 + z1).Store(dest + 4);
++		(xy2 + z2).Store(dest + 8);
++		(xy3 + z3).Store(dest + 12);
++		src += stride * 4;
++		dest += 16;
++	}
++	for (; i < count; i++) {
++		const Vec4F32 p = LoadUnscaledPos<posFmt>(src);
++		((col0.MulLane<0>(p) + col1.MulLane<1>(p)) + (col2.MulLane<2>(p) + col3)).Store(dest);
++		src += stride;
++		dest += 4;
++	}
++}
++
+ void DecodeAndTransformForDepthRaster(float *dest, const float *worldviewproj, const void *vertexData, int indexLowerBound, int indexUpperBound, const VertexDecoder *dec, u32 vertTypeID) {
+ 	// TODO: Ditch skinned and morphed prims for now since we don't have a fast way to skin without running the full decoder.
+ 	_dbg_assert_((vertTypeID & (GE_VTYPE_WEIGHT_MASK | GE_VTYPE_MORPHCOUNT_MASK)) == 0);
+ 
+-	int vertexStride = dec->VertexSize();
+-	int offset = dec->posoff;
+-
+-	Mat4F32 mat(worldviewproj);
+-
+-	const u8 *startPtr = (const u8 *)vertexData + indexLowerBound * vertexStride;
+-	int count = indexUpperBound - indexLowerBound + 1;
++	const int stride = dec->VertexSize();
++	const u8 *src = (const u8 *)vertexData + indexLowerBound * stride + dec->posoff;
++	const int count = indexUpperBound - indexLowerBound + 1;
+ 
+ 	switch (vertTypeID & GE_VTYPE_POS_MASK) {
+ 	case GE_VTYPE_POS_FLOAT:
+-		for (int i = 0; i < count; i++) {
+-			const float *data = (const float *)(startPtr + i * vertexStride + offset);
+-			Vec4F32::Load(data).AsVec3ByMatrix44(mat).Store(dest + i * 4);
+-		}
++		TransformPositions<GE_VTYPE_POS_FLOAT>(dest, worldviewproj, src, stride, count);
+ 		break;
+ 	case GE_VTYPE_POS_16BIT:
+-		for (int i = 0; i < count; i++) {
+-			const s16 *data = ((const s16 *)((const s8 *)startPtr + i * vertexStride + offset));
+-			Vec4F32::LoadConvertS16(data).Mul(1.0f / 32768.f).AsVec3ByMatrix44(mat).Store(dest + i * 4);
+-		}
++		TransformPositions<GE_VTYPE_POS_16BIT>(dest, worldviewproj, src, stride, count);
+ 		break;
+ 	case GE_VTYPE_POS_8BIT:
+-		for (int i = 0; i < count; i++) {
+-			const s8 *data = (const s8 *)startPtr + i * vertexStride + offset;
+-			Vec4F32::LoadConvertS8(data).Mul(1.0f / 128.0f).AsVec3ByMatrix44(mat).Store(dest + i * 4);
+-		}
++		TransformPositions<GE_VTYPE_POS_8BIT>(dest, worldviewproj, src, stride, count);
+ 		break;
+ 	}
+ }
+ 
+ void TransformPredecodedForDepthRaster(float *dest, const float *worldviewproj, const void *decodedVertexData, const DecVtxFormat &fmt, int count) {
+-	int vertexStride = fmt.stride;
+-	int offset = fmt.posoff;
+-
+-	Mat4F32 mat(worldviewproj);
+-
+-	const u8 *startPtr = (const u8 *)decodedVertexData;
+ 	// Decoded position format is always float3.
+-	for (int i = 0; i < count; i++) {
+-		const float *data = (const float *)(startPtr + i * vertexStride + offset);
+-		Vec4F32::Load(data).AsVec3ByMatrix44(mat).Store(dest + i * 4);
+-	}
++	TransformPositions<GE_VTYPE_POS_FLOAT>(dest, worldviewproj, (const u8 *)decodedVertexData + fmt.posoff, fmt.stride, count);
+ }
+ 
+ void ConvertPredecodedThroughForDepthRaster(float *dest, const void *decodedVertexData, const VertexDecoder *dec, int count) {
 diff --git a/GPU/Common/DrawEngineCommon.cpp b/GPU/Common/DrawEngineCommon.cpp
-index 1298d5be7b..9a335dd5c0 100644
+index 1298d5be7b..b280fa2b03 100644
 --- a/GPU/Common/DrawEngineCommon.cpp
 +++ b/GPU/Common/DrawEngineCommon.cpp
-@@ -1936,6 +1936,13 @@ void DrawEngineCommon::CommitDepthDraw(const DepthDraw &draw, int vertexCount, i
+@@ -448,6 +448,19 @@ struct BoundingBoxConsts {
+ 	Vec4F32 vpZScale;
+ };
+ 
++static __forceinline BoundingBoxConsts GetBoundingBoxConsts(const float *cullMatrix) {
++	BoundingBoxConsts c;
++	c.col0 = Vec4F32::Load(cullMatrix);
++	c.col1 = Vec4F32::Load(cullMatrix + 4);
++	c.col2 = Vec4F32::Load(cullMatrix + 8);
++	c.tx = Vec4F32::Splat(cullMatrix[12]);
++	c.ty = Vec4F32::Splat(cullMatrix[13]);
++	c.tz = Vec4F32::Splat(cullMatrix[14]);
++	c.tw = Vec4F32::Splat(cullMatrix[15]);
++	c.vpZScale = Vec4F32::Splat(gstate.getViewportZScale());
++	return c;
++}
++
+ // Four vertices. depthClip is a template parameter so that it costs nothing in the loop: as a variable, the
+ // compiler rebuilt a lane mask from it for every four.
+ template<u32 posFmt, bool depthClip>
+@@ -500,15 +513,7 @@ static __forceinline void BoundingBoxStep(BoundingBoxState &s, const BoundingBox
+ // than the transform.
+ template<u32 posFmt, u32 idxFmt, bool depthClip>
+ static void ScanBoundingBox(BoundingBoxState &result, const float *cullMatrix, const s8 *srcdata, const void *idata, int stride, int vertexCount) {
+-	BoundingBoxConsts c;
+-	c.col0 = Vec4F32::Load(cullMatrix);
+-	c.col1 = Vec4F32::Load(cullMatrix + 4);
+-	c.col2 = Vec4F32::Load(cullMatrix + 8);
+-	c.tx = Vec4F32::Splat(cullMatrix[12]);
+-	c.ty = Vec4F32::Splat(cullMatrix[13]);
+-	c.tz = Vec4F32::Splat(cullMatrix[14]);
+-	c.tw = Vec4F32::Splat(cullMatrix[15]);
+-	c.vpZScale = Vec4F32::Splat(gstate.getViewportZScale());
++	const BoundingBoxConsts c = GetBoundingBoxConsts(cullMatrix);
+ 
+ 	// A local, so that it stays in registers.
+ 	BoundingBoxState s;
+@@ -527,6 +532,179 @@ static void ScanBoundingBox(BoundingBoxState &result, const float *cullMatrix, c
+ 	result = s;
+ }
+ 
++#if PPSSPP_ARCH(ARM64_NEON)
++
++// Only these four vertices, which are known to be in front of the near plane.
++template<u32 posFmt, u32 idxFmt>
++static void ScanBoundingBoxPicked(BoundingBoxState &s, const float *cullMatrix, const s8 *srcdata, const void *idata, int stride, const int picked[4]) {
++	BoundingBoxStep<posFmt, false>(s, GetBoundingBoxConsts(cullMatrix),
++		BoundingBoxVertex<idxFmt>(srcdata, idata, stride, picked[0]), BoundingBoxVertex<idxFmt>(srcdata, idata, stride, picked[1]),
++		BoundingBoxVertex<idxFmt>(srcdata, idata, stride, picked[2]), BoundingBoxVertex<idxFmt>(srcdata, idata, stride, picked[3]));
++}
++
++// The box around the vertices, as the PSP sees them. Costs a quarter of a scan. Lane 3 is garbage.
++template<u32 posFmt, u32 idxFmt>
++static void ObjectBounds(const s8 *srcdata, const void *idata, int stride, int vertexCount, float32x4_t *center, float32x4_t *extent) {
++	float32x4_t minPos, maxPos;
++	if constexpr (posFmt == GE_VTYPE_POS_8BIT) {
++		int8x8_t mn = vdup_n_s8(127), mx = vdup_n_s8(-128);
++		for (int i = 0; i < vertexCount; i++) {
++			const int8x8_t p = vreinterpret_s8_s32(vld1_dup_s32((const int32_t *)BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i)));
++			mn = vmin_s8(mn, p);
++			mx = vmax_s8(mx, p);
++		}
++		minPos = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(vmovl_s8(mn)))), 1.0f / 128.0f);
++		maxPos = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(vmovl_s8(mx)))), 1.0f / 128.0f);
++	} else if constexpr (posFmt == GE_VTYPE_POS_16BIT) {
++		// Two at a time, so that they don't wait for each other.
++		int16x4_t mn0 = vdup_n_s16(32767), mx0 = vdup_n_s16(-32768);
++		int16x4_t mn1 = mn0, mx1 = mx0;
++		int i = 0;
++		for (; i + 2 <= vertexCount; i += 2) {
++			const int16x4_t p0 = vld1_s16((const s16 *)BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i));
++			const int16x4_t p1 = vld1_s16((const s16 *)BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i + 1));
++			mn0 = vmin_s16(mn0, p0);
++			mn1 = vmin_s16(mn1, p1);
++			mx0 = vmax_s16(mx0, p0);
++			mx1 = vmax_s16(mx1, p1);
++		}
++		if (i < vertexCount) {
++			const int16x4_t p = vld1_s16((const s16 *)BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i));
++			mn0 = vmin_s16(mn0, p);
++			mx0 = vmax_s16(mx0, p);
++		}
++		minPos = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vmin_s16(mn0, mn1))), 1.0f / 32768.0f);
++		maxPos = vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vmax_s16(mx0, mx1))), 1.0f / 32768.0f);
++	} else {
++		// A NaN stays, and then fails every comparison made with it.
++		float32x4_t mn0 = vdupq_n_f32(FLT_MAX), mx0 = vdupq_n_f32(-FLT_MAX);
++		float32x4_t mn1 = mn0, mx1 = mx0;
++		int i = 0;
++		for (; i + 2 <= vertexCount; i += 2) {
++			const float32x4_t p0 = vld1q_f32((const float *)BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i));
++			const float32x4_t p1 = vld1q_f32((const float *)BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i + 1));
++			mn0 = vminq_f32(mn0, p0);
++			mn1 = vminq_f32(mn1, p1);
++			mx0 = vmaxq_f32(mx0, p0);
++			mx1 = vmaxq_f32(mx1, p1);
++		}
++		if (i < vertexCount) {
++			const float32x4_t p = vld1q_f32((const float *)BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i));
++			mn0 = vminq_f32(mn0, p);
++			mx0 = vmaxq_f32(mx0, p);
++		}
++		minPos = vminq_f32(mn0, mn1);
++		maxPos = vmaxq_f32(mx0, mx1);
++	}
++	const float32x4_t half = vdupq_n_f32(0.5f);
++	*center = vmulq_f32(vaddq_f32(minPos, maxPos), half);
++	*extent = vmulq_f32(vsubq_f32(maxPos, minPos), half);
++}
++
++enum class BoxResult {
++	Unsure,  // Has to look at every vertex.
++	Outside,  // Every vertex is outside the same side of the clipping cube.
++	InsideZ,  // Every vertex is between the near and far planes, and in the depth range, with room to spare.
++};
++
++// What the box around the vertices tells about all of them. Everything's linear, so what holds for its corners holds
++// for what's in it. Only answers when it's so clear that rounding can't make a difference to what a scan finds.
++static BoxResult TestObjectBounds(const float *cullMatrix, float32x4_t center, float32x4_t extent) {
++	const float32x4_t absCenter = vaddq_f32(vabsq_f32(center), extent);
++	float c4[4], e4[4], a4[4];
++	vst1q_f32(c4, center);
++	vst1q_f32(e4, extent);
++	vst1q_f32(a4, absCenter);
++	const float32x4_t col[4] = { vld1q_f32(cullMatrix), vld1q_f32(cullMatrix + 4), vld1q_f32(cullMatrix + 8), vld1q_f32(cullMatrix + 12) };
++	// The distances to the sides: w + x, w - x, w + y, w - y, and w + z, w - z, w, w. Each with how far the box reaches
++	// from its center, and the size of the terms, which rounding is relative to.
++	static const float signs[8] = { 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 0.0f, 0.0f };
++	const float32x4_t signXY = vld1q_f32(signs);
++	const float32x4_t signZ = vld1q_f32(signs + 4);
++	float32x4_t dist[2], reach[2], size[2];
++	auto side = [&](int j, float32x4_t c, float32x4_t other, int axis) {
++		const float32x4_t w = vdupq_laneq_f32(c, 3);
++		const float32x4_t sum = vaddq_f32(w, other);
++		const float32x4_t abs = vaddq_f32(vabsq_f32(w), vabsq_f32(other));
++		if (axis == 3) {
++			dist[j] = sum;
++			reach[j] = vdupq_n_f32(0.0f);
++			size[j] = abs;
++			return;
++		}
++		dist[j] = vaddq_f32(dist[j], vmulq_n_f32(sum, c4[axis]));
++		reach[j] = vaddq_f32(reach[j], vmulq_n_f32(vabsq_f32(sum), e4[axis]));
++		size[j] = vaddq_f32(size[j], vmulq_n_f32(abs, a4[axis]));
++	};
++	for (int axis = 3; axis >= 0; axis--) {
++		// x, x, y, y and z, z, z, z
++		const float32x4_t c = col[axis];
++		side(0, c, vmulq_f32(vcombine_f32(vdup_laneq_f32(c, 0), vdup_laneq_f32(c, 1)), signXY), axis);
++		side(1, c, vmulq_f32(vdupq_laneq_f32(c, 2), signZ), axis);
++	}
++	constexpr float ROUNDING = 1.0f / 65536.0f;
++	const float32x4_t marginXY = vmulq_n_f32(size[0], ROUNDING);
++	const float32x4_t marginZ = vmulq_n_f32(size[1], ROUNDING);
++	const float32x4_t zero = vdupq_n_f32(0.0f);
++
++	if (vmaxvq_u32(vcltq_f32(vaddq_f32(vaddq_f32(dist[0], reach[0]), marginXY), zero)) != 0) {
++		return BoxResult::Outside;
++	}
++	// The scan moves the Z sides out by this much at a w of 1, divided by w. So that needs a w that's not near 0.
++	constexpr float DELTA_Z = 0.0000305f;
++	const float32x4_t nearest = vsubq_f32(vsubq_f32(dist[1], reach[1]), marginZ);
++	const float minW = vgetq_lane_f32(nearest, 2);
++	if (!(minW > 0.0f)) {
++		return BoxResult::Unsure;
++	}
++	const float32x4_t farthest = vaddq_f32(vaddq_f32(dist[1], reach[1]), vaddq_f32(marginZ, vdupq_n_f32(DELTA_Z * 1.01f / minW)));
++	if (vmaxv_u32(vclt_f32(vget_low_f32(farthest), vget_low_f32(zero))) != 0) {
++		return BoxResult::Outside;
++	}
++	if (!(vgetq_lane_f32(nearest, 0) > 0.0f) || !(vgetq_lane_f32(nearest, 1) > 0.0f)) {
++		return BoxResult::Unsure;
++	}
++
++	// Then the screen Z has to be clear of all limits, too.
++	const int depthRangeMin = gstate.getDepthRangeMin();
++	const int depthRangeMax = gstate.getDepthRangeMax();
++	if (depthRangeMin == 0 && depthRangeMax == 0xFFFF && !needFragmentDepthClamp()) {
++		return BoxResult::InsideZ;
++	}
++	// z / w at the corners. For a w that's over 0, all others are between those.
++	static const float cornerX[4] = { -1.0f, 1.0f, -1.0f, 1.0f };
++	static const float cornerY[4] = { -1.0f, -1.0f, 1.0f, 1.0f };
++	auto corners = [&](int lane, float32x4_t *lo, float32x4_t *hi) {
++		float m[4];
++		for (int i = 0; i < 4; i++) {
++			m[i] = cullMatrix[i * 4 + lane];
++		}
++		const float mid = (m[0] * c4[0] + m[1] * c4[1]) + (m[2] * c4[2] + m[3]);
++		const float32x4_t xy = vaddq_f32(vaddq_f32(vmulq_n_f32(vld1q_f32(cornerX), m[0] * e4[0]), vmulq_n_f32(vld1q_f32(cornerY), m[1] * e4[1])), vdupq_n_f32(mid));
++		const float32x4_t z = vdupq_n_f32(m[2] * e4[2]);
++		*lo = vsubq_f32(xy, z);
++		*hi = vaddq_f32(xy, z);
++	};
++	float32x4_t z0, z1, w0, w1;
++	corners(2, &z0, &z1);
++	corners(3, &w0, &w1);
++	const float32x4_t r0 = vdivq_f32(z0, w0);
++	const float32x4_t r1 = vdivq_f32(z1, w1);
++	const float error = 4.0f * vgetq_lane_f32(marginZ, 0) / minW;
++	const float minRatio = vminvq_f32(vminq_f32(r0, r1)) - error;
++	const float maxRatio = vmaxvq_f32(vmaxq_f32(r0, r1)) + error;
++	const float scale = gstate.getViewportZScale();
++	const float offset = gstate.getViewportZCenter();
++	const float minZ = std::min(minRatio * scale, maxRatio * scale) + offset - 1.0f;
++	const float maxZ = std::max(minRatio * scale, maxRatio * scale) + offset + 1.0f;
++	if (minZ > (float)depthRangeMin && maxZ < (float)depthRangeMax && minZ > 0.0f && maxZ < 65535.0f) {
++		return BoxResult::InsideZ;
++	}
++	return BoxResult::Unsure;
++}
++
++#endif
++
+ template<u32 posFmt, u32 idxFmt>
+ static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, bool cpuCullSupported, ClipInfoFlags *clipInfoFlags, bool *behindNear) {
+ 	const int stride = dec->VertexSize();
+@@ -534,7 +712,38 @@ static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, cons
+ 	const bool depthClip = gstate.isDepthClipEnabled();
+ 
+ 	BoundingBoxState s;
+-	if (depthClip) {
++	bool scan = true;
++#if PPSSPP_ARCH(ARM64_NEON)
++	// Most draws are clearly on or off the screen, which the box around their vertices tells, without transforming them
++	// all. It's not worth it for a few.
++	constexpr int MIN_BOX_VERTICES = 16;
++	if (vertexCount >= MIN_BOX_VERTICES) {
++		float32x4_t center, extent;
++		ObjectBounds<posFmt, idxFmt>(srcdata, idata, stride, vertexCount, &center, &extent);
++		const BoxResult box = TestObjectBounds(cullMatrix, center, extent);
++		if (box == BoxResult::Outside) {
++			return false;
++		}
++		if (box == BoxResult::InsideZ) {
++			// Then what's left to find is a vertex on the inside of each other side, and two that differ in Z. Four of
++			// them will usually do. All others would add nothing to what's checked below.
++			const int picked[4] = { 0, vertexCount / 3, vertexCount * 2 / 3, vertexCount - 1 };
++			ScanBoundingBoxPicked<posFmt, idxFmt>(s, cullMatrix, srcdata, idata, stride, picked);
++			scan = !AnyCompareBitsSet(s.insideLeft) || !AnyCompareBitsSet(s.insideRight) || !AnyCompareBitsSet(s.insideTop) || !AnyCompareBitsSet(s.insideBottom);
++			if (!scan) {
++				// Is it flat? With the offset, which can round two depths to the same.
++				const float vpZOffset = gstate.getViewportZCenter();
++				scan = vminvq_f32(s.minZ.v) + vpZOffset == vmaxvq_f32(s.maxZ.v) + vpZOffset;
++			}
++			if (scan) {
++				s = BoundingBoxState();
++			}
++		}
++	}
++#endif
++	if (!scan) {
++		// Already have it.
++	} else if (depthClip) {
+ 		ScanBoundingBox<posFmt, idxFmt, true>(s, cullMatrix, srcdata, idata, stride, vertexCount);
+ 	} else {
+ 		ScanBoundingBox<posFmt, idxFmt, false>(s, cullMatrix, srcdata, idata, stride, vertexCount);
+@@ -1936,6 +2145,13 @@ void DrawEngineCommon::CommitDepthDraw(const DepthDraw &draw, int vertexCount, i
  	batch.indexCount += vertexCount;
  	batch.vertexCount += numDecoded;
  	batch.draws.push_back(draw);
@@ -5412,6 +6149,91 @@ index 9129256701..8cf1b82717 100644
  	execute_process(COMMAND ${GIT_EXECUTABLE} describe --always
  		WORKING_DIRECTORY ${SOURCE_DIR}
  		RESULT_VARIABLE exit_code
+diff --git a/unittest/JitHarness.cpp b/unittest/JitHarness.cpp
+index 3527acaffc..85486b4e4f 100644
+--- a/unittest/JitHarness.cpp
++++ b/unittest/JitHarness.cpp
+@@ -2267,9 +2267,13 @@ bool TestVFPUDotJit() {
+ 		if (!check("ARM64 dot", (DotFunc)start))
+ 			success = false;
+ 	}
+-	for (int terms = 2; terms <= 4; terms++) {
++	for (int variant = 0; variant < 6; variant++) {
++		const int terms = 2 + variant / 2;
++		const bool fast = (variant & 1) != 0;
+ 		code.BeginWrite(0x2000);
+ 		const u8 *routine = GenerateArm64VfpuMultiDot(&code, &fp, X9, terms);
++		if (fast)
++			routine = GenerateArm64VfpuMultiDotFast(&code, &fp, terms, routine);
+ 		const u8 *start = code.AlignCode16();
+ 		code.STP(INDEX_PRE, X29, X30, SP, -16);
+ 		code.MOV(X9, X2);
+@@ -2289,7 +2293,15 @@ bool TestVFPUDotJit() {
+ 		code.EndWrite();
+ 		const MultiDotFunc fn = (MultiDotFunc)start;
+ 
+-		printf("ARM64 multi-dot, %d terms\n", terms);
++		{
++			alignas(16) float in[20], out[4]{};
++			for (int i = 0; i < 20; i++)
++				in[i] = i < 16 || i - 16 < terms ? 0.3f + 0.7f * i : 0.0f;
++			const double begin = time_now_d();
++			for (int i = 0; i < 1000000; i++)
++				fn(in, out, &mipsr4k);
++			printf("ARM64 multi-dot, %d terms, %s: %.1f ns\n", terms, fast ? "fast" : "general", (time_now_d() - begin) * 1000.0);
++		}
+ 		float history[4][4]{};
+ 		int next = 0;
+ 		auto toBits = [](float f) {
+diff --git a/unittest/TestBoundingBox.cpp b/unittest/TestBoundingBox.cpp
+index c3779e0175..9bbff90324 100644
+--- a/unittest/TestBoundingBox.cpp
++++ b/unittest/TestBoundingBox.cpp
+@@ -314,14 +314,14 @@ bool TestBoundingBoxFast() {
+ 	BoundingBoxRng rng;
+ 	VertexDecoderOptions opts{};
+ 	std::vector<u8> verts, inds;
+-	int culled = 0, passed = 0, mismatches = 0;
++	int culled = 0, passed = 0, mismatches = 0, small = 0;
+ 
+-	for (int trial = 0; trial < 30000; trial++) {
++	for (int trial = 0; trial < 60000; trial++) {
+ 		const u32 vtype = posFormats[rng.Int(3)] | idxFormats[rng.Int(4)] | (rng.Int(2) ? GE_VTYPE_TC_16BIT | GE_VTYPE_COL_8888 : 0);
+ 		VertexDecoder dec{};
+ 		dec.SetVertexType(GetVertTypeID(vtype, 0), opts, nullptr);
+ 		const bool indexed = (vtype & GE_VTYPE_IDX_MASK) != 0;
+-		const int count = 1 + rng.Int(trial % 8 == 0 ? 300 : 13);
++		const int count = 1 + rng.Int(trial % 4 == 0 ? 300 : 13);
+ 		const int numVerts = indexed ? 1 + rng.Int(64) : count;
+ 		MakeBoundingBoxDraw(rng, dec, vtype, numVerts, count, verts, inds);
+ 
+@@ -331,6 +331,17 @@ bool TestBoundingBoxFast() {
+ 			matrix[i] = rng.Float(-1.5f, 1.5f);
+ 		matrix[15] = rng.Float(-0.5f, 3.0f);
+ 
++		// Half of the large draws are a small thing somewhere around the edges of the screen, like most of a game's.
++		if (count >= 16 && rng.Int(2)) {
++			const float scale = rng.Float(0.0f, 0.5f);
++			for (int i = 0; i < 12; i++)
++				matrix[i] *= scale;
++			matrix[15] = rng.Float(0.2f, 3.0f);
++			for (int i = 12; i < 15; i++)
++				matrix[i] = rng.Float(-1.3f, 1.3f) * matrix[15];
++			small++;
++		}
++
+ 		gstate.viewportzscale = (GE_CMD_VIEWPORTZSCALE << 24) | ToFloat24(rng.Float(-40000.0f, 40000.0f));
+ 		gstate.viewportzcenter = (GE_CMD_VIEWPORTZCENTER << 24) | ToFloat24(rng.Float(0.0f, 65535.0f));
+ 		gstate.minz = (GE_CMD_MINZ << 24) | (rng.Int(2) ? 0 : rng.Int(30000));
+@@ -346,7 +357,7 @@ bool TestBoundingBoxFast() {
+ 		}
+ 		(refResult ? passed : culled)++;
+ 	}
+-	printf("%d draws culled, %d passed\n", culled, passed);
++	printf("%d draws culled, %d passed, %d small\n", culled, passed, small);
+ 	EXPECT_EQ_INT(mismatches, 0);
+ 	// Both outcomes need plenty of cases for the comparison to mean anything.
+ 	EXPECT_TRUE(culled > 3000 && passed > 3000);
 diff --git a/unittest/TestSoftwareTransform.cpp b/unittest/TestSoftwareTransform.cpp
 new file mode 100644
 index 0000000000..b4f99e314b
