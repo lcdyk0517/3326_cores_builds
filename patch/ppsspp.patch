@@ -1,6 +1,6 @@
 diff --git a/3562-toolchain.cmake b/3562-toolchain.cmake
 new file mode 100644
-index 0000000..af0bb9c
+index 0000000000..af0bb9c614
 --- /dev/null
 +++ b/3562-toolchain.cmake
 @@ -0,0 +1,14 @@
@@ -19,7 +19,7 @@ index 0000000..af0bb9c
 +
 +set(CMAKE_STRIP /usr/bin/aarch64-linux-gnu-strip)
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 773b7c9..b3c88de 100644
+index 773b7c9043..b3c88deb61 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -1165,6 +1165,20 @@ endif()
@@ -44,7 +44,7 @@ index 773b7c9..b3c88de 100644
  	add_subdirectory(ext/oboe-build)
  	add_library(ppsspp_jni SHARED ${AndroidJniSource})
 diff --git a/Common/GPU/Vulkan/VulkanContext.cpp b/Common/GPU/Vulkan/VulkanContext.cpp
-index 2b4cee7..f74939c 100644
+index 2b4cee77c6..f74939cc4c 100644
 --- a/Common/GPU/Vulkan/VulkanContext.cpp
 +++ b/Common/GPU/Vulkan/VulkanContext.cpp
 @@ -11,6 +11,11 @@
@@ -330,7 +330,7 @@ index 2b4cee7..f74939c 100644
  	if (surfCapabilities_.supportedTransforms != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) {
  		std::string preTransformStr = surface_transforms_to_string(preTransform);
 diff --git a/Common/GPU/Vulkan/VulkanContext.h b/Common/GPU/Vulkan/VulkanContext.h
-index 79aa23c..c20f525 100644
+index 79aa23c875..c20f525db2 100644
 --- a/Common/GPU/Vulkan/VulkanContext.h
 +++ b/Common/GPU/Vulkan/VulkanContext.h
 @@ -51,6 +51,11 @@ VK_DEFINE_HANDLE(VmaAllocation);
@@ -346,7 +346,7 @@ index 79aa23c..c20f525 100644
  	newStruct->pNext = root.pNext;
  	root.pNext = newStruct;
 diff --git a/Common/GPU/Vulkan/VulkanQueueRunner.cpp b/Common/GPU/Vulkan/VulkanQueueRunner.cpp
-index 2c2652c..c5f9534 100644
+index 2c2652ca3e..c5f95340cb 100644
 --- a/Common/GPU/Vulkan/VulkanQueueRunner.cpp
 +++ b/Common/GPU/Vulkan/VulkanQueueRunner.cpp
 @@ -1,3 +1,4 @@
@@ -441,7 +441,7 @@ index 2c2652c..c5f9534 100644
  				vkCmdDraw(cmd, c.draw.count, 1, c.draw.offset, 0);
  			}
 diff --git a/Common/GPU/Vulkan/VulkanRenderManager.cpp b/Common/GPU/Vulkan/VulkanRenderManager.cpp
-index c85e3d1..fb4e7db 100644
+index c85e3d1bd0..fb4e7db7f1 100644
 --- a/Common/GPU/Vulkan/VulkanRenderManager.cpp
 +++ b/Common/GPU/Vulkan/VulkanRenderManager.cpp
 @@ -1329,6 +1329,9 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
@@ -464,7 +464,7 @@ index c85e3d1..fb4e7db 100644
  				if (!memcmp(descData.data() + d.offset, descData.data() + descSets[index - 1].offset, d.count * sizeof(PackedDescriptor))) {
  					d.set = descSets[index - 1].set;
 diff --git a/Common/Profiler/Profiler.h b/Common/Profiler/Profiler.h
-index e9a07bd..1aed9a6 100644
+index e9a07bd104..1aed9a68a6 100644
 --- a/Common/Profiler/Profiler.h
 +++ b/Common/Profiler/Profiler.h
 @@ -1,6 +1,7 @@
@@ -476,7 +476,7 @@ index e9a07bd..1aed9a6 100644
  #include <stddef.h>
  #include <vector>
 diff --git a/Core/Config.cpp b/Core/Config.cpp
-index 26bcd17..24a8d11 100644
+index 26bcd17ac1..24a8d11f78 100644
 --- a/Core/Config.cpp
 +++ b/Core/Config.cpp
 @@ -970,6 +970,7 @@ static constexpr ConfigSetting graphicsSettings[] = {
@@ -500,7 +500,7 @@ index 26bcd17..24a8d11 100644
  	// Automatically switch away from deprecated setting value.
  	if (iTexScalingLevel <= 0) {
 diff --git a/Core/Config.h b/Core/Config.h
-index 2631c10..4c69803 100644
+index 2631c10180..4c69803872 100644
 --- a/Core/Config.h
 +++ b/Core/Config.h
 @@ -342,6 +342,7 @@ struct Config : public ConfigBlock {
@@ -512,7 +512,7 @@ index 2631c10..4c69803 100644
  
  	int iTexFiltering; // 1 = auto , 2 = nearest , 3 = linear , 4 = auto max quality
 diff --git a/Core/CoreTiming.cpp b/Core/CoreTiming.cpp
-index 76c737f..008f4de 100644
+index 76c737fae0..008f4de4bc 100644
 --- a/Core/CoreTiming.cpp
 +++ b/Core/CoreTiming.cpp
 @@ -31,10 +31,11 @@
@@ -549,7 +549,7 @@ index 76c737f..008f4de 100644
  	if (maxIdle != 0 && cyclesDown > maxIdle)
  		cyclesDown = maxIdle;
 diff --git a/Core/HLE/ReplaceTables.cpp b/Core/HLE/ReplaceTables.cpp
-index d16b42c..afdd7da 100644
+index d16b42c786..afdd7daf21 100644
 --- a/Core/HLE/ReplaceTables.cpp
 +++ b/Core/HLE/ReplaceTables.cpp
 @@ -137,7 +137,9 @@ static int Replace_memcpy(MIPSState *mips) {
@@ -597,7 +597,7 @@ index d16b42c..afdd7da 100644
  		u8 *dst = Memory::GetPointerWriteRangeOrException(destPtr, bytes);
  		const u8 *src = Memory::GetPointerRangeOrException(srcPtr, bytes);
 diff --git a/Core/HLE/sceDisplay.cpp b/Core/HLE/sceDisplay.cpp
-index 2d79b5c..04179bb 100644
+index 2d79b5c87f..04179bb9d8 100644
 --- a/Core/HLE/sceDisplay.cpp
 +++ b/Core/HLE/sceDisplay.cpp
 @@ -222,7 +222,15 @@ static u64 nextFlipCycles = 0;
@@ -806,7 +806,7 @@ index 2d79b5c..04179bb 100644
  }
  
 diff --git a/Core/HLE/sceDisplay.h b/Core/HLE/sceDisplay.h
-index 4a95172..538e2d0 100644
+index 4a95172133..538e2d0941 100644
 --- a/Core/HLE/sceDisplay.h
 +++ b/Core/HLE/sceDisplay.h
 @@ -31,11 +31,21 @@ void Register_sceDisplay();
@@ -836,7 +836,7 @@ index 4a95172..538e2d0 100644
  // --frame-stats). Setting the same one again doesn't count.
  int __DisplayGetFramebufChanges();
 diff --git a/Core/HLE/sceDmac.cpp b/Core/HLE/sceDmac.cpp
-index 810c912..9b515ed 100644
+index 810c912c95..9b515ededb 100644
 --- a/Core/HLE/sceDmac.cpp
 +++ b/Core/HLE/sceDmac.cpp
 @@ -51,7 +51,9 @@ static int __DmacMemcpy(MIPSState *mips, u32 dst, u32 src, u32 size) {
@@ -851,7 +851,7 @@ index 810c912..9b515ed 100644
  		if (Memory::IsValidRange(dst, size) && Memory::IsValidRange(src, size)) {
  			// Into VRAM's depth mirrors as the CPU writes there (pspautotests video/mpeg/cscmirror).
 diff --git a/Core/HLE/sceGe.cpp b/Core/HLE/sceGe.cpp
-index 511aff4..26f289e 100644
+index 511aff44d4..cdd436b49c 100644
 --- a/Core/HLE/sceGe.cpp
 +++ b/Core/HLE/sceGe.cpp
 @@ -61,6 +61,12 @@ static int geSyncEvent;
@@ -965,7 +965,15 @@ index 511aff4..26f289e 100644
  }
  
  void __GeWaitCurrentThread(GPUSyncType type, SceUID waitId, const char *reason) {
-@@ -420,7 +449,7 @@ u32 sceGeListEnQueue(MIPSState *mips, u32 listAddress, u32 stallAddress, int cal
+@@ -364,6 +393,7 @@ static bool __GeTriggerWait(WaitType waitType, SceUID waitId, WaitingThreadList
+ 	for (int threadID : waitingThreads)
+ 		wokeThreads |= HLEKernel::ResumeFromWait(threadID, waitType, waitId, 0);
+ 	waitingThreads.clear();
++	GeThreadSync();
+ 	gstate_c.textureSyncTimeDomain++;
+ 	gpuStats.perFrame.numGEInterrupts++;
+ 	return wokeThreads;
+@@ -420,7 +450,7 @@ u32 sceGeListEnQueue(MIPSState *mips, u32 listAddress, u32 stallAddress, int cal
  		if (gpu->ShouldSplitOverGe()) {
  			hleSplitSyscallOverGe();
  		} else {
@@ -974,7 +982,7 @@ index 511aff4..26f289e 100644
  		}
  	}
  	hleEatCycles(490);
-@@ -445,7 +474,7 @@ u32 sceGeListEnQueueHead(MIPSState *mips, u32 listAddress, u32 stallAddress, int
+@@ -445,7 +475,7 @@ u32 sceGeListEnQueueHead(MIPSState *mips, u32 listAddress, u32 stallAddress, int
  		if (gpu->ShouldSplitOverGe()) {
  			hleSplitSyscallOverGe();
  		} else {
@@ -983,7 +991,7 @@ index 511aff4..26f289e 100644
  		}
  	}
  	hleEatCycles(480);
-@@ -467,13 +496,16 @@ static int sceGeListUpdateStallAddr(u32 displayListID, u32 stallAddress) {
+@@ -467,13 +497,16 @@ static int sceGeListUpdateStallAddr(u32 displayListID, u32 stallAddress) {
  	hleCoreTimingForceCheck();
  
  	DEBUG_LOG(Log::sceGe, "sceGeListUpdateStallAddr(dlid=%i, stalladdr=%08x)", displayListID, stallAddress);
@@ -1001,7 +1009,23 @@ index 511aff4..26f289e 100644
  		}
  	}
  	return hleNoLog(retval);
-@@ -512,7 +544,7 @@ static int sceGeContinue() {
+@@ -482,6 +515,7 @@ static int sceGeListUpdateStallAddr(u32 displayListID, u32 stallAddress) {
+ // 0 : wait for completion. 1:check and return
+ int sceGeListSync(u32 displayListID, u32 mode) {
+ 	hleEatCycles(220);  // Fudged without measuring, copying sceGeContinue.
++	GeThreadSync();
+ 	gstate_c.textureSyncTimeDomain++;
+ 	return hleLogDebug(Log::sceGe, gpu->ListSync(LIST_ID_MAGIC ^ displayListID, mode));
+ }
+@@ -492,6 +526,7 @@ static u32 sceGeDrawSync(u32 mode) {
+ 		hleEatCycles(500000); //HACK(?) : Potential fix for Crash Tag Team Racing and a few Gundam games
+ 	else if (!PSP_CoreParameter().compat.flags().DrawSyncInstant)
+ 		hleEatCycles(1240);
++	GeThreadSync();
+ 	gstate_c.textureSyncTimeDomain++;
+ 	u32 result = gpu->DrawSync(mode);
+ 	if (mode == 0 && PSP_CoreParameter().compat.flags().ColorPickingDrawSyncReadback) {
+@@ -512,7 +547,7 @@ static int sceGeContinue() {
  		if (gpu->ShouldSplitOverGe()) {
  			hleSplitSyscallOverGe();
  		} else {
@@ -1010,7 +1034,7 @@ index 511aff4..26f289e 100644
  		}
  	}
  	hleEatCycles(220);
-@@ -644,6 +676,7 @@ static int sceGeGetMtx(int type, u32 matrixPtr) {
+@@ -644,6 +679,7 @@ static int sceGeGetMtx(int type, u32 matrixPtr) {
  }
  
  static u32 sceGeGetCmd(int cmd) {
@@ -1019,7 +1043,7 @@ index 511aff4..26f289e 100644
  		// Does not mask away the high bits.  But matrix regs don't read back.
  		u32 val = gstate.cmdmem[cmd];
 diff --git a/Core/HLE/sceGe.h b/Core/HLE/sceGe.h
-index 324803a..1b0775b 100644
+index 324803a93f..1b0775b3f9 100644
 --- a/Core/HLE/sceGe.h
 +++ b/Core/HLE/sceGe.h
 @@ -54,7 +54,11 @@ void __GeInit();
@@ -1036,7 +1060,7 @@ index 324803a..1b0775b 100644
  void __GeCancelRaisedInterrupts(bool interruptRunning);
  void __GeWaitCurrentThread(GPUSyncType type, SceUID waitId, const char *reason);
 diff --git a/Core/HLE/sceKernel.cpp b/Core/HLE/sceKernel.cpp
-index 42d852d..b39f267 100644
+index 42d852d1f3..b39f267b0e 100644
 --- a/Core/HLE/sceKernel.cpp
 +++ b/Core/HLE/sceKernel.cpp
 @@ -450,7 +450,7 @@ int sceKernelDcacheInvalidateRange(u32 addr, int size)
@@ -1085,7 +1109,7 @@ index 42d852d..b39f267 100644
  	hleReSchedule("dcache invalidate all");
  	return hleLogDebug(Log::CPU, 0, "Dcache invalidated");
 diff --git a/Core/HLE/sceKernelInterrupt.cpp b/Core/HLE/sceKernelInterrupt.cpp
-index c8344c2..ec17f6f 100644
+index c8344c2d54..ec17f6f81d 100644
 --- a/Core/HLE/sceKernelInterrupt.cpp
 +++ b/Core/HLE/sceKernelInterrupt.cpp
 @@ -806,7 +806,9 @@ static u32 sceKernelMemcpy(u32 dst, u32 src, u32 size) {
@@ -1100,7 +1124,7 @@ index c8344c2..ec17f6f 100644
  	// Technically should crash if these are invalid and size > 0...
  	// Checking just the two ends isn't enough: a range can start and end in valid memory with a gap in between.
 diff --git a/Core/HLE/sceKernelThread.cpp b/Core/HLE/sceKernelThread.cpp
-index 6b81dca..7172fb4 100644
+index 6b81dca1f3..7172fb4b2a 100644
 --- a/Core/HLE/sceKernelThread.cpp
 +++ b/Core/HLE/sceKernelThread.cpp
 @@ -46,6 +46,7 @@
@@ -1120,7 +1144,7 @@ index 6b81dca..7172fb4 100644
  	waitPausedForCallback = false;
  	if (!(nt.status & (THREADSTATUS_WAITSUSPEND | THREADSTATUS_DORMANT | THREADSTATUS_DEAD)))
 diff --git a/Core/HW/MediaEngine.cpp b/Core/HW/MediaEngine.cpp
-index 1b01a89..c723c93 100644
+index 1b01a8951e..c723c9367c 100644
 --- a/Core/HW/MediaEngine.cpp
 +++ b/Core/HW/MediaEngine.cpp
 @@ -307,7 +307,7 @@ bool MediaEngine::openContext(bool keepReadPos) {
@@ -1133,7 +1157,7 @@ index 1b01a89..c723c93 100644
  		// SetupStreams sometimes work for newer FFmpeg 3.1+ now, but sometimes framerate is missing.
  		WARN_LOG_REPORT_ONCE(setupStreams, Log::ME, "Failed to read valid video stream data from header");
 diff --git a/Core/SaveState.cpp b/Core/SaveState.cpp
-index 8473c39..ec401df 100644
+index 8473c39303..ec401dff39 100644
 --- a/Core/SaveState.cpp
 +++ b/Core/SaveState.cpp
 @@ -230,8 +230,10 @@ int g_screenshotFailures;
@@ -1149,7 +1173,7 @@ index 8473c39..ec401df 100644
  		auto s = p.Section("SaveStart", 1, 6);
  		if (!s)
 diff --git a/Core/System.cpp b/Core/System.cpp
-index 5fd1c2d..ef457a8 100644
+index 5fd1c2de7b..ef457a83cb 100644
 --- a/Core/System.cpp
 +++ b/Core/System.cpp
 @@ -1161,7 +1161,10 @@ void PSP_RunLoopWhileState() {
@@ -1164,7 +1188,7 @@ index 5fd1c2d..ef457a8 100644
  
  const char *DumpFileTypeToString(DumpFileType type) {
 diff --git a/GPU/CMakeLists.txt b/GPU/CMakeLists.txt
-index 7a23a6d..62deefb 100644
+index 7a23a6dc9a..62deefb37f 100644
 --- a/GPU/CMakeLists.txt
 +++ b/GPU/CMakeLists.txt
 @@ -180,6 +180,8 @@ set(GPU_SOURCES
@@ -1189,7 +1213,7 @@ index 7a23a6d..62deefb 100644
  
  if(LIBRETRO)
 diff --git a/GPU/GPU.cpp b/GPU/GPU.cpp
-index ddd4121..439fc69 100644
+index ddd41211a9..439fc69385 100644
 --- a/GPU/GPU.cpp
 +++ b/GPU/GPU.cpp
 @@ -19,6 +19,7 @@
@@ -1234,7 +1258,7 @@ index ddd4121..439fc69 100644
  }
  
 diff --git a/GPU/GPU.h b/GPU/GPU.h
-index e640e7a..19daeae 100644
+index e640e7a6d9..19daeaebd4 100644
 --- a/GPU/GPU.h
 +++ b/GPU/GPU.h
 @@ -19,6 +19,7 @@
@@ -1293,7 +1317,7 @@ index e640e7a..19daeae 100644
  namespace Draw {
  	class DrawContext;
 diff --git a/GPU/GPUCommon.cpp b/GPU/GPUCommon.cpp
-index 063828b..88dd55d 100644
+index 063828b542..80ea197687 100644
 --- a/GPU/GPUCommon.cpp
 +++ b/GPU/GPUCommon.cpp
 @@ -131,6 +131,7 @@ void GPUCommon::Reinitialize() {
@@ -1344,7 +1368,7 @@ index 063828b..88dd55d 100644
  				}
  				if (g_coreCollectDebugStats) {
  					gpuStats.perFrame.otherGPUCycles += cyclesExecuted;
-@@ -1147,11 +1155,141 @@ DLResult GPUCommon::ProcessDLQueue() {
+@@ -1147,11 +1155,276 @@ DLResult GPUCommon::ProcessDLQueue() {
  	drawCompleteTicks = startingTicks + cyclesExecuted;
  	busyTicks = std::max(busyTicks, drawCompleteTicks);
  
@@ -1373,10 +1397,145 @@ index 063828b..88dd55d 100644
 +	return geThread_ && !resumingFromDebugBreak_ && !dumpThisFrame_ && !dumpNextFrame_ && !recorder_.IsActivePending() && !ShouldSplitOverGe();
 +}
 +
++// Follows the list until it stops, to see if there's little enough to do to not need the thread. It doesn't
++// have to be exact, only the time it takes depends on it.
++bool GPUCommon::NextRunIsShort() const {
++	// Handing it over costs more than running this many commands that don't draw.
++	constexpr int MAX_COMMANDS = 1024;
++	constexpr int MAX_TRANSFER_PIXELS = 32 * 32;
++
++	if (dlQueue.empty()) {
++		return true;
++	}
++	const DisplayList &list = dls[dlQueue.front()];
++	if (list.state == PSP_GE_DL_STATE_PAUSED || list.pendingInterrupt) {
++		return true;
++	}
++
++	struct { u32 pc; u32 offsetAddr; u32 base; } stack[8];
++	int depth = 0;
++	u32 pc = list.pc;
++	u32 offsetAddr = list.offsetAddr;
++	u32 base = gstate.base;
++	u32 transferSize = gstate.transfersize;
++	auto target = [&](u32 data) {
++		return (offsetAddr + (((base & 0x000F0000) << 8) | data)) & 0x0FFFFFFC;
++	};
++
++	for (int i = 0; i < MAX_COMMANDS; i++) {
++		if (pc == list.stall || !Memory::IsValid4AlignedAddress(pc)) {
++			return true;
++		}
++		const u32 op = Memory::ReadUnchecked_U32(pc);
++		pc += 4;
++		switch (op >> 24) {
++		case GE_CMD_PRIM:
++		case GE_CMD_BEZIER:
++		case GE_CMD_SPLINE:
++			// Even a single one may have to decode a large texture.
++			return false;
++		case GE_CMD_BOUNDINGBOX:
++			if ((op & 0xFFFF) > 64) {
++				return false;
++			}
++			break;
++		case GE_CMD_TRANSFERSIZE:
++			transferSize = op;
++			break;
++		case GE_CMD_TRANSFERSTART:
++			if (((transferSize & 0x3FF) + 1) * (((transferSize >> 10) & 0x3FF) + 1) > MAX_TRANSFER_PIXELS) {
++				return false;
++			}
++			break;
++		case GE_CMD_BASE:
++			base = op;
++			break;
++		case GE_CMD_OFFSETADDR:
++			offsetAddr = op << 8;
++			break;
++		case GE_CMD_ORIGIN:
++			offsetAddr = pc - 4;
++			break;
++		case GE_CMD_JUMP:
++			pc = target(op & 0x00FFFFFF);
++			break;
++		case GE_CMD_CALL:
++			if (depth == (int)ARRAY_SIZE(stack)) {
++				return false;
++			}
++			stack[depth++] = { pc, offsetAddr, base };
++			pc = target(op & 0x00FFFFFF);
++			break;
++		case GE_CMD_RET:
++			if (depth > 0) {
++				depth--;
++				pc = stack[depth].pc;
++				offsetAddr = stack[depth].offsetAddr;
++			} else if (list.stackptr > 0) {
++				// Called before the stall.
++				return false;
++			}
++			break;
++		case GE_CMD_SIGNAL:
++		{
++			// There's always an END after it.
++			const u32 end = Memory::IsValidAddress(pc) ? Memory::ReadUnchecked_U32(pc) : 0;
++			const u32 data = ((op & 0xFFFF) << 16) | (end & 0xFFFC);
++			const u32 signalPC = pc - 4;
++			pc += 4;
++			switch ((SignalBehavior)((op >> 16) & 0xFF)) {
++			case PSP_GE_SIGNAL_HANDLER_SUSPEND:
++			case PSP_GE_SIGNAL_HANDLER_CONTINUE:
++				if (list.interruptsEnabled) {
++					// Stops here until that has been handled.
++					return true;
++				}
++				break;
++			case PSP_GE_SIGNAL_JUMP: pc = data; break;
++			case PSP_GE_SIGNAL_RJUMP: pc = signalPC + data; break;
++			case PSP_GE_SIGNAL_OJUMP: pc = target(data); break;
++			case PSP_GE_SIGNAL_CALL:
++			case PSP_GE_SIGNAL_RCALL:
++			case PSP_GE_SIGNAL_OCALL:
++				if (depth == (int)ARRAY_SIZE(stack)) {
++					return false;
++				}
++				stack[depth++] = { pc, offsetAddr, base };
++				switch ((SignalBehavior)((op >> 16) & 0xFF)) {
++				case PSP_GE_SIGNAL_RCALL: pc = signalPC + data; break;
++				case PSP_GE_SIGNAL_OCALL: pc = target(data); break;
++				default: pc = data; break;
++				}
++				break;
++			case PSP_GE_SIGNAL_RET:
++				if (depth == 0) {
++					return false;
++				}
++				depth--;
++				pc = stack[depth].pc;
++				offsetAddr = stack[depth].offsetAddr;
++				base = stack[depth].base;
++				break;
++			default:
++				break;
++			}
++			break;
++		}
++		case GE_CMD_FINISH:
++			// If it doesn't cause an interrupt, the next list follows right away.
++			return list.interruptsEnabled || dlQueue.size() == 1;
++		default:
++			break;
++		}
++	}
++	return false;
++}
++
 +void GPUCommon::StartDLQueue(bool lazy) {
 +	const DisplayPaceInfo pace = __DisplayGetPaceInfo();
 +	// With the GE looking slow, games may start to overwrite lists that aren't done yet, so those have to run right here.
-+	if (!CanUseGeThread() || pace.limitTo30) {
++	// And a short list's interrupt should come right on time, not when the thread gets to it.
++	if (!CanUseGeThread() || pace.limitTo30 || (!geThread_->Busy() && NextRunIsShort())) {
 +		DLResult result = ProcessDLQueue();
 +		_dbg_assert_(result != DLResult::DebugBreak);
 +		return;
@@ -1487,7 +1646,7 @@ index 063828b..88dd55d 100644
  bool GPUCommon::ShouldSplitOverGe() const {
  	// Check for debugger active.
  	// We only need to do this if we want to be able to step through Ge display lists using the Ge debuggers.
-@@ -1415,10 +1553,9 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
+@@ -1415,10 +1688,9 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
  			}
  			// TODO: Technically, jump/call/ret should generate an interrupt, but before the pc change maybe?
  			if (currentList->interruptsEnabled && trigger) {
@@ -1501,7 +1660,7 @@ index 063828b..88dd55d 100644
  			}
  		}
  		break;
-@@ -1427,10 +1564,9 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
+@@ -1427,10 +1699,9 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
  		case PSP_GE_SIGNAL_HANDLER_PAUSE:
  			currentList->state = PSP_GE_DL_STATE_PAUSED;
  			if (currentList->interruptsEnabled) {
@@ -1515,7 +1674,7 @@ index 063828b..88dd55d 100644
  			}
  			break;
  
-@@ -1444,15 +1580,16 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
+@@ -1444,15 +1715,16 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
  			currentList->subIntrToken = prev & 0xFFFF;
  			UpdateState(GPUSTATE_DONE);
  
@@ -1535,7 +1694,7 @@ index 063828b..88dd55d 100644
  				// The context is restored once the finish callback has run, which gets to see the state
  				// the list left behind.  Nothing else runs before then, see InterruptEnd().
  				currentList->pendingInterrupt = true;
-@@ -1467,7 +1604,7 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
+@@ -1467,7 +1739,7 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
  				currentList->state = PSP_GE_DL_STATE_COMPLETED;
  				currentList->waitUntilTicks = startingTicks + cyclesExecuted;
  				busyTicks = std::max(busyTicks, currentList->waitUntilTicks);
@@ -1544,7 +1703,7 @@ index 063828b..88dd55d 100644
  			}
  			break;
  		}
-@@ -1489,7 +1626,7 @@ void GPUCommon::CompleteFailedList(DisplayList &list) {
+@@ -1489,7 +1761,7 @@ void GPUCommon::CompleteFailedList(DisplayList &list) {
  	list.state = PSP_GE_DL_STATE_COMPLETED;
  	list.waitUntilTicks = startingTicks + cyclesExecuted;
  	busyTicks = std::max(busyTicks, list.waitUntilTicks);
@@ -1553,7 +1712,7 @@ index 063828b..88dd55d 100644
  }
  
  void GPUCommon::Execute_BoundingBox(u32 op, u32 diff) {
-@@ -2097,6 +2234,7 @@ void GPUCommon::DoState(PointerWrap &p) {
+@@ -2097,6 +2369,7 @@ void GPUCommon::DoState(PointerWrap &p) {
  		}
  		// Video frames aren't saved, and the ones before the load are no longer in memory.
  		videos_.clear();
@@ -1562,7 +1721,7 @@ index 063828b..88dd55d 100644
  	// List 0 looks the same as no list here, but no list means an empty queue.
  	if (currentID == 0 && (dlQueue.empty() || dlQueue.front() != 0)) {
 diff --git a/GPU/GPUCommon.h b/GPU/GPUCommon.h
-index 278aee8..0dd203d 100644
+index 278aee8e3b..4c64406ba1 100644
 --- a/GPU/GPUCommon.h
 +++ b/GPU/GPUCommon.h
 @@ -2,6 +2,7 @@
@@ -1626,7 +1785,7 @@ index 278aee8..0dd203d 100644
  
  	int downcount;
  	u64 startingTicks;
-@@ -505,6 +529,15 @@ class GPUCommon {
+@@ -505,6 +529,16 @@ class GPUCommon {
  	std::string restrictPrimRule_;
  
  private:
@@ -1634,6 +1793,7 @@ index 278aee8..0dd203d 100644
 +	// To the kernel, or to the CPU thread if we're on the GE thread.
 +	void TriggerSync(GPUSyncType type, int listid, u64 atTicks);
 +	void TriggerInterrupt(int listid, u32 pc, u64 atTicks);
++	bool NextRunIsShort() const;
 +	bool CanUseGeThread() const;
 +
 +	std::unique_ptr<GeThread> geThread_;
@@ -1644,7 +1804,7 @@ index 278aee8..0dd203d 100644
  	void CompleteFailedList(DisplayList &list);
 diff --git a/GPU/GeThread.cpp b/GPU/GeThread.cpp
 new file mode 100644
-index 0000000..9063d34
+index 0000000000..9063d34b38
 --- /dev/null
 +++ b/GPU/GeThread.cpp
 @@ -0,0 +1,239 @@
@@ -1889,7 +2049,7 @@ index 0000000..9063d34
 +}
 diff --git a/GPU/GeThread.h b/GPU/GeThread.h
 new file mode 100644
-index 0000000..0427e95
+index 0000000000..0427e95aa7
 --- /dev/null
 +++ b/GPU/GeThread.h
 @@ -0,0 +1,101 @@
@@ -1995,7 +2155,7 @@ index 0000000..0427e95
 +	std::thread thread_;
 +};
 diff --git a/GPU/Vulkan/GPU_Vulkan.cpp b/GPU/Vulkan/GPU_Vulkan.cpp
-index 2afb635..437d77f 100644
+index 2afb635988..437d77fb5c 100644
 --- a/GPU/Vulkan/GPU_Vulkan.cpp
 +++ b/GPU/Vulkan/GPU_Vulkan.cpp
 @@ -25,6 +25,7 @@
@@ -2024,7 +2184,7 @@ index 2afb635..437d77f 100644
  
  	if (!draw_->GetBugs().Has(Draw::Bugs::PVR_BAD_16BIT_TEXFORMATS)) {
 diff --git a/SDL/SDLMain.cpp b/SDL/SDLMain.cpp
-index 4d158ca..382eefe 100644
+index 4d158ca4b7..382eefe9bc 100644
 --- a/SDL/SDLMain.cpp
 +++ b/SDL/SDLMain.cpp
 @@ -113,6 +113,26 @@ static int g_DesktopHeight = 0;
@@ -2111,7 +2271,7 @@ index 4d158ca..382eefe 100644
  
  	SDL_SetWindowTitle(window, (app_name_nice + " " + PPSSPP_GIT_VERSION).c_str());
 diff --git a/SDL/SDLUtil.cpp b/SDL/SDLUtil.cpp
-index d363f07..869b919 100644
+index d363f0790b..869b919716 100644
 --- a/SDL/SDLUtil.cpp
 +++ b/SDL/SDLUtil.cpp
 @@ -59,6 +59,14 @@ bool DetermineVulkanWindowSystem(SDL_Window *window, WindowDesc *desc, std::stri
@@ -2130,7 +2290,7 @@ index d363f07..869b919 100644
  		*errorMessage = "Unable to determine Vulkan window system from SDL3 window properties";
  	}
 diff --git a/UI/DevScreens.cpp b/UI/DevScreens.cpp
-index 0378b3c..71f3256 100644
+index 0378b3c353..71f3256330 100644
 --- a/UI/DevScreens.cpp
 +++ b/UI/DevScreens.cpp
 @@ -662,7 +662,7 @@ const bool IsSameExceptForVertexFormat(const VulkanPipelineKey &a, const VulkanP
@@ -2143,7 +2303,7 @@ index 0378b3c..71f3256 100644
  	if (!vgpu) {
  		return;
 diff --git a/UI/FirmwareScreen.cpp b/UI/FirmwareScreen.cpp
-index d936f8f..a8265cd 100644
+index d936f8f0cd..a8265cd255 100644
 --- a/UI/FirmwareScreen.cpp
 +++ b/UI/FirmwareScreen.cpp
 @@ -202,6 +202,25 @@ void FirmwareScreen::CreateSettingsViews(UI::ViewGroup *parent, bool inPopup) {
@@ -2173,7 +2333,7 @@ index d936f8f..a8265cd 100644
  
  	if (info_.anythingInstalled) {
 diff --git a/assets/gamecontrollerdb.txt b/assets/gamecontrollerdb.txt
-index c5b6210..5394b89 100644
+index c5b62102d7..5394b89fb6 100644
 --- a/assets/gamecontrollerdb.txt
 +++ b/assets/gamecontrollerdb.txt
 @@ -1,2306 +1,8 @@
@@ -4491,7 +4651,7 @@ index c5b6210..5394b89 100644
 +03000000091200000031000011010000,OpenSimHardware OSH PB Controller,a:b1,b:b0,x:b3,y:b2,leftshoulder:b4,rightshoulder:b5,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,leftx:a0~,lefty:a1~,guide:b10,leftstick:b8,lefttrigger:b13,rightstick:b9,back:b7,start:b6,rightx:a2,righty:a3,righttrigger:b11,platform:Linux,
 +1900bb3e4b4800000011000000010000,GO-Super Gamepad,platform:Linux,x:b2,a:b1,b:b0,y:b3,back:b12,guide:b16,start:b13,dpleft:b10,dpdown:b9,dpright:b11,dpup:b8,leftshoulder:b4,lefttrigger:b6,rightshoulder:b5,righttrigger:b7,leftstick:b14,rightstick:b17,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,
 diff --git a/git-version.cmake b/git-version.cmake
-index 9129256..8cf1b82 100644
+index 9129256701..8cf1b82717 100644
 --- a/git-version.cmake
 +++ b/git-version.cmake
 @@ -3,7 +3,7 @@ set(GIT_VERSION "unknown")
