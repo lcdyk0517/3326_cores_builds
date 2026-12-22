@@ -19,7 +19,7 @@ index 0000000000..af0bb9c614
 +
 +set(CMAKE_STRIP /usr/bin/aarch64-linux-gnu-strip)
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 773b7c9043..b3c88deb61 100644
+index 773b7c9043..4ef444a8e3 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -1165,6 +1165,20 @@ endif()
@@ -43,6 +43,14 @@ index 773b7c9043..b3c88deb61 100644
  if(ANDROID AND NOT LIBRETRO)
  	add_subdirectory(ext/oboe-build)
  	add_library(ppsspp_jni SHARED ${AndroidJniSource})
+@@ -1429,6 +1443,7 @@ if(UNITTEST)
+ 		unittest/TestX64Emitter.cpp
+ 		unittest/TestBoundingBox.cpp
+ 		unittest/TestDepthRaster.cpp
++		unittest/TestSoftwareTransform.cpp
+ 		unittest/TestVertexJit.cpp
+ 		unittest/TestVertexJit.h
+ 		unittest/TestVFS.cpp
 diff --git a/Common/GPU/Vulkan/VulkanContext.cpp b/Common/GPU/Vulkan/VulkanContext.cpp
 index 2b4cee77c6..f74939cc4c 100644
 --- a/Common/GPU/Vulkan/VulkanContext.cpp
@@ -346,7 +354,7 @@ index 79aa23c875..c20f525db2 100644
  	newStruct->pNext = root.pNext;
  	root.pNext = newStruct;
 diff --git a/Common/GPU/Vulkan/VulkanQueueRunner.cpp b/Common/GPU/Vulkan/VulkanQueueRunner.cpp
-index 2c2652ca3e..c5f95340cb 100644
+index 2c2652ca3e..adb71a256f 100644
 --- a/Common/GPU/Vulkan/VulkanQueueRunner.cpp
 +++ b/Common/GPU/Vulkan/VulkanQueueRunner.cpp
 @@ -1,3 +1,4 @@
@@ -440,8 +448,101 @@ index 2c2652ca3e..c5f95340cb 100644
  				}
  				vkCmdDraw(cmd, c.draw.count, 1, c.draw.offset, 0);
  			}
+@@ -1906,6 +1950,19 @@ void VulkanQueueRunner::ResizeReadbackBuffer(CachedReadback *readback, VkDeviceS
+ 	readback->isCoherent = (memoryType.propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+ }
+ 
++static ReadbackKey DelayedReadbackKey(const VKRFramebuffer *src, int x, int y, int width, int height, VkImageAspectFlags aspectMask, Draw::ReadbackMode mode) {
++	ReadbackKey key{};
++	if (mode != Draw::ReadbackMode::OLD_PIECE_OK) {
++		key.framebuf = src;
++		key.x = x;
++		key.y = y;
++	}
++	key.width = width;
++	key.height = height;
++	key.aspectMask = aspectMask;
++	return key;
++}
++
+ void VulkanQueueRunner::PerformReadback(const VKRStep &step, VkCommandBuffer cmd, FrameData &frameData) {
+ 	VkImage image;
+ 	VkImageLayout copyLayout;
+@@ -1944,14 +2001,9 @@ void VulkanQueueRunner::PerformReadback(const VKRStep &step, VkCommandBuffer cmd
+ 
+ 	CachedReadback *cached = nullptr;
+ 
+-	if (step.readback.delayed) {
+-		ReadbackKey key{};
+-		key.framebuf = step.readback.src;
+-		key.x = step.readback.srcRect.offset.x;
+-		key.y = step.readback.srcRect.offset.y;
+-		key.width = step.readback.srcRect.extent.width;
+-		key.height = step.readback.srcRect.extent.height;
+-		key.aspectMask = step.readback.aspectMask;
++	if (step.readback.mode != Draw::ReadbackMode::BLOCK) {
++		const VkRect2D &rect = step.readback.srcRect;
++		const ReadbackKey key = DelayedReadbackKey(step.readback.src, rect.offset.x, rect.offset.y, rect.extent.width, rect.extent.height, step.readback.aspectMask, step.readback.mode);
+ 
+ 		// See if there's already a buffer we can reuse
+ 		if (!frameData.readbacks_.Get(key, &cached)) {
+@@ -2023,18 +2075,12 @@ void VulkanQueueRunner::PerformReadbackImage(const VKRStep &step, VkCommandBuffe
+ 	// Doing that will also act like a heavyweight barrier ensuring that device writes are visible on the host.
+ }
+ 
+-bool VulkanQueueRunner::CopyReadbackBuffer(FrameData &frameData, VKRFramebuffer *src, int x, int y, int width, int height, VkImageAspectFlags aspectMask, Draw::DataFormat srcFormat, Draw::DataFormat destFormat, int pixelStride, uint8_t *pixels) {
++bool VulkanQueueRunner::CopyReadbackBuffer(FrameData &frameData, VKRFramebuffer *src, Draw::ReadbackMode mode, int x, int y, int width, int height, VkImageAspectFlags aspectMask, Draw::DataFormat srcFormat, Draw::DataFormat destFormat, int pixelStride, uint8_t *pixels) {
+ 	CachedReadback *readback = &syncReadback_;
+ 
+ 	// Look up in readback cache.
+-	if (src) {
+-		ReadbackKey key{};
+-		key.framebuf = src;
+-		key.x = x;
+-		key.y = y;
+-		key.width = width;
+-		key.height = height;
+-		key.aspectMask = aspectMask;
++	if (mode != Draw::ReadbackMode::BLOCK) {
++		const ReadbackKey key = DelayedReadbackKey(src, x, y, width, height, aspectMask, mode);
+ 		CachedReadback *cached;
+ 		if (frameData.readbacks_.Get(key, &cached)) {
+ 			readback = cached;
+diff --git a/Common/GPU/Vulkan/VulkanQueueRunner.h b/Common/GPU/Vulkan/VulkanQueueRunner.h
+index 2bdb52cc8a..2f3b40176f 100644
+--- a/Common/GPU/Vulkan/VulkanQueueRunner.h
++++ b/Common/GPU/Vulkan/VulkanQueueRunner.h
+@@ -14,6 +14,10 @@
+ #include "Common/Data/Collections/TinySet.h"
+ #include "Common/GPU/DataFormat.h"
+ 
++namespace Draw {
++enum class ReadbackMode;
++}
++
+ class VKRFramebuffer;
+ struct VKRGraphicsPipeline;
+ struct VKRComputePipeline;
+@@ -197,7 +201,7 @@ struct VKRStep {
+ 			VKRFramebuffer *src;
+ 			VkRect2D srcRect;
+ 			VkImageAspectFlags aspectMask;
+-			bool delayed;
++			Draw::ReadbackMode mode;
+ 		} readback;
+ 		struct {
+ 			VkImage image;
+@@ -257,7 +261,7 @@ class VulkanQueueRunner {
+ 	}
+ 
+ 	// src == 0 means to copy from the sync readback buffer.
+-	bool CopyReadbackBuffer(FrameData &frameData, VKRFramebuffer *src, int x, int y, int width, int height, VkImageAspectFlags aspectMask, Draw::DataFormat srcFormat, Draw::DataFormat destFormat, int pixelStride, uint8_t *pixels);
++	bool CopyReadbackBuffer(FrameData &frameData, VKRFramebuffer *src, Draw::ReadbackMode mode, int x, int y, int width, int height, VkImageAspectFlags aspectMask, Draw::DataFormat srcFormat, Draw::DataFormat destFormat, int pixelStride, uint8_t *pixels);
+ 
+ 	VKRRenderPass *GetRenderPass(const RPKey &key);
+ 
 diff --git a/Common/GPU/Vulkan/VulkanRenderManager.cpp b/Common/GPU/Vulkan/VulkanRenderManager.cpp
-index c85e3d1bd0..fb4e7db7f1 100644
+index c85e3d1bd0..3b1308b1da 100644
 --- a/Common/GPU/Vulkan/VulkanRenderManager.cpp
 +++ b/Common/GPU/Vulkan/VulkanRenderManager.cpp
 @@ -1329,6 +1329,9 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
@@ -454,6 +555,42 @@ index c85e3d1bd0..fb4e7db7f1 100644
  			}
  			if (clearMask != 0 && !MergeDepthStencilClear(clearMask, clearDepth, clearStencil)) {
  				if (depthLoad == VKRRenderPassLoadAction::CLEAR || stencilLoad == VKRRenderPassLoadAction::CLEAR) {
+@@ -1472,7 +1475,7 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
+ bool VulkanRenderManager::CopyFramebufferToMemory(VKRFramebuffer *src, VkImageAspectFlags aspectBits, int x, int y, int w, int h, Draw::DataFormat destFormat, uint8_t *pixels, int pixelStride, Draw::ReadbackMode mode, const char *tag) {
+ 	_dbg_assert_(insideFrame_);
+ 
+-	if (!src && mode == Draw::ReadbackMode::OLD_DATA_OK) {
++	if (!src && mode != Draw::ReadbackMode::BLOCK) {
+ 		// The backbuffer is a different image every frame, so there's no earlier copy of it to hand back.
+ 		_dbg_assert_msg_(false, "Delayed readback of the backbuffer (%s)", tag);
+ 		return false;
+@@ -1529,7 +1532,7 @@ bool VulkanRenderManager::CopyFramebufferToMemory(VKRFramebuffer *src, VkImageAs
+ 	step->readback.src = src;
+ 	step->readback.srcRect.offset = { x, y };
+ 	step->readback.srcRect.extent = { (uint32_t)w, (uint32_t)h };
+-	step->readback.delayed = mode == Draw::ReadbackMode::OLD_DATA_OK;
++	step->readback.mode = mode;
+ 	step->dependencies.insert(src);
+ 	step->tag = tag;
+ 	steps_.push_back(step);
+@@ -1540,7 +1543,7 @@ bool VulkanRenderManager::CopyFramebufferToMemory(VKRFramebuffer *src, VkImageAs
+ 
+ 	// Need to call this after FlushSync so the pixels are guaranteed to be ready in CPU-accessible VRAM.
+ 	return queueRunner_.CopyReadbackBuffer(frameData_[vulkan_->GetCurFrame()],
+-		mode == Draw::ReadbackMode::OLD_DATA_OK ? src : nullptr, x, y, w, h, aspectBits, srcFormat, destFormat, pixelStride, pixels);
++		src, mode, x, y, w, h, aspectBits, srcFormat, destFormat, pixelStride, pixels);
+ }
+ 
+ void VulkanRenderManager::CopyImageToMemorySync(VkImage image, int mipLevel, int x, int y, int w, int h, Draw::DataFormat destFormat, uint8_t *pixels, int pixelStride, const char *tag) {
+@@ -1559,7 +1562,7 @@ void VulkanRenderManager::CopyImageToMemorySync(VkImage image, int mipLevel, int
+ 	FlushSync();
+ 
+ 	// Need to call this after FlushSync so the pixels are guaranteed to be ready in CPU-accessible VRAM.
+-	queueRunner_.CopyReadbackBuffer(frameData_[vulkan_->GetCurFrame()], nullptr, x, y, w, h, VK_IMAGE_ASPECT_COLOR_BIT, destFormat, destFormat, pixelStride, pixels);
++	queueRunner_.CopyReadbackBuffer(frameData_[vulkan_->GetCurFrame()], nullptr, Draw::ReadbackMode::BLOCK, x, y, w, h, VK_IMAGE_ASPECT_COLOR_BIT, destFormat, destFormat, pixelStride, pixels);
+ 
+ 	_dbg_assert_(steps_.empty());
+ }
 @@ -2295,7 +2298,7 @@ void VKRPipelineLayout::FlushDescSets(VulkanContext *vulkan, int frame, QueuePro
  		// This is where we look up to see if we already have an identical descriptor previously in the array.
  		// We could do a simple custom hash map here that doesn't handle collisions, since those won't matter.
@@ -463,6 +600,18 @@ index c85e3d1bd0..fb4e7db7f1 100644
  			if (descSets[index - 1].count == d.count) {
  				if (!memcmp(descData.data() + d.offset, descData.data() + descSets[index - 1].offset, d.count * sizeof(PackedDescriptor))) {
  					d.set = descSets[index - 1].set;
+diff --git a/Common/GPU/thin3d.h b/Common/GPU/thin3d.h
+index 6b3e46ce4d..4e0ee9ea2c 100644
+--- a/Common/GPU/thin3d.h
++++ b/Common/GPU/thin3d.h
+@@ -294,6 +294,7 @@ enum class Event {
+ enum class ReadbackMode {
+ 	BLOCK,
+ 	OLD_DATA_OK,  // Lets the backend return old results that won't need any waiting to get.
++	OLD_PIECE_OK,  // Like OLD_DATA_OK, but it may be a piece of the same size from another place or color buffer.
+ };
+ 
+ constexpr uint32_t MAX_TEXTURE_SLOTS = 3;
 diff --git a/Common/Profiler/Profiler.h b/Common/Profiler/Profiler.h
 index e9a07bd104..1aed9a68a6 100644
 --- a/Common/Profiler/Profiler.h
@@ -476,7 +625,7 @@ index e9a07bd104..1aed9a68a6 100644
  #include <stddef.h>
  #include <vector>
 diff --git a/Core/Compatibility.cpp b/Core/Compatibility.cpp
-index bf713ef32c..925af64b95 100644
+index bf713ef32c..c0dfac727c 100644
 --- a/Core/Compatibility.cpp
 +++ b/Core/Compatibility.cpp
 @@ -164,6 +164,8 @@ void Compatibility::CheckSettings(IniFile &iniFile, const std::string &gameID) {
@@ -488,8 +637,16 @@ index bf713ef32c..925af64b95 100644
  	CheckSetting(iniFile, gameID, "DisableHLESceFont", &flags_.DisableHLESceFont);
  	CheckSetting(iniFile, gameID, "ForceHLEPsmf", &flags_.ForceHLEPsmf);
  	CheckSetting(iniFile, gameID, "SaveStatesNotRecommended", &flags_.SaveStatesNotRecommended);
+@@ -190,6 +192,7 @@ void Compatibility::CheckSettings(IniFile &iniFile, const std::string &gameID) {
+ 	CheckSetting(iniFile, gameID, "DepthCLUTIntoHalves", &flags_.DepthCLUTIntoHalves);
+ 	CheckSetting(iniFile, gameID, "AccurateSplines", &flags_.AccurateSplines);
+ 	CheckSetting(iniFile, gameID, "ReadbackShadow", &flags_.ReadbackShadow);
++	CheckSetting(iniFile, gameID, "ReadbackShadowDelayed", &flags_.ReadbackShadowDelayed);
+ 	CheckSetting(iniFile, gameID, "ColorPickingDrawSyncReadback", &flags_.ColorPickingDrawSyncReadback);
+ 	CheckSetting(iniFile, gameID, "SeparateLogicOpDraws", &flags_.SeparateLogicOpDraws);
+ 	CheckSetting(iniFile, gameID, "SnapHalfPixelSprites", &flags_.SnapHalfPixelSprites);
 diff --git a/Core/Compatibility.h b/Core/Compatibility.h
-index e2052036f3..0e5cd711f2 100644
+index e2052036f3..53ef120960 100644
 --- a/Core/Compatibility.h
 +++ b/Core/Compatibility.h
 @@ -119,6 +119,8 @@ struct CompatFlags {
@@ -501,6 +658,14 @@ index e2052036f3..0e5cd711f2 100644
  	bool DisableHLESceFont;
  	bool ForceHLEPsmf;
  	bool SaveStatesNotRecommended;
+@@ -143,6 +145,7 @@ struct CompatFlags {
+ 	bool DepthCLUTIntoHalves;
+ 	bool AccurateSplines;
+ 	bool ReadbackShadow;
++	bool ReadbackShadowDelayed;
+ 	bool ColorPickingDrawSyncReadback;
+ 	bool SeparateLogicOpDraws;
+ 	bool SnapHalfPixelSprites;
 diff --git a/Core/Config.cpp b/Core/Config.cpp
 index 26bcd17ac1..d4f88d7849 100644
 --- a/Core/Config.cpp
@@ -1410,6 +1575,249 @@ index 7a23a6dc9a..62deefb37f 100644
  target_compile_features(GPU PUBLIC cxx_std_17)
  
  if(LIBRETRO)
+diff --git a/GPU/Common/DrawEngineCommon.cpp b/GPU/Common/DrawEngineCommon.cpp
+index 1298d5be7b..9a335dd5c0 100644
+--- a/GPU/Common/DrawEngineCommon.cpp
++++ b/GPU/Common/DrawEngineCommon.cpp
+@@ -1936,6 +1936,13 @@ void DrawEngineCommon::CommitDepthDraw(const DepthDraw &draw, int vertexCount, i
+ 	batch.indexCount += vertexCount;
+ 	batch.vertexCount += numDecoded;
+ 	batch.draws.push_back(draw);
++
++	// Don't leave all of it for the end of the list, where the game might be waiting for it already
++	// (Syphon Filter: Logan's Shadow).
++	constexpr int SUBMIT_INDICES = 1024;
++	if (batch.indexCount >= SUBMIT_INDICES) {
++		depthWorker_->Submit();
++	}
+ }
+ 
+ void DrawEngineCommon::SubmitQueuedDepth() {
+diff --git a/GPU/Common/FramebufferManagerCommon.cpp b/GPU/Common/FramebufferManagerCommon.cpp
+index 155e8dee02..6c15c20c62 100644
+--- a/GPU/Common/FramebufferManagerCommon.cpp
++++ b/GPU/Common/FramebufferManagerCommon.cpp
+@@ -3750,11 +3750,11 @@ bool FramebufferManagerCommon::GetOutputFramebuffer(GPUDebugBuffer &buffer) {
+ // (Except using the GPU might cause problems because of various implementations'
+ // dithering behavior and games that expect exact colors like Danganronpa, so we
+ // can't entirely be rid of the CPU path.) -- unknown
+-void FramebufferManagerCommon::ReadbackFramebuffer(VirtualFramebuffer *vfb, int x, int y, int w, int h, RasterChannel channel, Draw::ReadbackMode mode, u8 *shadow) {
++bool FramebufferManagerCommon::ReadbackFramebuffer(VirtualFramebuffer *vfb, int x, int y, int w, int h, RasterChannel channel, Draw::ReadbackMode mode, u8 *shadow) {
+ 	PROFILE_THIS_SCOPE("fb_readback");
+ 	if (w <= 0 || h <= 0) {
+ 		ERROR_LOG(Log::FrameBuf, "Bad inputs to ReadbackFramebufferSync: %d %d %d %d", x, y, w, h);
+-		return;
++		return false;
+ 	}
+ 
+ 	// Note that ReadbackDepthBufferSync can stretch on its own while converting data format, so we don't need to downscale in that case.
+@@ -3786,7 +3786,7 @@ void FramebufferManagerCommon::ReadbackFramebuffer(VirtualFramebuffer *vfb, int
+ 	} else {
+ 		if (!Memory::IsValidRange(fb_address + dstByteOffset, dstSize)) {
+ 			ERROR_LOG_REPORT(Log::G3D, "ReadbackFramebufferSync would write outside of memory, ignoring");
+-			return;
++			return false;
+ 		}
+ 		destPtr = Memory::GetPointerWriteUnchecked(fb_address + dstByteOffset);
+ 	}
+@@ -3795,13 +3795,14 @@ void FramebufferManagerCommon::ReadbackFramebuffer(VirtualFramebuffer *vfb, int
+ 	// Right now that's always 8888.
+ 	DEBUG_LOG(Log::FrameBuf, "Reading framebuffer to mem, fb_address = %08x, ptr=%p", fb_address, destPtr);
+ 
++	bool success;
+ 	if (channel == RASTER_DEPTH) {
+ 		_assert_msg_(vfb && vfb->z_address != 0 && vfb->z_stride != 0, "Depth buffer invalid");
+-		ReadbackDepthbuffer(vfb->fbo,
++		success = ReadbackDepthbuffer(vfb->fbo,
+ 			x * vfb->renderScaleFactor, y * vfb->renderScaleFactor,
+ 			w * vfb->renderScaleFactor, h * vfb->renderScaleFactor, (uint16_t *)destPtr, stride, w, h, mode);
+ 	} else {
+-		draw_->CopyFramebufferToMemory(vfb->fbo, channel == RASTER_COLOR ? Draw::Aspect::COLOR_BIT : Draw::Aspect::DEPTH_BIT, x, y, w, h, destFormat, destPtr, stride, mode, "ReadbackFramebufferSync");
++		success = draw_->CopyFramebufferToMemory(vfb->fbo, channel == RASTER_COLOR ? Draw::Aspect::COLOR_BIT : Draw::Aspect::DEPTH_BIT, x, y, w, h, destFormat, destPtr, stride, mode, "ReadbackFramebufferSync");
+ 	}
+ 
+ 	if (!shadow) {
+@@ -3815,6 +3816,7 @@ void FramebufferManagerCommon::ReadbackFramebuffer(VirtualFramebuffer *vfb, int
+ 	} else {
+ 		gpuStats.perFrame.numReadbacks++;
+ 	}
++	return success;
+ }
+ 
+ bool FramebufferManagerCommon::ReadbackStencilbuffer(Draw::Framebuffer *fbo, int x, int y, int w, int h, uint8_t *pixels, int pixelsStride, Draw::ReadbackMode mode) {
+@@ -3931,12 +3933,25 @@ void FramebufferManagerCommon::ReadFramebufferToMemory(VirtualFramebuffer *vfb,
+ 		return;
+ 	}
+ 
++	// For games that only need to know about what was drawn, a few frames ago is soon enough, and doesn't stall. A small
++	// piece can follow something across the screen, so what matters is what was in it then, not what was at the same
++	// place. The first time there's nothing old yet, so those wait.
++	constexpr int SMALL_PIECE = 32 * 32;
++	const bool delayed = useShadow && PSP_CoreParameter().compat.flags().ReadbackShadowDelayed;
++	const bool smallPiece = delayed && w * h <= SMALL_PIECE;
++
+ 	// This handles any required stretching internally.
+-	if (useShadow) {
++	if (smallPiece) {
++		if (!ReadbackFramebuffer(vfb, x, y, w, h, channel, Draw::ReadbackMode::OLD_PIECE_OK)) {
++			ReadbackFramebuffer(vfb, x, y, w, h, channel, mode);
++		}
++	} else if (useShadow) {
+ 		// The shadow covers all of the buffer that can be read, in its memory layout.
+ 		std::vector<u8> &shadow = readbackShadows_[vfb];
+ 		shadow.resize((size_t)vfb->fb_stride * vfb->bufferHeight * BufferFormatBytesPerPixel(vfb->fb_format));
+-		ReadbackFramebuffer(vfb, 0, 0, ShadowWidth(vfb), vfb->bufferHeight, channel, mode, shadow.data());
++		if (!delayed || !ReadbackFramebuffer(vfb, 0, 0, ShadowWidth(vfb), vfb->bufferHeight, channel, Draw::ReadbackMode::OLD_DATA_OK, shadow.data())) {
++			ReadbackFramebuffer(vfb, 0, 0, ShadowWidth(vfb), vfb->bufferHeight, channel, mode, shadow.data());
++		}
+ 		vfb->readbackShadowValid = true;
+ 		vfb->usageFlags |= FB_USAGE_DOWNLOAD;
+ 		if (!ReadFromShadow(vfb, x, y, w, h)) {
+diff --git a/GPU/Common/FramebufferManagerCommon.h b/GPU/Common/FramebufferManagerCommon.h
+index 821759ad31..bc3cac6eda 100644
+--- a/GPU/Common/FramebufferManagerCommon.h
++++ b/GPU/Common/FramebufferManagerCommon.h
+@@ -613,7 +613,8 @@ class FramebufferManagerCommon {
+ 
+ protected:
+ 	// With shadow, writes there instead of to PSP memory, at the same offsets from the buffer's address.
+-	virtual void ReadbackFramebuffer(VirtualFramebuffer *vfb, int x, int y, int w, int h, RasterChannel channel, Draw::ReadbackMode mode, u8 *shadow = nullptr);
++	// Returns false if there was nothing to give yet, for the modes that allow old data.
++	virtual bool ReadbackFramebuffer(VirtualFramebuffer *vfb, int x, int y, int w, int h, RasterChannel channel, Draw::ReadbackMode mode, u8 *shadow = nullptr);
+ 	bool ReadFromShadow(VirtualFramebuffer *vfb, int x, int y, int w, int h);
+ 	static int ShadowWidth(const VirtualFramebuffer *vfb) {
+ 		return std::min((int)vfb->bufferWidth, (int)vfb->fb_stride);
+diff --git a/GPU/Common/SoftwareTransformCommon.cpp b/GPU/Common/SoftwareTransformCommon.cpp
+index a04b2cd526..9aa33474bb 100644
+--- a/GPU/Common/SoftwareTransformCommon.cpp
++++ b/GPU/Common/SoftwareTransformCommon.cpp
+@@ -158,6 +158,73 @@ static int SpriteDepalByte(const TransformedVertex &a, const TransformedVertex &
+ 	return (int)(((byte % bytesPerPixel) + bytesPerPixel) % bytesPerPixel);
+ }
+ 
++bool CanTransformUnlit(const DecVtxFormat &fmt) {
++	return fmt.c0fmt == 0 || fmt.c0fmt == DEC_U8_4;
++}
++
++template <bool hasUV, bool hasColor>
++static void TransformUnlitLoop(TransformedVertex *dest, const u8 *decoded, const DecVtxFormat &fmt, int count, const UnlitTransformParams &params) {
++	// Copies, so the compiler knows that writing vertices doesn't change them. The 4x3 ones are read four floats at a time.
++	float world[16]{}, view[16]{}, proj[16];
++	memcpy(world, params.world, 12 * sizeof(float));
++	memcpy(view, params.view, 12 * sizeof(float));
++	memcpy(proj, params.proj, 16 * sizeof(float));
++	const float fogEnd = params.fogEnd, fogSlope = params.fogSlope;
++	const float uScale = params.uScale, vScale = params.vScale;
++	const u32 constColor = params.constColor;
++	const int stride = fmt.stride, uvoff = fmt.uvoff, c0off = fmt.c0off;
++
++	const u8 *src = decoded + fmt.posoff;
++	const u8 *srcUV = decoded + uvoff;
++	const u8 *srcColor = decoded + c0off;
++	for (int i = 0; i < count; i++) {
++		TransformedVertex &vert = dest[i];
++#if defined(_M_SSE) || PPSSPP_ARCH(ARM_NEON)
++		const Vec3f pos(Vec4F32::Load3One((const float *)src).v);
++#else
++		const Vec3f pos((const float *)src);
++#endif
++		const Vec3f viewPos = Vec3ByMatrix43(Vec3ByMatrix43(pos, world), view);
++		const Vec4f clip = Vec3ByMatrix44(viewPos, proj);
++		float uv[2] = {0.0f, 0.0f};
++		if (hasUV) {
++			memcpy(uv, srcUV, sizeof(uv));
++			srcUV += stride;
++		}
++		u32 color = constColor;
++		if (hasColor) {
++			memcpy(&color, srcColor, sizeof(color));
++			srcColor += stride;
++		}
++		memcpy(vert.pos, clip.AsArray(), sizeof(vert.pos));
++		vert.u = uv[0] * uScale;
++		vert.v = uv[1] * vScale;
++		vert.uv_w = 1.0f;
++		vert.fog = (viewPos.z + fogEnd) * fogSlope;
++		vert.color0_32 = color;
++		vert.color1_32 = 0;
++		src += stride;
++	}
++}
++
++void TransformUnlit(TransformedVertex *dest, const u8 *decoded, const DecVtxFormat &fmt, int count, const UnlitTransformParams &params) {
++	const bool hasUV = fmt.uvfmt != 0;
++	const bool hasColor = fmt.c0fmt != 0;
++	if (hasUV) {
++		if (hasColor) {
++			TransformUnlitLoop<true, true>(dest, decoded, fmt, count, params);
++		} else {
++			TransformUnlitLoop<true, false>(dest, decoded, fmt, count, params);
++		}
++	} else {
++		if (hasColor) {
++			TransformUnlitLoop<false, true>(dest, decoded, fmt, count, params);
++		} else {
++			TransformUnlitLoop<false, false>(dest, decoded, fmt, count, params);
++		}
++	}
++}
++
+ SoftwareTransformAction RunSoftwareTransform(SoftwareTransformParams &params, int prim, u32 vertType, const DecVtxFormat &decVtxFormat, int numDecodedVerts, int vertsSize, int vertexCount, u16 *&inds, int indsSize, SoftwareTransformResult *result) {
+ 	// These primitive are not handled.
+ 	_dbg_assert_(prim != GE_PRIM_KEEP_PREVIOUS && prim != GE_PRIM_TRIANGLE_FAN && prim != GE_PRIM_TRIANGLE_STRIP && prim != GE_PRIM_LINE_STRIP);
+@@ -287,8 +354,25 @@ SoftwareTransformAction RunSoftwareTransform(SoftwareTransformParams &params, in
+ 			GECombineMatrices(geMatrix, worldView, gstate.projMatrix);
+ 		}
+ 
++		// Big draws that only end up here because they cross the near plane (MotorStorm: Arctic Edge's terrain) are
++		// usually simple ones.
++		const bool uvFromVerts = gstate.getUVGenMode() == GE_TEXMAP_TEXTURE_COORDS || gstate.getUVGenMode() == GE_TEXMAP_UNKNOWN;
++		const bool unlit = !gstate.isLightingEnabled() && uvFromVerts && !checkGEDepth && CanTransformUnlit(decVtxFormat);
++		if (unlit) {
++			UnlitTransformParams unlitParams{};
++			unlitParams.world = gstate.worldMatrix;
++			unlitParams.view = viewMatrix;
++			unlitParams.proj = projMatrix;
++			unlitParams.fogEnd = fog_end;
++			unlitParams.fogSlope = fog_slope;
++			unlitParams.uScale = widthFactor;
++			unlitParams.vScale = heightFactor;
++			unlitParams.constColor = materialAmbientRGBA.ToRGBA();
++			TransformUnlit(transformed, params.decoded, decVtxFormat, numDecodedVerts, unlitParams);
++		}
++
+ 		// Okay, need to actually perform the full transform.
+-		for (int index = 0; index < numDecodedVerts; index++) {
++		for (int index = unlit ? numDecodedVerts : 0; index < numDecodedVerts; index++) {
+ 			reader.Goto(index);
+ 
+ 			float v[3] = {0, 0, 0};
+diff --git a/GPU/Common/SoftwareTransformCommon.h b/GPU/Common/SoftwareTransformCommon.h
+index dd8ee6b18e..f929864b52 100644
+--- a/GPU/Common/SoftwareTransformCommon.h
++++ b/GPU/Common/SoftwareTransformCommon.h
+@@ -78,6 +78,21 @@ void IndexBufferProvokingLastToFirst(int prim, u16 *inds, int indsSize);
+ // NOTE2: The output is ALWAYS an indexed triangle list, no matter the input primitive.
+ SoftwareTransformAction RunSoftwareTransform(SoftwareTransformParams &params, int prim, u32 vertexType, const DecVtxFormat &decVtxFormat, int numDecodedVerts, int vertsSize, int vertexCount, u16 *&inds, int indsSize, SoftwareTransformResult *result);
+ 
++// The transform of RunSoftwareTransform for draws without lighting, texgen or anything else per vertex, with exactly
++// the same results. constColor is for vertices without a color. The formats have to pass CanTransformUnlit.
++struct UnlitTransformParams {
++	const float *world;  // 4x3
++	const float *view;  // 4x3
++	const float *proj;  // 4x4
++	float fogEnd;
++	float fogSlope;
++	float uScale;
++	float vScale;
++	u32 constColor;
++};
++bool CanTransformUnlit(const DecVtxFormat &fmt);
++void TransformUnlit(TransformedVertex *dest, const u8 *decoded, const DecVtxFormat &fmt, int count, const UnlitTransformParams &params);
++
+ class DrawEngineCommon;
+ 
+ // Slow. See description in the cpp file.
 diff --git a/GPU/GPU.cpp b/GPU/GPU.cpp
 index ddd41211a9..439fc69385 100644
 --- a/GPU/GPU.cpp
@@ -2565,10 +2973,28 @@ index d936f8f0cd..a8265cd255 100644
  
  	if (info_.anythingInstalled) {
 diff --git a/assets/compat.ini b/assets/compat.ini
-index 2a6e09ec6d..1194a36116 100644
+index 2a6e09ec6d..3f118e59fc 100644
 --- a/assets/compat.ini
 +++ b/assets/compat.ini
-@@ -2421,6 +2421,54 @@ NPJH50440 = true
+@@ -2351,6 +2351,17 @@ ULJS00394 = true
+ ULJS19068 = true
+ NPJH50518 = true
+ 
++[ReadbackShadowDelayed]
++# With ReadbackShadow, use what the pieces had a few frames earlier, so not even the first one waits for the GPU.
++# MotorStorm: Arctic Edge reads a 16x17 piece around the sun to see if it's visible, for its lens flare, and a small
++# copy of the scene. On slow devices, it spent up to half of each frame waiting for those.
++UCES01250 = true
++UCAS40266 = true
++UCUS98743 = true
++UCKS45124 = true
++UCJS10104 = true
++NPJG00047 = true
++
+ [ColorPickingDrawSyncReadback]
+ # In 3D investigation mode, the Amagoushi no Yakata games render a solid color ID picking pass, wait for it
+ # with sceGeDrawSync(0) and read it from VRAM to find what the cursor is over (#22514). Read back the
+@@ -2421,6 +2432,68 @@ NPJH50440 = true
  ULUS10021 = true
  ULES00108 = true
  
@@ -2607,6 +3033,20 @@ index 2a6e09ec6d..1194a36116 100644
 +UCUS98705 = true
 +UCED00971 = true
 +UCUS98713 = true
++# Silent Hill: Origins
++ULES00869 = true
++ULUS10285 = true
++ULKS46161 = true
++ULJM05281 = true
++NPJH50051 = true
++# Syphon Filter: Logan's Shadow
++UCUS98606 = true
++UCES00710 = true
++NPUG80173 = true
++NPUA80013 = true  # Demo
++UCUS98704 = true  # Demo
++NPEG90002 = true  # Demo
++SYPH04036 = true  # Prototype?
 +
 +[PaceToBeforeVblank]
 +# With LimitFrameRateTo30, makes a frame's GE work finish just before the second vblank after it started, instead of
@@ -4954,3 +5394,175 @@ index 9129256701..8cf1b82717 100644
  	execute_process(COMMAND ${GIT_EXECUTABLE} describe --always
  		WORKING_DIRECTORY ${SOURCE_DIR}
  		RESULT_VARIABLE exit_code
+diff --git a/unittest/TestSoftwareTransform.cpp b/unittest/TestSoftwareTransform.cpp
+new file mode 100644
+index 0000000000..b4f99e314b
+--- /dev/null
++++ b/unittest/TestSoftwareTransform.cpp
+@@ -0,0 +1,146 @@
++// Copyright (c) 2026- PPSSPP Project.
++
++// This program is free software: you can redistribute it and/or modify
++// it under the terms of the GNU General Public License as published by
++// the Free Software Foundation, version 2.0 or later versions.
++
++// This program is distributed in the hope that it will be useful,
++// but WITHOUT ANY WARRANTY; without even the implied warranty of
++// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++// GNU General Public License 2.0 for more details.
++
++// A copy of the GPL 2.0 should have been included with the program.
++// If not, see http://www.gnu.org/licenses/
++
++// Official git repository and contact information can be found at
++// https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
++
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++#include "GPU/Common/SoftwareTransformCommon.h"
++#include "GPU/Common/VertexDecoderCommon.h"
++#include "GPU/Common/VertexReader.h"
++#include "GPU/Math3D.h"
++#include "unittest/UnitTest.h"
++
++// Checks TransformUnlit against the same steps as RunSoftwareTransform's loop for all kinds of vertices, bit by bit.
++bool TestTransformUnlit() {
++	u32 state = 0x9E3779B9;
++	auto next = [&]() {
++		state ^= state << 13;
++		state ^= state >> 17;
++		state ^= state << 5;
++		return state;
++	};
++	auto nextFloat = [&](float range) {
++		return ((float)(next() & 0xFFFFFF) / (float)0x800000 - 1.0f) * range;
++	};
++
++	constexpr int COUNT = 259;
++	for (int round = 0; round < 64; round++) {
++		const bool hasUV = (round & 1) != 0;
++		const bool hasColor = (round & 2) != 0;
++		const bool hasNormal = (round & 4) != 0;
++
++		DecVtxFormat fmt{};
++		int offset = 0;
++		if (hasUV) {
++			fmt.uvfmt = DEC_FLOAT_2;
++			fmt.uvoff = offset;
++			offset += 8;
++		}
++		if (hasColor) {
++			fmt.c0fmt = DEC_U8_4;
++			fmt.c0off = offset;
++			offset += 4;
++		}
++		if (hasNormal) {
++			fmt.nrmfmt = DEC_S8_3;
++			fmt.nrmoff = offset;
++			offset += 4;
++		}
++		fmt.posoff = offset;
++		fmt.stride = offset + 12;
++		if (!CanTransformUnlit(fmt)) {
++			printf("Format not accepted\n");
++			return false;
++		}
++
++		std::vector<u8> decoded(fmt.stride * COUNT + 16);
++		for (int i = 0; i < COUNT; i++) {
++			u8 *vert = decoded.data() + i * fmt.stride;
++			if (hasUV) {
++				const float uv[2] = {nextFloat(4.0f), nextFloat(4.0f)};
++				memcpy(vert + fmt.uvoff, uv, sizeof(uv));
++			}
++			if (hasColor) {
++				// All values of a component come by.
++				const u32 color = (next() & 0xFFFFFF00) | (i & 0xFF);
++				memcpy(vert + fmt.c0off, &color, sizeof(color));
++			}
++			const float pos[3] = {nextFloat(1000.0f), nextFloat(1000.0f), nextFloat(1000.0f)};
++			memcpy(vert + fmt.posoff, pos, sizeof(pos));
++		}
++
++		// Vec3ByMatrix43 reads four floats at a time.
++		float world[16]{}, view[16]{}, proj[16];
++		for (int i = 0; i < 12; i++) {
++			world[i] = nextFloat(3.0f);
++			view[i] = nextFloat(3.0f);
++		}
++		for (float &f : proj) {
++			f = nextFloat(3.0f);
++		}
++
++		UnlitTransformParams params{};
++		params.world = world;
++		params.view = view;
++		params.proj = proj;
++		params.fogEnd = nextFloat(100.0f);
++		params.fogSlope = nextFloat(1.0f);
++		params.uScale = nextFloat(2.0f);
++		params.vScale = nextFloat(2.0f);
++		params.constColor = next();
++
++		std::vector<TransformedVertex> result(COUNT + 1);
++		memset((void *)result.data(), 0xCD, result.size() * sizeof(TransformedVertex));
++		TransformUnlit(result.data(), decoded.data(), fmt, COUNT, params);
++
++		VertexReader reader(decoded.data(), fmt, 0);
++		for (int i = 0; i < COUNT; i++) {
++			reader.Goto(i);
++			float pos[3], out[3], v[3], ruv[2] = {0.0f, 0.0f};
++			reader.ReadPosNonThrough(pos);
++			if (reader.hasUV()) {
++				reader.ReadUV(ruv);
++			}
++			Vec4f color = Vec4f::FromRGBA(params.constColor);
++			if (reader.hasColor0()) {
++				reader.ReadColor0(color.AsArray());
++			}
++			TransformedVertex expected{};
++			Vec3ByMatrix43(out, pos, world);
++			Vec3ByMatrix43(v, out, view);
++			Vec3ByMatrix44(expected.pos, v, proj);
++			expected.u = ruv[0] * params.uScale;
++			expected.v = ruv[1] * params.vScale;
++			expected.uv_w = 1.0f;
++			expected.fog = (v[2] + params.fogEnd) * params.fogSlope;
++			expected.color0_32 = color.ToRGBA();
++			expected.color1_32 = 0;
++			if (memcmp(&expected, &result[i], sizeof(expected)) != 0) {
++				printf("Round %d, vertex %d: got (%f, %f, %f, %f) %08x, expected (%f, %f, %f, %f) %08x\n", round, i,
++					result[i].x, result[i].y, result[i].z, result[i].pos_w, result[i].color0_32,
++					expected.x, expected.y, expected.z, expected.pos_w, expected.color0_32);
++				return false;
++			}
++		}
++		if (result[COUNT].color0_32 != 0xCDCDCDCD) {
++			printf("Wrote past the end\n");
++			return false;
++		}
++	}
++	return true;
++}
+diff --git a/unittest/UnitTest.cpp b/unittest/UnitTest.cpp
+index 55d1e2cccf..2cfa8881db 100644
+--- a/unittest/UnitTest.cpp
++++ b/unittest/UnitTest.cpp
+@@ -4491,6 +4491,7 @@ bool TestSplineTessellation();
+ bool TestGEMath();
+ bool TestBoundingBoxFast();
+ bool TestDepthRaster();
++bool TestTransformUnlit();
+ bool TestDemangle();
+ 
+ // The 8.3 short names games read out of d_private. These aren't verified against hardware yet (no
+@@ -5388,6 +5389,7 @@ TestItem availableTests[] = {
+ 	TEST_ITEM(VertexJit),
+ 	TEST_ITEM(BoundingBoxFast),
+ 	TEST_ITEM(DepthRaster),
++	TEST_ITEM(TransformUnlit),
+ 	TEST_ITEM(VFPUSinCos),
+ 	TEST_ITEM(VFPUDot),
+ 	TEST_ITEM(MathUtil),
