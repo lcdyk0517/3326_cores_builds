@@ -1106,6 +1106,24 @@ index 810c912c95..9b515ededb 100644
  	if (!skip && size != 0) {
  		if (Memory::IsValidRange(dst, size) && Memory::IsValidRange(src, size)) {
  			// Into VRAM's depth mirrors as the CPU writes there (pspautotests video/mpeg/cscmirror).
+diff --git a/Core/HLE/sceFont.cpp b/Core/HLE/sceFont.cpp
+index f6f6a0c586..6d6b5d8783 100644
+--- a/Core/HLE/sceFont.cpp
++++ b/Core/HLE/sceFont.cpp
+@@ -699,9 +699,11 @@ class FontLib {
+ 			openAllocatedAddresses_.resize(params_.numFonts);
+ 			charInfoBitmapAddress_ = 0;
+ 		}
+-		// They're all indexed by font number.
++		// They're all indexed by font number. Until its memory is allocated and after it's closed, a library has none of
++		// them (Metal Gear Solid: Peace Walker keeps a closed one around).
++		const bool empty = fonts_.empty() && fontRefCount_.empty() && openAllocatedAddresses_.empty();
+ 		const size_t numFonts = (size_t)params_.numFonts;
+-		if (p.mode == p.MODE_READ && (fonts_.size() != numFonts || fontRefCount_.size() != numFonts || openAllocatedAddresses_.size() != numFonts)) {
++		if (p.mode == p.MODE_READ && !empty && (fonts_.size() != numFonts || fontRefCount_.size() != numFonts || openAllocatedAddresses_.size() != numFonts)) {
+ 			ERROR_LOG(Log::SaveState, "FontLib: font counts in savestate don't match (%d)", (int)params_.numFonts);
+ 			p.SetError(p.ERROR_FAILURE);
+ 		}
 diff --git a/Core/HLE/sceGe.cpp b/Core/HLE/sceGe.cpp
 index 511aff44d4..3e725bd954 100644
 --- a/Core/HLE/sceGe.cpp
