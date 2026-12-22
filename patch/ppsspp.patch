@@ -475,6 +475,30 @@ index e9a07bd104..1aed9a68a6 100644
  #include <cstdint>
  #include <stddef.h>
  #include <vector>
+diff --git a/Core/Compatibility.cpp b/Core/Compatibility.cpp
+index bf713ef32c..98bdd6df60 100644
+--- a/Core/Compatibility.cpp
++++ b/Core/Compatibility.cpp
+@@ -164,6 +164,7 @@ void Compatibility::CheckSettings(IniFile &iniFile, const std::string &gameID) {
+ 	CheckSetting(iniFile, gameID, "UseFFMPEGFindStreamInfo", &flags_.UseFFMPEGFindStreamInfo);
+ 	CheckSetting(iniFile, gameID, "SoftwareRasterDepth", &flags_.SoftwareRasterDepth);
+ 	CheckSetting(iniFile, gameID, "DepthRasterNoCallbackWait", &flags_.DepthRasterNoCallbackWait);
++	CheckSetting(iniFile, gameID, "PaceToBeforeVblank", &flags_.PaceToBeforeVblank);
+ 	CheckSetting(iniFile, gameID, "DisableHLESceFont", &flags_.DisableHLESceFont);
+ 	CheckSetting(iniFile, gameID, "ForceHLEPsmf", &flags_.ForceHLEPsmf);
+ 	CheckSetting(iniFile, gameID, "SaveStatesNotRecommended", &flags_.SaveStatesNotRecommended);
+diff --git a/Core/Compatibility.h b/Core/Compatibility.h
+index e2052036f3..c55b24eef6 100644
+--- a/Core/Compatibility.h
++++ b/Core/Compatibility.h
+@@ -119,6 +119,7 @@ struct CompatFlags {
+ 	bool UseFFMPEGFindStreamInfo;
+ 	bool SoftwareRasterDepth;
+ 	bool DepthRasterNoCallbackWait;
++	bool PaceToBeforeVblank;
+ 	bool DisableHLESceFont;
+ 	bool ForceHLEPsmf;
+ 	bool SaveStatesNotRecommended;
 diff --git a/Core/Config.cpp b/Core/Config.cpp
 index 26bcd17ac1..01e02be86f 100644
 --- a/Core/Config.cpp
@@ -606,7 +630,7 @@ index d16b42c786..afdd7daf21 100644
  		u8 *dst = Memory::GetPointerWriteRangeOrException(destPtr, bytes);
  		const u8 *src = Memory::GetPointerRangeOrException(srcPtr, bytes);
 diff --git a/Core/HLE/sceDisplay.cpp b/Core/HLE/sceDisplay.cpp
-index 2d79b5c87f..04179bb9d8 100644
+index 2d79b5c87f..73dc4eb015 100644
 --- a/Core/HLE/sceDisplay.cpp
 +++ b/Core/HLE/sceDisplay.cpp
 @@ -222,7 +222,15 @@ static u64 nextFlipCycles = 0;
@@ -767,7 +791,7 @@ index 2d79b5c87f..04179bb9d8 100644
  	s64 offset = (s64)(ticks - lastVblankTicks);
  	s64 frames = offset >= 0 ? offset / frameCycles : -((-offset + frameCycles - 1) / frameCycles);
  	return (s64)lastVblankTicks + frames * frameCycles;
-@@ -1300,34 +1357,39 @@ int __DisplayGetFramebufChanges() {
+@@ -1300,37 +1357,61 @@ int __DisplayGetFramebufChanges() {
  	return framebufChanges;
  }
  
@@ -784,29 +808,48 @@ index 2d79b5c87f..04179bb9d8 100644
  
 -u64 __DisplayPaceFrameEnd(u64 listStartTicks, u64 doneTicks) {
 -	if (lastVblankTicks == 0) {
+-		return doneTicks;
 +DisplayPaceInfo __DisplayGetPaceInfo() {
 +	return { lastVblankTicks, paceFlips, LimitTo30WithSlowGe() };
++}
++
++// When the list that starts at listStartTicks can be done at the earliest, or 0 if it's not the first of a frame.
++static u64 PacedFrameEndTicks(u64 listStartTicks, const DisplayPaceInfo &info) {
++	if (info.lastVblankTicks == 0 || pacedFrameDoneTicks == 0) {
++		return 0;
+ 	}
+ 	const s64 frameCycles = msToCycles(frameMs);
++	const s64 doneVblankTicks = VblankAtOrBefore(info.lastVblankTicks, pacedFrameDoneTicks, frameCycles);
+ 	// The first list after a flip starts a new frame. Some games (Midnight Club) never flip during
+ 	// gameplay, and enqueue each frame's list from the vblank interrupt instead, so a list that starts
+ 	// after a vblank does too. Other lists are part of the frame before.
+-	if (pacedFrameDoneTicks != 0 && !flippedSincePacedFrame && (s64)listStartTicks < VblankAtOrBefore(pacedFrameDoneTicks, frameCycles) + frameCycles) {
++	if (info.flips == pacedFrameFlips && (s64)listStartTicks < doneVblankTicks + frameCycles) {
++		return 0;
++	}
++	if (PSP_CoreParameter().compat.flags().PaceToBeforeVblank) {
++		return VblankAtOrBefore(info.lastVblankTicks, listStartTicks, frameCycles) + 2 * frameCycles - msToCycles(PACE_MARGIN_MS);
++	}
++	// Just after the vblank two on from the one the previous frame was done in. Whether the game flips
++	// as soon as it's done or waits for a vblank, latched or not, the flip lands every other vblank.
++	return doneVblankTicks + 2 * frameCycles + msToCycles(PACE_MARGIN_MS);
 +}
 +
 +u64 __DisplayPaceFrameEnd(u64 listStartTicks, u64 doneTicks, const DisplayPaceInfo &info) {
 +	if (info.lastVblankTicks == 0) {
  		return doneTicks;
  	}
- 	const s64 frameCycles = msToCycles(frameMs);
- 	// The first list after a flip starts a new frame. Some games (Midnight Club) never flip during
- 	// gameplay, and enqueue each frame's list from the vblank interrupt instead, so a list that starts
- 	// after a vblank does too. Other lists are part of the frame before.
--	if (pacedFrameDoneTicks != 0 && !flippedSincePacedFrame && (s64)listStartTicks < VblankAtOrBefore(pacedFrameDoneTicks, frameCycles) + frameCycles) {
-+	if (pacedFrameDoneTicks != 0 && info.flips == pacedFrameFlips && (s64)listStartTicks < VblankAtOrBefore(info.lastVblankTicks, pacedFrameDoneTicks, frameCycles) + frameCycles) {
- 		return doneTicks;
- 	}
  	u64 endTicks = doneTicks;
  	if (pacedFrameDoneTicks != 0) {
- 		// Just after the vblank two on from the one the previous frame was done in. Whether the game flips
- 		// as soon as it's done or waits for a vblank, latched or not, the flip lands every other vblank.
+-		// Just after the vblank two on from the one the previous frame was done in. Whether the game flips
+-		// as soon as it's done or waits for a vblank, latched or not, the flip lands every other vblank.
 -		const s64 paceTicks = VblankAtOrBefore(pacedFrameDoneTicks, frameCycles) + 2 * frameCycles + msToCycles(PACE_MARGIN_MS);
-+		const s64 paceTicks = VblankAtOrBefore(info.lastVblankTicks, pacedFrameDoneTicks, frameCycles) + 2 * frameCycles + msToCycles(PACE_MARGIN_MS);
- 		endTicks = std::max(endTicks, (u64)paceTicks);
+-		endTicks = std::max(endTicks, (u64)paceTicks);
++		const u64 paceTicks = PacedFrameEndTicks(listStartTicks, info);
++		if (paceTicks == 0) {
++			return doneTicks;
++		}
++		endTicks = std::max(endTicks, paceTicks);
  	}
  	pacedFrameDoneTicks = endTicks;
 -	flippedSincePacedFrame = false;
@@ -814,11 +857,18 @@ index 2d79b5c87f..04179bb9d8 100644
  	return endTicks;
  }
  
++u64 __DisplayGetPacedFrameEnd(u64 listStartTicks, const DisplayPaceInfo &info) {
++	return info.limitTo30 ? PacedFrameEndTicks(listStartTicks, info) : 0;
++}
++
+ bool __DisplayGetFramebuf(PSPPointer<u8> *topaddr, u32 *linesize, GEBufferFormat *pixelFormat, int latchedMode) {
+ 	const FrameBufferState &fbState = latchedMode == PSP_DISPLAY_SETBUF_NEXTFRAME ? latchedFramebuf : framebuf;
+ 	if (topaddr != nullptr)
 diff --git a/Core/HLE/sceDisplay.h b/Core/HLE/sceDisplay.h
-index 4a95172133..538e2d0941 100644
+index 4a95172133..d3e2f36320 100644
 --- a/Core/HLE/sceDisplay.h
 +++ b/Core/HLE/sceDisplay.h
-@@ -31,11 +31,21 @@ void Register_sceDisplay();
+@@ -31,11 +31,24 @@ void Register_sceDisplay();
  bool __DisplayGetFramebuf(PSPPointer<u8> *topaddr, u32 *linesize, GEBufferFormat *pixelFormat, int mode);
  void __DisplaySetFramebuf(u32 topaddr, int linesize, int pixelformat, int sync);
  
@@ -841,6 +891,9 @@ index 4a95172133..538e2d0941 100644
  // at doneTicks, so its frame goes up every other vblank. Returns doneTicks or later.
 -u64 __DisplayPaceFrameEnd(u64 listStartTicks, u64 doneTicks);
 +u64 __DisplayPaceFrameEnd(u64 listStartTicks, u64 doneTicks, const DisplayPaceInfo &info);
++// The earliest that a list that starts now gets done, if it's known to be held back. Otherwise 0. While the GE
++// thread is busy, it may be changing what this depends on.
++u64 __DisplayGetPacedFrameEnd(u64 listStartTicks, const DisplayPaceInfo &info);
  // How many times the game has switched to a different framebuffer, its real frame rate (headless's
  // --frame-stats). Setting the same one again doesn't count.
  int __DisplayGetFramebufChanges();
@@ -860,7 +913,7 @@ index 810c912c95..9b515ededb 100644
  		if (Memory::IsValidRange(dst, size) && Memory::IsValidRange(src, size)) {
  			// Into VRAM's depth mirrors as the CPU writes there (pspautotests video/mpeg/cscmirror).
 diff --git a/Core/HLE/sceGe.cpp b/Core/HLE/sceGe.cpp
-index 511aff44d4..cdd436b49c 100644
+index 511aff44d4..3e725bd954 100644
 --- a/Core/HLE/sceGe.cpp
 +++ b/Core/HLE/sceGe.cpp
 @@ -61,6 +61,12 @@ static int geSyncEvent;
@@ -1026,15 +1079,20 @@ index 511aff44d4..cdd436b49c 100644
  	gstate_c.textureSyncTimeDomain++;
  	return hleLogDebug(Log::sceGe, gpu->ListSync(LIST_ID_MAGIC ^ displayListID, mode));
  }
-@@ -492,6 +526,7 @@ static u32 sceGeDrawSync(u32 mode) {
+@@ -492,6 +526,12 @@ static u32 sceGeDrawSync(u32 mode) {
  		hleEatCycles(500000); //HACK(?) : Potential fix for Crash Tag Team Racing and a few Gundam games
  	else if (!PSP_CoreParameter().compat.flags().DrawSyncInstant)
  		hleEatCycles(1240);
++	if (mode == 0 && GeThreadKnownToTakeLonger() && __KernelIsDispatchEnabled() && !__IsInInterrupt() && !PSP_CoreParameter().compat.flags().ColorPickingDrawSyncReadback) {
++		// No need to know for how long yet.
++		__GeWaitCurrentThread(GPU_SYNC_DRAW, 1, "GeDrawSync");
++		return hleLogDebug(Log::sceGe, 0);
++	}
 +	GeThreadSync();
  	gstate_c.textureSyncTimeDomain++;
  	u32 result = gpu->DrawSync(mode);
  	if (mode == 0 && PSP_CoreParameter().compat.flags().ColorPickingDrawSyncReadback) {
-@@ -512,7 +547,7 @@ static int sceGeContinue() {
+@@ -512,7 +552,7 @@ static int sceGeContinue() {
  		if (gpu->ShouldSplitOverGe()) {
  			hleSplitSyscallOverGe();
  		} else {
@@ -1043,7 +1101,7 @@ index 511aff44d4..cdd436b49c 100644
  		}
  	}
  	hleEatCycles(220);
-@@ -644,6 +679,7 @@ static int sceGeGetMtx(int type, u32 matrixPtr) {
+@@ -644,6 +684,7 @@ static int sceGeGetMtx(int type, u32 matrixPtr) {
  }
  
  static u32 sceGeGetCmd(int cmd) {
@@ -1328,7 +1386,7 @@ index ddd41211a9..439fc69385 100644
  }
  
 diff --git a/GPU/GPU.h b/GPU/GPU.h
-index e640e7a6d9..19daeaebd4 100644
+index e640e7a6d9..a8d6ad49d4 100644
 --- a/GPU/GPU.h
 +++ b/GPU/GPU.h
 @@ -19,6 +19,7 @@
@@ -1339,7 +1397,7 @@ index e640e7a6d9..19daeaebd4 100644
  #include <cstring>
  #include <cstdint>
  
-@@ -201,8 +202,44 @@ struct GPUStatistics {
+@@ -201,8 +202,46 @@ struct GPUStatistics {
  };
  
  extern GPUStatistics gpuStats;
@@ -1355,6 +1413,8 @@ index e640e7a6d9..19daeaebd4 100644
 +void GeThreadPoll();
 +// Waits if one of the emulated threads might be waiting for the GE.
 +void GeThreadBeforeIdle();
++// Whether the GE is busy, and will be for some more time whatever the thread comes up with.
++bool GeThreadKnownToTakeLonger();
 +// Around running the CPU. In between, the GE thread doesn't run.
 +void GeThreadEnterRunLoop();
 +void GeThreadLeaveRunLoop();
@@ -1387,7 +1447,7 @@ index e640e7a6d9..19daeaebd4 100644
  namespace Draw {
  	class DrawContext;
 diff --git a/GPU/GPUCommon.cpp b/GPU/GPUCommon.cpp
-index 063828b542..80ea197687 100644
+index 063828b542..d144749150 100644
 --- a/GPU/GPUCommon.cpp
 +++ b/GPU/GPUCommon.cpp
 @@ -131,6 +131,7 @@ void GPUCommon::Reinitialize() {
@@ -1438,7 +1498,7 @@ index 063828b542..80ea197687 100644
  				}
  				if (g_coreCollectDebugStats) {
  					gpuStats.perFrame.otherGPUCycles += cyclesExecuted;
-@@ -1147,11 +1155,276 @@ DLResult GPUCommon::ProcessDLQueue() {
+@@ -1147,11 +1155,271 @@ DLResult GPUCommon::ProcessDLQueue() {
  	drawCompleteTicks = startingTicks + cyclesExecuted;
  	busyTicks = std::max(busyTicks, drawCompleteTicks);
  
@@ -1603,9 +1663,8 @@ index 063828b542..80ea197687 100644
 +
 +void GPUCommon::StartDLQueue(bool lazy) {
 +	const DisplayPaceInfo pace = __DisplayGetPaceInfo();
-+	// With the GE looking slow, games may start to overwrite lists that aren't done yet, so those have to run right here.
-+	// And a short list's interrupt should come right on time, not when the thread gets to it.
-+	if (!CanUseGeThread() || pace.limitTo30 || (!geThread_->Busy() && NextRunIsShort())) {
++	// A short list's interrupt should come right on time, not when the thread gets to it.
++	if (!CanUseGeThread() || (!geThread_->Busy() && NextRunIsShort())) {
 +		DLResult result = ProcessDLQueue();
 +		_dbg_assert_(result != DLResult::DebugBreak);
 +		return;
@@ -1622,16 +1681,12 @@ index 063828b542..80ea197687 100644
 +	if (!geThread_ || !geThread_->Busy() || !IsValidListId(listid)) {
 +		return false;
 +	}
-+	const DisplayPaceInfo pace = __DisplayGetPaceInfo();
-+	if (pace.limitTo30) {
-+		return false;
-+	}
 +	GeThread::Job job{};
 +	job.type = GeThread::JobType::STALL;
 +	job.listOrSize = listid;
 +	job.addr = newstall;
 +	job.ticks = CoreTiming::GetTicks(currentMIPS);
-+	job.pace = pace;
++	job.pace = __DisplayGetPaceInfo();
 +	geThread_->Push(job, true);
 +	return true;
 +}
@@ -1716,7 +1771,7 @@ index 063828b542..80ea197687 100644
  bool GPUCommon::ShouldSplitOverGe() const {
  	// Check for debugger active.
  	// We only need to do this if we want to be able to step through Ge display lists using the Ge debuggers.
-@@ -1415,10 +1688,9 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
+@@ -1415,10 +1683,9 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
  			}
  			// TODO: Technically, jump/call/ret should generate an interrupt, but before the pc change maybe?
  			if (currentList->interruptsEnabled && trigger) {
@@ -1730,7 +1785,7 @@ index 063828b542..80ea197687 100644
  			}
  		}
  		break;
-@@ -1427,10 +1699,9 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
+@@ -1427,10 +1694,9 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
  		case PSP_GE_SIGNAL_HANDLER_PAUSE:
  			currentList->state = PSP_GE_DL_STATE_PAUSED;
  			if (currentList->interruptsEnabled) {
@@ -1744,7 +1799,7 @@ index 063828b542..80ea197687 100644
  			}
  			break;
  
-@@ -1444,15 +1715,16 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
+@@ -1444,15 +1710,16 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
  			currentList->subIntrToken = prev & 0xFFFF;
  			UpdateState(GPUSTATE_DONE);
  
@@ -1764,7 +1819,7 @@ index 063828b542..80ea197687 100644
  				// The context is restored once the finish callback has run, which gets to see the state
  				// the list left behind.  Nothing else runs before then, see InterruptEnd().
  				currentList->pendingInterrupt = true;
-@@ -1467,7 +1739,7 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
+@@ -1467,7 +1734,7 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
  				currentList->state = PSP_GE_DL_STATE_COMPLETED;
  				currentList->waitUntilTicks = startingTicks + cyclesExecuted;
  				busyTicks = std::max(busyTicks, currentList->waitUntilTicks);
@@ -1773,7 +1828,7 @@ index 063828b542..80ea197687 100644
  			}
  			break;
  		}
-@@ -1489,7 +1761,7 @@ void GPUCommon::CompleteFailedList(DisplayList &list) {
+@@ -1489,7 +1756,7 @@ void GPUCommon::CompleteFailedList(DisplayList &list) {
  	list.state = PSP_GE_DL_STATE_COMPLETED;
  	list.waitUntilTicks = startingTicks + cyclesExecuted;
  	busyTicks = std::max(busyTicks, list.waitUntilTicks);
@@ -1782,7 +1837,7 @@ index 063828b542..80ea197687 100644
  }
  
  void GPUCommon::Execute_BoundingBox(u32 op, u32 diff) {
-@@ -2097,6 +2369,7 @@ void GPUCommon::DoState(PointerWrap &p) {
+@@ -2097,6 +2364,7 @@ void GPUCommon::DoState(PointerWrap &p) {
  		}
  		// Video frames aren't saved, and the ones before the load are no longer in memory.
  		videos_.clear();
@@ -1874,10 +1929,10 @@ index 278aee8e3b..4c64406ba1 100644
  	void CompleteFailedList(DisplayList &list);
 diff --git a/GPU/GeThread.cpp b/GPU/GeThread.cpp
 new file mode 100644
-index 0000000000..9063d34b38
+index 0000000000..d508d0554b
 --- /dev/null
 +++ b/GPU/GeThread.cpp
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,270 @@
 +#include "ppsspp_config.h"
 +
 +#include "Common/Thread/ThreadUtil.h"
@@ -1885,6 +1940,7 @@ index 0000000000..9063d34b38
 +#include "Core/CoreTiming.h"
 +#include "Core/HLE/sceGe.h"
 +#include "Core/MIPS/MIPS.h"
++#include "Core/System.h"
 +#include "GPU/GPUCommon.h"
 +#include "GPU/GeThread.h"
 +
@@ -1903,6 +1959,12 @@ index 0000000000..9063d34b38
 +// How often to look for more work, or for the end of it, before sleeping. Going to sleep and waking up
 +// again takes tens of microseconds, and small jobs tend to come in groups.
 +static constexpr int SPIN_COUNT = 2000;
++
++// With the GE looking slow (DisplayPaceInfo::limitTo30), games may get to overwrite a list before it's done
++// according to them. So don't let the CPU get further ahead than this, about what a list takes on a PSP.
++static constexpr int PACED_LEAD_US = 16000;
++// Or until the frame is done, for games that are known not to (PaceToBeforeVblank).
++static constexpr int PACED_OVERLAP_LEAD_US = 33000;
 +
 +GeThread::GeThread(GPUCommon *gpu) : gpu_(gpu) {
 +	results_.reserve(16);
@@ -1976,6 +2038,12 @@ index 0000000000..9063d34b38
 +		Release();
 +		WaitIdle();
 +	}
++	if (job.pace.limitTo30 && syncByTicks_ == 0) {
++		syncByTicks_ = job.ticks + usToCycles(PSP_CoreParameter().compat.flags().PaceToBeforeVblank ? PACED_OVERLAP_LEAD_US : PACED_LEAD_US);
++		if (job.type == JobType::RUN && !Busy()) {
++			busyUntilTicks_ = __DisplayGetPacedFrameEnd(job.ticks, job.pace);
++		}
++	}
 +	jobs_[pushed_ & (QUEUE_SIZE - 1)] = job;
 +	pushed_++;
 +	g_geThreadActive.store(true, std::memory_order_relaxed);
@@ -2018,6 +2086,8 @@ index 0000000000..9063d34b38
 +		}
 +		WaitIdle();
 +	}
++	syncByTicks_ = 0;
++	busyUntilTicks_ = 0;
 +	// Outside the run loop, there may be something left for the next time it runs.
 +	g_geThreadActive.store(Busy(), std::memory_order_relaxed);
 +	ApplyResults();
@@ -2025,12 +2095,23 @@ index 0000000000..9063d34b38
 +
 +void GeThread::Poll() {
 +	if (!Busy()) {
++		syncByTicks_ = 0;
++		busyUntilTicks_ = 0;
 +		g_geThreadActive.store(false, std::memory_order_relaxed);
 +		ApplyResults();
 +	} else if (coreState != CORE_NEXTFRAME) {
++		if (syncByTicks_ != 0 && CoreTiming::GetTicks(currentMIPS) >= syncByTicks_) {
++			Sync();
++			return;
++		}
 +		// For lazy jobs.
 +		Release();
 +	}
++}
++
++bool GeThread::KnownToTakeLonger() const {
++	const u64 now = CoreTiming::GetTicks(currentMIPS);
++	return Busy() && now < syncByTicks_ && now < busyUntilTicks_;
 +}
 +
 +void GeThread::EnterRunLoop() {
@@ -2095,8 +2176,13 @@ index 0000000000..9063d34b38
 +	}
 +}
 +
++bool GeThreadKnownToTakeLonger() {
++	const GeThread *thread = GetGeThread();
++	return thread && thread->KnownToTakeLonger();
++}
++
 +void GeThreadBeforeIdle() {
-+	if (__GeMayWakeThreads()) {
++	if (__GeMayWakeThreads() && !GeThreadKnownToTakeLonger()) {
 +		GeThreadSync();
 +	}
 +}
@@ -2119,10 +2205,10 @@ index 0000000000..9063d34b38
 +}
 diff --git a/GPU/GeThread.h b/GPU/GeThread.h
 new file mode 100644
-index 0000000000..0427e95aa7
+index 0000000000..cba5890b07
 --- /dev/null
 +++ b/GPU/GeThread.h
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,107 @@
 +#pragma once
 +
 +// Runs the GE (display lists) on its own thread, in parallel with the emulated CPU.
@@ -2189,6 +2275,8 @@ index 0000000000..0427e95aa7
 +	void Sync();
 +	// Same, but only if that doesn't mean waiting. Called on every CoreTiming slice.
 +	void Poll();
++	// Whether what's queued is known to not be done, as far as the game can tell, for some time still.
++	bool KnownToTakeLonger() const;
 +	void EnterRunLoop();
 +	void LeaveRunLoop();
 +	// Waits for what the worker has been allowed to start. Any thread.
@@ -2215,6 +2303,10 @@ index 0000000000..0427e95aa7
 +	std::atomic<bool> sleeping_{false};
 +	std::atomic<int> waiters_{0};
 +	bool inRunLoop_ = false;
++	// Emulated time at which the CPU has to wait for what's queued, or 0.
++	u64 syncByTicks_ = 0;
++	// What's queued looks busy to the game until then at least, or 0.
++	u64 busyUntilTicks_ = 0;
 +	bool quit_ = false;
 +	// Handed over with done_.
 +	std::vector<Result> results_;
@@ -2402,6 +2494,29 @@ index d936f8f0cd..a8265cd255 100644
  	}
  
  	if (info_.anythingInstalled) {
+diff --git a/assets/compat.ini b/assets/compat.ini
+index 2a6e09ec6d..616119bfac 100644
+--- a/assets/compat.ini
++++ b/assets/compat.ini
+@@ -2421,6 +2421,18 @@ NPJH50440 = true
+ ULUS10021 = true
+ ULES00108 = true
+ 
++[PaceToBeforeVblank]
++# With LimitFrameRateTo30, makes a frame's GE work finish just before the second vblank after it started, instead of
++# just after the first one. These then prepare the next frame while the GE draws, like at 60fps, instead of after it.
++# That's what lets the GE thread do both at the same time. They need to have separate buffers for the two frames.
++# Midnight Club: LA Remix
++ULUS10383 = true
++ULES01144 = true
++ULJS00180 = true
++ULJS00267 = true
++ULJM05904 = true
++NPJH50440 = true
++
+ [SelfTextureCopyTracksDraws]
+ # A draw that textures from its own render target reads a copy of it, which is normally kept until the next
+ # TEXFLUSH. With this, the copy is taken again when a draw reads where another drew since. Off by default, since
 diff --git a/assets/gamecontrollerdb.txt b/assets/gamecontrollerdb.txt
 index c5b62102d7..5394b89fb6 100644
 --- a/assets/gamecontrollerdb.txt
