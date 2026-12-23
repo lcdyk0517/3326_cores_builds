@@ -69,3 +69,16 @@ index b8908bb1..3114526f 100644
  
  		for (; systemMapping->name != nullptr; systemMapping++)
  		{
+diff --git a/core/sdl/sdl_mappingparser.h b/core/sdl/sdl_mappingparser.h
+index 4f01664b..9b428b60 100644
+--- a/core/sdl/sdl_mappingparser.h
++++ b/core/sdl/sdl_mappingparser.h
+@@ -56,6 +56,8 @@ public:
+ 	SDL_GameControllerButtonBind2 getBindForAxis(SDL_GameControllerAxis sdl_axis, int direction = 0)
+ 	{
+ 		SDL_GameControllerButtonBind2 bind{};
++		// {} only sets the first member of the union, and the direction is tested below
++		bind.value.axis.direction = 0;
+ 		const char *axisName = SDL_GameControllerGetStringForAxis(sdl_axis);
+ 		if (axisName == nullptr)
+ 			return bind;
