@@ -5,7 +5,7 @@
 # this kernel only offers GLES, while malisx2 also provides KHR_display for
 # RetroArch's Vulkan video driver.
 #
-# Version: v0.7.2 with Mesa at the commit malisx2's meson.build pins. Both are
+# Version: v0.7.3 with Mesa at the commit malisx2's meson.build pins. Both are
 # fetched into ./malisx2 unless MALISX2_SRC names a prepared checkout (mesa/
 # inside it). MALISX2_TAG selects another release.
 #
@@ -33,7 +33,7 @@ set -e
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
-TAG="${MALISX2_TAG:-v0.7.2}"
+TAG="${MALISX2_TAG:-v0.7.3}"
 SRC="${MALISX2_SRC:-}"
 SDK_DIR="${SDK_DIR:-${ROOT_DIR}/rk3326-sdk-proper}"
 [ -d "${SDK_DIR}" ] || SDK_DIR="${HOME}/libretro/rk3326-sdk-proper"
