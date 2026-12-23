@@ -1,5 +1,5 @@
 diff --git a/pcsx2-sdl/Main.cpp b/pcsx2-sdl/Main.cpp
-index 4543475036..90842f9ac6 100644
+index 7de79d1a86..d7fd9aa353 100644
 --- a/pcsx2-sdl/Main.cpp
 +++ b/pcsx2-sdl/Main.cpp
 @@ -29,16 +29,20 @@
@@ -509,7 +509,7 @@ index 4543475036..90842f9ac6 100644
  }
  #endif
  
-@@ -1049,20 +1405,34 @@ int Host::LocaleSensitiveCompare(std::string_view lhs, std::string_view rhs)
+@@ -1050,20 +1406,34 @@ int Host::LocaleSensitiveCompare(std::string_view lhs, std::string_view rhs)
  s32 Host::Internal::GetTranslatedStringImpl(
  	const std::string_view context, const std::string_view msg, char* tbuf, size_t tbuf_space)
  {
@@ -551,7 +551,7 @@ index 4543475036..90842f9ac6 100644
  	for (;;)
  	{
  		std::string::size_type pos = ret.find("%n");
-@@ -1254,7 +1624,7 @@ int main(int argc, char* argv[])
+@@ -1256,7 +1626,7 @@ int main(int argc, char* argv[])
  	{
  		if (!std::strcmp(argv[i], "--help") || !std::strcmp(argv[i], "-h"))
  		{
@@ -560,7 +560,7 @@ index 4543475036..90842f9ac6 100644
  			std::fprintf(stderr, "Usage: %s [options] <iso-path>\n\n", argv[0]);
  			std::fprintf(stderr, "  --fullscreen-mode WxH    Request a specific display mode\n");
  			std::fprintf(stderr, "                           (default: monitor's preferred mode)\n");
-@@ -1269,7 +1639,7 @@ int main(int argc, char* argv[])
+@@ -1271,7 +1641,7 @@ int main(int argc, char* argv[])
  		}
  		if (!std::strcmp(argv[i], "--version"))
  		{
@@ -569,11 +569,371 @@ index 4543475036..90842f9ac6 100644
  			return EXIT_SUCCESS;
  		}
  	}
+diff --git a/pcsx2/ImGui/FullscreenUI.cpp b/pcsx2/ImGui/FullscreenUI.cpp
+index 22652c6f77..35161bf55d 100644
+--- a/pcsx2/ImGui/FullscreenUI.cpp
++++ b/pcsx2/ImGui/FullscreenUI.cpp
+@@ -1340,7 +1340,7 @@ void FullscreenUI::DrawLandingTemplate(ImVec2* menu_pos, ImVec2* menu_size)
+ {
+ 	const ImGuiIO& io = ImGui::GetIO();
+ 	const ImVec2 heading_size =
+-		ImVec2(io.DisplaySize.x, LayoutScale(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) +
++		ImVec2(io.DisplaySize.x, LayoutScaleMenu(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) +
+ 									 (LayoutScale(LAYOUT_MENU_BUTTON_Y_PADDING) * 2.0f) + LayoutScale(2.0f));
+ 	*menu_pos = ImVec2(0.0f, heading_size.y);
+ 	*menu_size = ImVec2(io.DisplaySize.x, io.DisplaySize.y - heading_size.y - LayoutScale(LAYOUT_FOOTER_HEIGHT));
+@@ -1357,7 +1357,7 @@ void FullscreenUI::DrawLandingTemplate(ImVec2* menu_pos, ImVec2* menu_size)
+ 		// draw branding
+ 		{
+ 			const ImVec2 logo_pos = LayoutScale(LAYOUT_MENU_BUTTON_X_PADDING, LAYOUT_MENU_BUTTON_Y_PADDING);
+-			const ImVec2 logo_size = LayoutScale(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY, LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY);
++			const ImVec2 logo_size = LayoutScaleMenu(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY, LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY);
+ 			dl->AddImage(reinterpret_cast<ImTextureID>(GetCachedTexture("icons/AppIconLarge.png")->GetNativeHandle()),
+ 				logo_pos, logo_pos + logo_size);
+ 			const ImVec2 branding_pos(logo_pos.x + logo_size.x + LayoutScale(LAYOUT_MENU_BUTTON_X_PADDING), logo_pos.y);
+@@ -1406,7 +1406,7 @@ void FullscreenUI::DrawLandingTemplate(ImVec2* menu_pos, ImVec2* menu_size)
+ 				if (!badge_path.empty()) [[likely]]
+ 				{
+ 					const ImVec2 badge_size =
+-						LayoutScale(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY, LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY);
++						LayoutScaleMenu(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY, LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY);
+ 					const ImVec2 badge_pos =
+ 						ImVec2(name_pos.x - badge_size.x - LayoutScale(LAYOUT_MENU_BUTTON_X_PADDING), time_pos.y);
+ 
+@@ -1727,7 +1727,9 @@ void FullscreenUI::DrawPauseMenu(MainWindowType type)
+ 		}
+ 	}
+ 
+-	const ImVec2 window_size(LayoutScale(500.0f, LAYOUT_SCREEN_HEIGHT));
++	// On screens narrower than 16:9 the layout is shorter than the screen: use the rest too.
++	const ImVec2 window_size(LayoutScaleMenu(400.0f) + LayoutScale(100.0f),
++		std::max(LayoutScale(LAYOUT_SCREEN_HEIGHT), display_size.y - LayoutScale(LAYOUT_FOOTER_HEIGHT + 100.0f)));
+ 	const ImVec2 window_pos(0.0f, display_size.y - LayoutScale(LAYOUT_FOOTER_HEIGHT) - window_size.y);
+ 
+ 	if (BeginFullscreenWindow(window_pos, window_size, "pause_menu", ImVec4(0.0f, 0.0f, 0.0f, 0.0f), 0.0f,
+@@ -2103,7 +2105,7 @@ void FullscreenUI::DrawSaveStateSelector(bool is_loading)
+ 	}
+ 
+ 	const ImVec2 heading_size =
+-		ImVec2(io.DisplaySize.x, LayoutScale(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) +
++		ImVec2(io.DisplaySize.x, LayoutScaleMenu(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) +
+ 									 (LayoutScale(LAYOUT_MENU_BUTTON_Y_PADDING) * 2.0f) + LayoutScale(2.0f));
+ 
+ 	ImGui::PushStyleColor(ImGuiCol_ChildBg, ModAlpha(UIPrimaryColor, 0.9f));
+@@ -2138,13 +2140,15 @@ void FullscreenUI::DrawSaveStateSelector(bool is_loading)
+ 		const float title_spacing = LayoutScale(10.0f);
+ 		const float summary_spacing = LayoutScale(4.0f);
+ 		const float item_spacing = LayoutScale(20.0f);
+-		const float item_width_with_spacing = std::floor(LayoutScale(LAYOUT_SCREEN_WIDTH / 4.0f));
++		// Three in a row on small screens, so the date of a save fits.
++		const float items_per_row = (ImGuiFullscreen::g_menu_scale >= 1.5f) ? 3.0f : 4.0f;
++		const float item_width_with_spacing = std::floor(LayoutScale(LAYOUT_SCREEN_WIDTH / items_per_row));
+ 		const float item_width = item_width_with_spacing - item_spacing;
+ 		const float image_width = item_width - (style.FramePadding.x * 2.0f);
+ 		const float image_height = image_width / 1.33f;
+ 		const ImVec2 image_size(image_width, image_height);
+ 		const float item_height = (style.FramePadding.y * 2.0f) + image_height + title_spacing + g_large_font.second + summary_spacing +
+-								  g_medium_font.second;
++								  std::ceil(g_medium_font.second * 1.2f);
+ 		const ImVec2 item_size(item_width, item_height);
+ 		const u32 grid_count_x = std::floor(ImGui::GetWindowWidth() / item_width_with_spacing);
+ 		const float start_x =
+@@ -2171,11 +2175,11 @@ void FullscreenUI::DrawSaveStateSelector(bool is_loading)
+ 				ImGui::PushStyleColor(ImGuiCol_TitleBgActive, UIPrimaryColor);
+ 				ImGui::PushStyleColor(ImGuiCol_PopupBg, UIPopupBackgroundColor);
+ 
+-				const float width = LayoutScale(600.0f);
++				const float width = ImGuiFullscreen::LayoutScaleDialog(600.0f, 0.0f).x;
+ 				const float title_height =
+ 					g_large_font.second + ImGui::GetStyle().FramePadding.y * 2.0f + ImGui::GetStyle().WindowPadding.y * 2.0f;
+ 				const float height =
+-					title_height + LayoutScale(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY + (LAYOUT_MENU_BUTTON_Y_PADDING * 2.0f)) * 3.0f;
++					title_height + LayoutScaleMenu(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY + (LAYOUT_MENU_BUTTON_Y_PADDING * 2.0f)) * 3.0f;
+ 				ImGui::SetNextWindowSize(ImVec2(width, height));
+ 				ImGui::SetNextWindowPos(ImGui::GetIO().DisplaySize * 0.5f, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+ 				ImGui::OpenPopup(entry.title.c_str());
+@@ -2326,7 +2330,7 @@ void FullscreenUI::DrawSaveStateSelector(bool is_loading)
+ 				if (!entry.summary.empty())
+ 				{
+ 					const ImVec2 summary_pos(bb.Min.x, title_pos.y + g_large_font.second + summary_spacing);
+-					const ImRect summary_bb(summary_pos, ImVec2(bb.Max.x, summary_pos.y + g_medium_font.second));
++					const ImRect summary_bb(summary_pos, bb.Max);
+ 					ImGui::PushFont(g_medium_font.first, g_medium_font.second);
+ 					ImGuiFullscreen::RenderTextClippedWithShadow(
+ 						summary_bb.Min, summary_bb.Max, entry.summary.c_str(), nullptr, nullptr, ImVec2(0.0f, 0.0f), &summary_bb);
+@@ -2412,7 +2416,7 @@ bool FullscreenUI::OpenLoadStateSelectorForGameResume(const GameList::Entry* ent
+ 
+ void FullscreenUI::DrawResumeStateSelector()
+ {
+-	ImGui::SetNextWindowSize(LayoutScale(800.0f, 600.0f));
++	ImGui::SetNextWindowSize(ImGuiFullscreen::LayoutScaleDialog(800.0f, 600.0f));
+ 	ImGui::SetNextWindowPos(ImGui::GetIO().DisplaySize * 0.5f, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+ 	ImGui::OpenPopup(FSUI_CSTR("Load Resume State"));
+ 
+@@ -2653,7 +2657,7 @@ void FullscreenUI::DrawGameListWindow()
+ 
+ 	ImGuiIO& io = ImGui::GetIO();
+ 	const ImVec2 heading_size =
+-		ImVec2(io.DisplaySize.x, LayoutScale(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) +
++		ImVec2(io.DisplaySize.x, LayoutScaleMenu(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) +
+ 									 (LayoutScale(LAYOUT_MENU_BUTTON_Y_PADDING) * 2.0f) + LayoutScale(2.0f));
+ 
+ 	const float bg_alpha = VMManager::HasValidVM() ? 0.90f : 1.0f;
+@@ -3010,7 +3014,7 @@ void FullscreenUI::DrawGameGrid(const ImVec2& heading_size)
+ 	const float image_width = item_width - (style.FramePadding.x * 2.0f);
+ 	const float image_height = image_width * 1.33f;
+ 	const ImVec2 image_size(image_width, image_height);
+-	const float item_height = (style.FramePadding.y * 2.0f) + image_height + title_spacing + g_medium_font.second;
++	const float item_height = (style.FramePadding.y * 2.0f) + image_height + title_spacing + std::ceil(g_medium_font.second * 1.2f);
+ 	const ImVec2 item_size(item_width, item_height);
+ 	const u32 grid_count_x = std::floor(ImGui::GetWindowWidth() / item_width_with_spacing);
+ 	const float start_x =
+@@ -3378,7 +3382,7 @@ void FullscreenUI::DrawSetupWindow()
+ 
+ 	ImGuiIO& io = ImGui::GetIO();
+ 	const ImVec2 heading_size =
+-		ImVec2(io.DisplaySize.x, LayoutScale(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) +
++		ImVec2(io.DisplaySize.x, LayoutScaleMenu(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) +
+ 									 (LayoutScale(LAYOUT_MENU_BUTTON_Y_PADDING) * 2.0f) + LayoutScale(2.0f));
+ 
+ 	if (BeginFullscreenWindow(ImVec2(0.0f, 0.0f), heading_size, "setup_heading", UIPrimaryColor))
+@@ -3519,7 +3523,7 @@ void FullscreenUI::DrawGameListSettingsWindow()
+ {
+ 	ImGuiIO& io = ImGui::GetIO();
+ 	const ImVec2 heading_size =
+-		ImVec2(io.DisplaySize.x, LayoutScale(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) +
++		ImVec2(io.DisplaySize.x, LayoutScaleMenu(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) +
+ 									 (LayoutScale(LAYOUT_MENU_BUTTON_Y_PADDING) * 2.0f) + LayoutScale(2.0f));
+ 
+ 	const float bg_alpha = VMManager::HasValidVM() ? 0.90f : 1.0f;
+@@ -3768,7 +3772,7 @@ void FullscreenUI::OpenAboutWindow()
+ 
+ void FullscreenUI::DrawAboutWindow()
+ {
+-	ImGui::SetNextWindowSize(LayoutScale(1000.0f, 600.0f));
++	ImGui::SetNextWindowSize(ImGuiFullscreen::LayoutScaleDialog(1000.0f, 600.0f));
+ 	ImGui::SetNextWindowPos(ImGui::GetIO().DisplaySize * 0.5f, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+ 	ImGui::OpenPopup(FSUI_CSTR("About ARMSX2"));
+ 
+@@ -4001,7 +4005,7 @@ void FullscreenUI::DrawCoverDownloaderWindow()
+ 	if (!s_cover_downloader_open)
+ 		return;
+ 
+-	ImGui::SetNextWindowSize(LayoutScale(700.0f, 0.0f));
++	ImGui::SetNextWindowSize(ImGuiFullscreen::LayoutScaleDialog(700.0f, 0.0f));
+ 	ImGui::SetNextWindowPos(
+ 		(ImGui::GetIO().DisplaySize - LayoutScale(0.0f, ImGuiFullscreen::LAYOUT_FOOTER_HEIGHT)) * 0.5f,
+ 		ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+diff --git a/pcsx2/ImGui/FullscreenUI_Internal.h b/pcsx2/ImGui/FullscreenUI_Internal.h
+index a2c0fedc6e..fcd9648d1f 100644
+--- a/pcsx2/ImGui/FullscreenUI_Internal.h
++++ b/pcsx2/ImGui/FullscreenUI_Internal.h
+@@ -92,6 +92,7 @@ using ImGuiFullscreen::LAYOUT_MENU_BUTTON_Y_PADDING;
+ using ImGuiFullscreen::LAYOUT_SCREEN_HEIGHT;
+ using ImGuiFullscreen::LAYOUT_SCREEN_WIDTH;
+ using ImGuiFullscreen::LayoutScale;
++using ImGuiFullscreen::LayoutScaleMenu;
+ using ImGuiFullscreen::LoadSvgTexture;
+ using ImGuiFullscreen::LoadTexture;
+ using ImGuiFullscreen::MenuButton;
+diff --git a/pcsx2/ImGui/FullscreenUI_OnlinePatches.cpp b/pcsx2/ImGui/FullscreenUI_OnlinePatches.cpp
+index f6c4480cf3..3cbd72fc19 100644
+--- a/pcsx2/ImGui/FullscreenUI_OnlinePatches.cpp
++++ b/pcsx2/ImGui/FullscreenUI_OnlinePatches.cpp
+@@ -515,7 +515,7 @@ namespace
+ 		}
+ 		const float content_height = line_height + ((description_height > 0.0f) ? LayoutScale(4.0f) + description_height : 0.0f);
+ 		const float row_height = std::max((description_height > 0.0f) ? LAYOUT_MENU_BUTTON_HEIGHT : LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY,
+-			ImGuiFullscreen::LayoutUnscale(content_height));
++			ImGuiFullscreen::LayoutUnscale(content_height) / ImGuiFullscreen::g_menu_scale);
+ 
+ 		const std::string id = fmt::format("##online_patch_row_{}", index);
+ 		ImVec2 bb_min, bb_max;
+diff --git a/pcsx2/ImGui/FullscreenUI_Saves.cpp b/pcsx2/ImGui/FullscreenUI_Saves.cpp
+index f74ee30de5..bea5f2f707 100644
+--- a/pcsx2/ImGui/FullscreenUI_Saves.cpp
++++ b/pcsx2/ImGui/FullscreenUI_Saves.cpp
+@@ -429,7 +429,7 @@ void FullscreenUI::DrawMemcardBackupsWindow()
+ {
+ 	ImGuiIO& io = ImGui::GetIO();
+ 	const ImVec2 heading_size =
+-		ImVec2(io.DisplaySize.x, LayoutScale(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) + (LayoutScale(LAYOUT_MENU_BUTTON_Y_PADDING) * 2.0f) + LayoutScale(2.0f));
++		ImVec2(io.DisplaySize.x, LayoutScaleMenu(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) + (LayoutScale(LAYOUT_MENU_BUTTON_Y_PADDING) * 2.0f) + LayoutScale(2.0f));
+ 	const float bg_alpha = VMManager::HasValidVM() ? 0.90f : 1.0f;
+ 
+ 	if (BeginFullscreenWindow(ImVec2(0.0f, 0.0f), heading_size, "memcard_backups_nav", MulAlpha(UIPrimaryColor, bg_alpha)))
+diff --git a/pcsx2/ImGui/FullscreenUI_Settings.cpp b/pcsx2/ImGui/FullscreenUI_Settings.cpp
+index 033e0d9140..aec8e674d7 100644
+--- a/pcsx2/ImGui/FullscreenUI_Settings.cpp
++++ b/pcsx2/ImGui/FullscreenUI_Settings.cpp
+@@ -474,7 +474,7 @@ void FullscreenUI::DrawInputBindingWindow()
+ 	}
+ 
+ 	const char* title = FSUI_ICONSTR(ICON_FA_GAMEPAD, "Set Input Binding");
+-	ImGui::SetNextWindowSize(LayoutScale(500.0f, 0.0f));
++	ImGui::SetNextWindowSize(ImGuiFullscreen::LayoutScaleDialog(500.0f, 0.0f));
+ 	ImGui::SetNextWindowPos(ImGui::GetIO().DisplaySize * 0.5f, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+ 	ImGui::OpenPopup(title);
+ 
+@@ -596,7 +596,7 @@ void FullscreenUI::DrawIntRangeSetting(SettingsInterface* bsi, const char* title
+ 	if (MenuButtonWithValue(title, summary, value_text.c_str(), enabled, height, font, summary_font))
+ 		ImGui::OpenPopup(title);
+ 
+-	ImGui::SetNextWindowSize(LayoutScale(500.0f, 192.0f));
++	ImGui::SetNextWindowSize(ImGuiFullscreen::LayoutScaleDialog(500.0f, 192.0f));
+ 	ImGui::SetNextWindowPos(ImGui::GetIO().DisplaySize * 0.5f, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+ 
+ 	ImGui::PushFont(g_large_font.first, g_large_font.second);
+@@ -671,7 +671,7 @@ void FullscreenUI::DrawIntSpinBoxSetting(SettingsInterface* bsi, const char* tit
+ 		manual_input = false;
+ 	}
+ 
+-	ImGui::SetNextWindowSize(LayoutScale(500.0f, 192.0f));
++	ImGui::SetNextWindowSize(ImGuiFullscreen::LayoutScaleDialog(500.0f, 192.0f));
+ 	ImGui::SetNextWindowPos(ImGui::GetIO().DisplaySize * 0.5f, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+ 
+ 	ImGui::PushFont(g_large_font.first, g_large_font.second);
+@@ -725,7 +725,7 @@ void FullscreenUI::DrawIntSpinBoxSetting(SettingsInterface* bsi, const char* tit
+ 
+ 			// Align value text in middle.
+ 			ImGui::SetCursorPosY(
+-				button_pos.y + ((LayoutScale(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) + padding.y * 2.0f) - g_large_font.second) * 0.5f);
++				button_pos.y + ((LayoutScaleMenu(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) + padding.y * 2.0f) - g_large_font.second) * 0.5f);
+ 			ImGui::TextUnformatted(str_value);
+ 
+ 			s32 step = 0;
+@@ -757,7 +757,7 @@ void FullscreenUI::DrawIntSpinBoxSetting(SettingsInterface* bsi, const char* tit
+ 				dlg_value_changed = true;
+ 			}
+ 
+-			ImGui::SetCursorPosY(button_pos.y + (padding.y * 2.0f) + LayoutScale(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY + 10.0f));
++			ImGui::SetCursorPosY(button_pos.y + (padding.y * 2.0f) + LayoutScaleMenu(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY + 10.0f));
+ 		}
+ 
+ 		if (dlg_value_changed)
+@@ -797,7 +797,7 @@ void FullscreenUI::DrawFloatRangeSetting(SettingsInterface* bsi, const char* tit
+ 	if (MenuButtonWithValue(title, summary, value_text.c_str(), enabled, height, font, summary_font))
+ 		ImGui::OpenPopup(title);
+ 
+-	ImGui::SetNextWindowSize(LayoutScale(500.0f, 190.0f));
++	ImGui::SetNextWindowSize(ImGuiFullscreen::LayoutScaleDialog(500.0f, 190.0f));
+ 	ImGui::SetNextWindowPos(ImGui::GetIO().DisplaySize * 0.5f, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+ 
+ 	ImGui::PushFont(g_large_font.first, g_large_font.second);
+@@ -874,7 +874,7 @@ void FullscreenUI::DrawFloatSpinBoxSetting(SettingsInterface* bsi, const char* t
+ 		manual_input = false;
+ 	}
+ 
+-	ImGui::SetNextWindowSize(LayoutScale(500.0f, 192.0f));
++	ImGui::SetNextWindowSize(ImGuiFullscreen::LayoutScaleDialog(500.0f, 192.0f));
+ 	ImGui::SetNextWindowPos(ImGui::GetIO().DisplaySize * 0.5f, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+ 
+ 	ImGui::PushFont(g_large_font.first, g_large_font.second);
+@@ -933,7 +933,7 @@ void FullscreenUI::DrawFloatSpinBoxSetting(SettingsInterface* bsi, const char* t
+ 
+ 			// Align value text in middle.
+ 			ImGui::SetCursorPosY(
+-				button_pos.y + ((LayoutScale(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) + padding.y * 2.0f) - g_large_font.second) * 0.5f);
++				button_pos.y + ((LayoutScaleMenu(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) + padding.y * 2.0f) - g_large_font.second) * 0.5f);
+ 			ImGui::TextUnformatted(str_value);
+ 
+ 			float step = 0;
+@@ -965,7 +965,7 @@ void FullscreenUI::DrawFloatSpinBoxSetting(SettingsInterface* bsi, const char* t
+ 				dlg_value_changed = true;
+ 			}
+ 
+-			ImGui::SetCursorPosY(button_pos.y + (padding.y * 2.0f) + LayoutScale(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY + 10.0f));
++			ImGui::SetCursorPosY(button_pos.y + (padding.y * 2.0f) + LayoutScaleMenu(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY + 10.0f));
+ 		}
+ 
+ 		if (dlg_value_changed)
+@@ -1020,7 +1020,7 @@ void FullscreenUI::DrawIntRectSetting(SettingsInterface* bsi, const char* title,
+ 		manual_input = false;
+ 	}
+ 
+-	ImGui::SetNextWindowSize(LayoutScale(550.0f, 370.0f));
++	ImGui::SetNextWindowSize(ImGuiFullscreen::LayoutScaleDialog(550.0f, 370.0f));
+ 	ImGui::SetNextWindowPos(ImGui::GetIO().DisplaySize * 0.5f, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+ 
+ 	ImGui::PushFont(g_large_font.first, g_large_font.second);
+@@ -1078,7 +1078,7 @@ void FullscreenUI::DrawIntRectSetting(SettingsInterface* bsi, const char* title,
+ 
+ 			// Align value text in middle.
+ 			ImGui::SetCursorPosY(ImGui::GetCursorPosY() +
+-								 ((LayoutScale(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) + padding.y * 2.0f) - g_large_font.second) * 0.5f);
++								 ((LayoutScaleMenu(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) + padding.y * 2.0f) - g_large_font.second) * 0.5f);
+ 			ImGui::TextUnformatted(Host::TranslateToCString(TR_CONTEXT, labels[i]));
+ 			ImGui::SameLine(midpoint);
+ 			ImGui::SetNextItemWidth(end);
+@@ -1143,7 +1143,7 @@ void FullscreenUI::DrawIntRectSetting(SettingsInterface* bsi, const char* title,
+ 					dlg_value_changed = true;
+ 				}
+ 
+-				ImGui::SetCursorPosY(button_pos.y + (padding.y * 2.0f) + LayoutScale(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY + 10.0f));
++				ImGui::SetCursorPosY(button_pos.y + (padding.y * 2.0f) + LayoutScaleMenu(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY + 10.0f));
+ 			}
+ 
+ 			if (dlg_value_changed)
+@@ -1829,7 +1829,7 @@ void FullscreenUI::DrawSettingsWindow()
+ {
+ 	ImGuiIO& io = ImGui::GetIO();
+ 	const ImVec2 heading_size =
+-		ImVec2(io.DisplaySize.x, LayoutScale(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) +
++		ImVec2(io.DisplaySize.x, LayoutScaleMenu(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) +
+ 									 (LayoutScale(LAYOUT_MENU_BUTTON_Y_PADDING) * 2.0f) + LayoutScale(2.0f));
+ 
+ 	const bool using_custom_bg = !VMManager::HasValidVM() && s_custom_background_enabled && s_custom_background_texture;
+@@ -1967,7 +1967,8 @@ void FullscreenUI::DrawSettingsWindow()
+ 				SwitchToLanding();
+ 		}
+ 
+-		if (s_game_settings_entry)
++		// Small screens have no room for the game's name and the tabs.
++		if (s_game_settings_entry && ImGuiFullscreen::g_menu_scale == 1.0f)
+ 		{
+ 			NavTitle(SmallString::from_format(
+ 				"{} ({})", Host::TranslateToCString(TR_CONTEXT, titles[static_cast<u32>(pages[index])]), s_game_settings_entry->GetTitle(s_prefer_english_titles)));
+@@ -1977,9 +1978,15 @@ void FullscreenUI::DrawSettingsWindow()
+ 			NavTitle(Host::TranslateToCString(TR_CONTEXT, titles[static_cast<u32>(pages[index])]));
+ 		}
+ 
+-		RightAlignNavButtons(count, ITEM_WIDTH, LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY);
++		// Show the tabs around the current one when they do not all fit next to the title.
++		const ImGuiStyle& nav_style = ImGui::GetStyle();
++		const float tab_width = LayoutScaleMenu(ITEM_WIDTH) + nav_style.FramePadding.x * 2.0f + nav_style.FrameBorderSize + nav_style.ItemSpacing.x;
++		const float tab_space = ImGui::GetContentRegionAvail().x - nav_style.FramePadding.x * 2.0f;
++		const u32 num_tabs = std::clamp(static_cast<u32>(std::max(tab_space / tab_width, 1.0f)), 1u, count);
++		const u32 first_tab = std::min((index > num_tabs / 2) ? (index - num_tabs / 2) : 0u, count - num_tabs);
++		RightAlignNavButtons(num_tabs, ITEM_WIDTH, LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY);
+ 
+-		for (u32 i = 0; i < count; i++)
++		for (u32 i = first_tab; i < first_tab + num_tabs; i++)
+ 		{
+ 			if (NavButton(icons[i], i == index, true, ITEM_WIDTH, LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY))
+ 			{
+@@ -4653,7 +4660,7 @@ void FullscreenUI::DrawAchievementsLoginWindow()
+ 	if (s_achievements_login_open && !ImGui::IsPopupOpen("RetroAchievements"))
+ 		ImGui::OpenPopup("RetroAchievements");
+ 
+-	const float dialog_width = std::clamp(LayoutScale(420.0f), 300.0f, ImGui::GetIO().DisplaySize.x);
++	const float dialog_width = std::clamp(LayoutScaleMenu(420.0f), 300.0f, ImGui::GetIO().DisplaySize.x);
+ 	ImGui::SetNextWindowSizeConstraints(ImVec2(dialog_width, 0.0f), ImVec2(dialog_width, ImGui::GetIO().DisplaySize.y));
+ 	ImGui::SetNextWindowPos(ImGui::GetIO().DisplaySize * 0.5f, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+ 
+@@ -5596,7 +5603,7 @@ void FullscreenUI::DrawControllerSettingsPage()
+ 				FSUI_CSTR("Determines the pressure required to activate the macro."), section, deadzone_key.c_str(), 0.0f, 0.00f, 1.0f,
+ 				0.01f, 100.0f, "%.0f%%");
+ 
+-			ImGui::SetNextWindowSize(LayoutScale(500.0f, 180.0f));
++			ImGui::SetNextWindowSize(ImGuiFullscreen::LayoutScaleDialog(500.0f, 180.0f));
+ 			ImGui::SetNextWindowPos(ImGui::GetIO().DisplaySize * 0.5f, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+ 
+ 			ImGui::PushFont(g_large_font.first, g_large_font.second);
 diff --git a/pcsx2/ImGui/ImGuiFullscreen.cpp b/pcsx2/ImGui/ImGuiFullscreen.cpp
-index b3d4bcfa70..7f77e914bf 100644
+index ffd1571509..0428d1d1f4 100644
 --- a/pcsx2/ImGui/ImGuiFullscreen.cpp
 +++ b/pcsx2/ImGui/ImGuiFullscreen.cpp
-@@ -73,6 +73,10 @@ namespace ImGuiFullscreen
+@@ -73,6 +73,14 @@ namespace ImGuiFullscreen
  	float g_rcp_layout_scale = 1.0f;
  	float g_layout_padding_left = 0.0f;
  	float g_layout_padding_top = 0.0f;
@@ -581,18 +941,22 @@ index b3d4bcfa70..7f77e914bf 100644
 +	// narrower than 16:9: the horizontal fit shrinks the layout there, which
 +	// leaves the rows/titles comparatively small. 1.0 on 16:9 and wider.
 +	float g_vertical_scale = 1.0f;
++	// The above, plus an extra step on small screens (640 lines and less), where
++	// the text would otherwise be about ten pixels high.
++	float g_menu_scale = 1.0f;
++	static float s_horizontal_menu_item_width = 0.0f;
  
  	ImVec4 UIBackgroundColor;
  	ImVec4 UIBackgroundTextColor;
-@@ -646,6 +650,7 @@ bool ImGuiFullscreen::UpdateLayoutScale()
+@@ -647,6 +655,7 @@ bool ImGuiFullscreen::UpdateLayoutScale()
  	const float screen_height = std::max(io.DisplaySize.y, 1.0f);
  	const float screen_ratio = screen_width / screen_height;
  	const float old_scale = g_layout_scale;
-+	const float old_vertical_scale = g_vertical_scale;
++	const float old_menu_scale = g_menu_scale;
  
  	if (screen_ratio > LAYOUT_RATIO)
  	{
-@@ -662,16 +667,26 @@ bool ImGuiFullscreen::UpdateLayoutScale()
+@@ -663,16 +672,33 @@ bool ImGuiFullscreen::UpdateLayoutScale()
  		g_layout_padding_left = 0.0f;
  	}
  
@@ -600,11 +964,18 @@ index b3d4bcfa70..7f77e914bf 100644
 +	// relatively smaller vertically. Compensate menu rows, fonts and headings
 +	// from the available height, so panels like 4:3 handhelds stay readable.
 +	g_vertical_scale = std::clamp((screen_height / LAYOUT_SCREEN_HEIGHT) / g_layout_scale, 1.0f, 1.6f);
++	g_menu_scale = g_vertical_scale * std::clamp(640.0f / screen_height, 1.0f, 1.3f);
 +
  	g_rcp_layout_scale = 1.0f / g_layout_scale;
  
 -	return g_layout_scale != old_scale;
-+	return (g_layout_scale != old_scale) || (g_vertical_scale != old_vertical_scale);
++	return (g_layout_scale != old_scale) || (g_menu_scale != old_menu_scale);
++}
++
++ImVec2 ImGuiFullscreen::LayoutScaleDialog(float x, float y)
++{
++	const ImVec2 limit(ImGui::GetIO().DisplaySize * 0.95f);
++	return ImMin(LayoutScaleMenu(x, y), limit);
 +}
 +
 +float ImGuiFullscreen::GetVerticalScale()
@@ -617,26 +988,220 @@ index b3d4bcfa70..7f77e914bf 100644
  	g_standard_font.second = ImGuiManager::GetFontSizeStandard();
 -	g_medium_font.second = ImGuiFullscreen::LayoutScale(ImGuiFullscreen::LAYOUT_MEDIUM_FONT_SIZE);
 -	g_large_font.second = ImGuiFullscreen::LayoutScale(ImGuiFullscreen::LAYOUT_LARGE_FONT_SIZE);
-+	g_medium_font.second = ImGuiFullscreen::LayoutScale(ImGuiFullscreen::LAYOUT_MEDIUM_FONT_SIZE * g_vertical_scale);
-+	g_large_font.second = ImGuiFullscreen::LayoutScale(ImGuiFullscreen::LAYOUT_LARGE_FONT_SIZE * g_vertical_scale);
++	g_medium_font.second = ImGuiFullscreen::LayoutScale(ImGuiFullscreen::LAYOUT_MEDIUM_FONT_SIZE * g_menu_scale);
++	g_large_font.second = ImGuiFullscreen::LayoutScale(ImGuiFullscreen::LAYOUT_LARGE_FONT_SIZE * g_menu_scale);
  }
  
  ImRect ImGuiFullscreen::CenterImage(const ImVec2& fit_size, const ImVec2& image_size, bool fill)
-@@ -1241,7 +1256,8 @@ void ImGuiFullscreen::GetMenuButtonFrameBounds(float height, ImVec2* pos, ImVec2
+@@ -1093,8 +1119,14 @@ void ImGuiFullscreen::DrawFullscreenFooter()
+ 	ImDrawList* dl = ImGui::GetForegroundDrawList();
+ 	dl->AddRectFilled(ImVec2(0.0f, io.DisplaySize.y - height), io.DisplaySize, ImGui::GetColorU32(UIPrimaryColor), 0.0f);
+ 
+-	const std::pair<ImFont*, float> font = g_medium_font;
+-	const float max_width = io.DisplaySize.x - padding * 2.0f;
++	std::pair<ImFont*, float> font = g_medium_font;
++	const float max_width = io.DisplaySize.x - padding * 4.0f;
++
++	// Pages with many hints: rather a bit smaller than cut off.
++	const float full_width = font.first->CalcTextSizeA(font.second, FLT_MAX, 0.0f, s_fullscreen_footer_text.c_str(),
++		s_fullscreen_footer_text.end_ptr()).x;
++	if (full_width > max_width)
++		font.second = std::floor(font.second * max_width / full_width);
+ 
+ 	float prev_opacity = 0.0f;
+ 	if (!s_last_fullscreen_footer_text.empty() && s_fullscreen_footer_text != s_last_fullscreen_footer_text)
+@@ -1168,7 +1200,7 @@ void ImGuiFullscreen::BeginMenuButtons(u32 num_items, float y_align, float x_pad
+ 
+ 	if (y_align != 0.0f)
+ 	{
+-		const float real_item_height = LayoutScale(item_height) + (LayoutScale(y_padding) * 2.0f);
++		const float real_item_height = LayoutScaleMenu(item_height) + (LayoutScale(y_padding) * 2.0f);
+ 		const float total_size = (static_cast<float>(num_items) * real_item_height) + (LayoutScale(y_padding) * 2.0f);
+ 		const float window_height = ImGui::GetWindowHeight();
+ 		if (window_height > total_size)
+@@ -1242,7 +1274,8 @@ void ImGuiFullscreen::GetMenuButtonFrameBounds(float height, ImVec2* pos, ImVec2
  {
  	ImGuiWindow* window = ImGui::GetCurrentWindow();
  	*pos = window->DC.CursorPos;
 -	*size = ImVec2(ImGui::GetContentRegionAvail().x, LayoutScale(height) + ImGui::GetStyle().FramePadding.y * 2.0f);
 +	*size = ImVec2(ImGui::GetContentRegionAvail().x,
-+		LayoutScale(height * g_vertical_scale) + ImGui::GetStyle().FramePadding.y * 2.0f);
++		LayoutScaleMenu(height) + ImGui::GetStyle().FramePadding.y * 2.0f);
  }
  
  void ImGuiFullscreen::DrawMenuButtonFrame(const ImVec2& p_min, const ImVec2& p_max, ImU32 fill_col,
+@@ -1497,7 +1530,7 @@ bool ImGuiFullscreen::MenuButton(const char* title, const char* summary, bool en
+ 			const float wrapped_summary_height =
+ 				summary_font.first->CalcTextSizeA(summary_font.second, FLT_MAX, avail_summary_width, summary).y;
+ 			const float content_height_px = GetLineHeight(font) + LayoutScale(4.0f) + wrapped_summary_height;
+-			dynamic_height = std::max(height, LayoutUnscale(content_height_px));
++			dynamic_height = std::max(height, LayoutUnscale(content_height_px) / g_menu_scale);
+ 		}
+ 	}
+ 
+@@ -1714,7 +1747,7 @@ bool ImGuiFullscreen::ToggleButton(
+ 			const float wrapped_summary_height =
+ 				summary_font.first->CalcTextSizeA(summary_font.second, FLT_MAX, avail_summary_width, summary).y;
+ 			const float content_height_px = GetLineHeight(font) + LayoutScale(4.0f) + wrapped_summary_height;
+-			dynamic_height = std::max(height, LayoutUnscale(content_height_px));
++			dynamic_height = std::max(height, LayoutUnscale(content_height_px) / g_menu_scale);
+ 		}
+ 	}
+ 
+@@ -1809,7 +1842,7 @@ bool ImGuiFullscreen::ThreeWayToggleButton(
+ 			const float wrapped_summary_height =
+ 				summary_font.first->CalcTextSizeA(summary_font.second, FLT_MAX, avail_summary_width, summary).y;
+ 			const float content_height_px = GetLineHeight(font) + LayoutScale(4.0f) + wrapped_summary_height;
+-			dynamic_height = std::max(height, LayoutUnscale(content_height_px));
++			dynamic_height = std::max(height, LayoutUnscale(content_height_px) / g_menu_scale);
+ 		}
+ 	}
+ 
+@@ -1895,7 +1928,8 @@ bool ImGuiFullscreen::ThreeWayToggleButton(
+ bool ImGuiFullscreen::MenuButtonWithValue(
+ 	const char* title, const char* summary, const char* value, bool enabled, float height, std::pair<ImFont*, float> font, std::pair<ImFont*, float> summary_font)
+ {
+-	const ImVec2 value_size(ImGui::CalcTextSize(value));
++	// Measured in the font it is drawn in, plus a gap to the text on the left.
++	const ImVec2 value_size(font.first->CalcTextSizeA(font.second, FLT_MAX, 0.0f, value) + ImVec2(LayoutScale(8.0f), 0.0f));
+ 	float dynamic_height = height;
+ 	float avail_summary_width = 0.0f;
+ 	const float frame_width = ImGui::GetContentRegionAvail().x;
+@@ -1907,7 +1941,7 @@ bool ImGuiFullscreen::MenuButtonWithValue(
+ 			const float wrapped_summary_height =
+ 				summary_font.first->CalcTextSizeA(summary_font.second, FLT_MAX, avail_summary_width, summary).y;
+ 			const float content_height_px = GetLineHeight(font) + LayoutScale(4.0f) + wrapped_summary_height;
+-			dynamic_height = std::max(height, LayoutUnscale(content_height_px));
++			dynamic_height = std::max(height, LayoutUnscale(content_height_px) / g_menu_scale);
+ 		}
+ 	}
+ 
+@@ -2020,7 +2054,7 @@ void ImGuiFullscreen::NavTitle(const char* title, float height /*= LAYOUT_MENU_B
+ 	const ImVec2 text_size(font.first->CalcTextSizeA(font.second, std::numeric_limits<float>::max(), 0.0f, title));
+ 	const ImVec2 pos(window->DC.CursorPos);
+ 	const ImGuiStyle& style = ImGui::GetStyle();
+-	const ImVec2 size = ImVec2(text_size.x, LayoutScale(height) + style.FramePadding.y * 2.0f);
++	const ImVec2 size = ImVec2(text_size.x, LayoutScaleMenu(height) + style.FramePadding.y * 2.0f);
+ 
+ 	ImGui::ItemSize(ImVec2(size.x + style.FrameBorderSize + style.ItemSpacing.x, size.y + style.FrameBorderSize + style.ItemSpacing.y));
+ 	ImGui::SameLine();
+@@ -2043,7 +2077,7 @@ void ImGuiFullscreen::RightAlignNavButtons(u32 num_items /*= 0*/, float item_wid
+ 	ImGuiWindow* window = ImGui::GetCurrentWindow();
+ 	const ImGuiStyle& style = ImGui::GetStyle();
+ 
+-	const float total_item_width = style.FramePadding.x * 2.0f + style.FrameBorderSize + style.ItemSpacing.x + LayoutScale(item_width);
++	const float total_item_width = style.FramePadding.x * 2.0f + style.FrameBorderSize + style.ItemSpacing.x + LayoutScaleMenu(item_width);
+ 	const float margin = total_item_width * static_cast<float>(num_items);
+ 	ImGui::SetCursorPosX(window->InnerClipRect.Max.x - margin - style.FramePadding.x);
+ }
+@@ -2060,8 +2094,8 @@ bool ImGuiFullscreen::NavButton(const char* title, bool is_active, bool enabled
+ 	const ImVec2 text_size(font.first->CalcTextSizeA(font.second, std::numeric_limits<float>::max(), 0.0f, title));
+ 	const ImVec2 pos(window->DC.CursorPos);
+ 	const ImGuiStyle& style = ImGui::GetStyle();
+-	const ImVec2 size = ImVec2(((width < 0.0f) ? text_size.x : LayoutScale(width)) + style.FramePadding.x * 2.0f,
+-		LayoutScale(height) + style.FramePadding.y * 2.0f);
++	const ImVec2 size = ImVec2(((width < 0.0f) ? text_size.x : LayoutScaleMenu(width)) + style.FramePadding.x * 2.0f,
++		LayoutScaleMenu(height) + style.FramePadding.y * 2.0f);
+ 
+ 	ImGui::ItemSize(ImVec2(size.x + style.FrameBorderSize + style.ItemSpacing.x, size.y + style.FrameBorderSize + style.ItemSpacing.y));
+ 	ImGui::SameLine();
+@@ -2207,10 +2241,12 @@ bool ImGuiFullscreen::BeginHorizontalMenu(const char* name, const ImVec2& positi
+ 	s_menu_button_index = 0;
+ 
+ 	const float item_padding = LayoutScale(LAYOUT_HORIZONTAL_MENU_PADDING);
+-	const float item_width = LayoutScale(LAYOUT_HORIZONTAL_MENU_ITEM_WIDTH);
+ 	const float item_spacing = LayoutScale(30.0f);
++	const float item_width = std::min(LayoutScaleMenu(LAYOUT_HORIZONTAL_MENU_ITEM_WIDTH),
++		(size.x - item_spacing) / static_cast<float>(num_items) - item_spacing);
++	s_horizontal_menu_item_width = item_width;
+ 	const float menu_width = static_cast<float>(num_items) * (item_width + item_spacing) - item_spacing;
+-	const float menu_height = LayoutScale(LAYOUT_HORIZONTAL_MENU_HEIGHT);
++	const float menu_height = LayoutScaleMenu(LAYOUT_HORIZONTAL_MENU_HEIGHT);
+ 
+ 	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(item_padding, item_padding));
+ 	ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, LayoutScale(LAYOUT_FRAME_ROUNDING));
+@@ -2239,7 +2275,7 @@ bool ImGuiFullscreen::HorizontalMenuItem(GSTexture* icon, const ImVec2& icon_uv0
+ 		return false;
+ 
+ 	const ImVec2 pos = window->DC.CursorPos;
+-	const ImVec2 size = LayoutScale(LAYOUT_HORIZONTAL_MENU_ITEM_WIDTH, LAYOUT_HORIZONTAL_MENU_HEIGHT);
++	const ImVec2 size(s_horizontal_menu_item_width, LayoutScaleMenu(LAYOUT_HORIZONTAL_MENU_HEIGHT));
+ 	ImRect bb = ImRect(pos, pos + size);
+ 
+ 	const ImGuiID id = window->GetID(title);
+@@ -2281,7 +2317,7 @@ bool ImGuiFullscreen::HorizontalMenuItem(GSTexture* icon, const ImVec2& icon_uv0
+ 	AddTextWithShadow(dl, title_font, title_pos, ImGui::GetColorU32(ImGuiCol_Text), title, nullptr, 0.0f);
+ 
+ 	const std::pair<ImFont*, float> desc_font = g_medium_font;
+-	const ImVec2 desc_size = desc_font.first->CalcTextSizeA(desc_font.second, avail_width, avail_width, description);
++	const ImVec2 desc_size = desc_font.first->CalcTextSizeA(desc_font.second, FLT_MAX, avail_width, description);
+ 	const ImVec2 desc_pos = ImVec2(bb.Min.x + (avail_width - desc_size.x) * 0.5f, title_pos.y + title_size.y + LayoutScale(10.0f));
+ 	const ImVec4 desc_bb = ImVec4(desc_pos.x, desc_pos.y, desc_pos.x + desc_size.x, desc_pos.y + desc_size.y);
+ 
+@@ -2436,7 +2472,7 @@ void ImGuiFullscreen::DrawFileSelector()
+ 	if (!s_file_selector_open)
+ 		return;
+ 
+-	ImGui::SetNextWindowSize(LayoutScale(1000.0f, 680.0f));
++	ImGui::SetNextWindowSize(LayoutScaleDialog(1000.0f, 680.0f));
+ 	ImGui::SetNextWindowPos((ImGui::GetIO().DisplaySize - LayoutScale(0.0f, LAYOUT_FOOTER_HEIGHT)) * 0.5f,
+ 		ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+ 	ImGui::OpenPopup(s_file_selector_title.c_str());
+@@ -2579,9 +2615,10 @@ void ImGuiFullscreen::DrawChoiceDialog()
+ 	ImGui::PushStyleColor(ImGuiCol_TitleBgActive, UIPrimaryColor);
+ 	ImGui::PushStyleColor(ImGuiCol_PopupBg, UIPopupBackgroundColor);
+ 
+-	const float width = LayoutScale(600.0f);
++	const ImVec2 max_size = LayoutScaleDialog(600.0f, 480.0f);
++	const float width = max_size.x;
+ 	const float title_height = g_large_font.second + ImGui::GetStyle().FramePadding.y * 2.0f + ImGui::GetStyle().WindowPadding.y * 2.0f;
+-	const float height = std::min(LayoutScale(480.0f), title_height + (LayoutScale(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) +
++	const float height = std::min(max_size.y, title_height + (LayoutScaleMenu(LAYOUT_MENU_BUTTON_HEIGHT_NO_SUMMARY) +
+ 																		  LayoutScale(LAYOUT_MENU_BUTTON_Y_PADDING) * 2.0f) *
+ 																		  static_cast<float>(s_choice_dialog_options.size()));
+ 	ImGui::SetNextWindowSize(ImVec2(width, height));
+@@ -2852,7 +2889,7 @@ void ImGuiFullscreen::DrawMessageDialog()
+ 
+ 	const char* win_id = s_message_dialog_title.empty() ? "##messagedialog" : s_message_dialog_title.c_str();
+ 
+-	ImGui::SetNextWindowSize(LayoutScale(700.0f, 0.0f));
++	ImGui::SetNextWindowSize(LayoutScaleDialog(700.0f, 0.0f));
+ 	ImGui::SetNextWindowPos((ImGui::GetIO().DisplaySize - LayoutScale(0.0f, LAYOUT_FOOTER_HEIGHT)) * 0.5f,
+ 		ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+ 	ImGui::OpenPopup(win_id);
+@@ -3026,7 +3063,7 @@ void ImGuiFullscreen::DrawProgressDialogs(ImVec2& position, float spacing)
+ 	for (const ProgressDialogData& data : s_progress_dialogs)
+ 	{
+ 		const std::string popup_id = fmt::format("##progress_dialog_{}", data.id);
+-		ImGui::SetNextWindowSize(LayoutScale(600.0f, 0.0f));
++		ImGui::SetNextWindowSize(LayoutScaleDialog(600.0f, 0.0f));
+ 		ImGui::SetNextWindowPos((ImGui::GetIO().DisplaySize - LayoutScale(0.0f, LAYOUT_FOOTER_HEIGHT)) * 0.5f,
+ 			ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+ 		ImGui::OpenPopup(popup_id.c_str());
 diff --git a/pcsx2/ImGui/ImGuiFullscreen.h b/pcsx2/ImGui/ImGuiFullscreen.h
-index 6ee09af8ff..eeb16a2767 100644
+index 22f330886c..fc7564abf2 100644
 --- a/pcsx2/ImGui/ImGuiFullscreen.h
 +++ b/pcsx2/ImGui/ImGuiFullscreen.h
-@@ -103,6 +103,9 @@ namespace ImGuiFullscreen
+@@ -51,6 +51,7 @@ namespace ImGuiFullscreen
+ 
+ 	extern float g_layout_scale;
+ 	extern float g_rcp_layout_scale;
++	extern float g_menu_scale;
+ 	extern float g_layout_padding_left;
+ 	extern float g_layout_padding_top;
+ 
+@@ -79,6 +80,11 @@ namespace ImGuiFullscreen
+ 	/// Matches the result returned by CalcTextSizeA for one line of text.
+ 	static __fi float GetLineHeight(std::pair<ImFont*, float> font) { return ImCeil(font.second * font.first->LineHeight); }
+ 
++	/// Layout units for things that hold menu text (rows, title bars, tabs), which grow with it.
++	static __fi float LayoutScaleMenu(float v) { return LayoutScale(v * g_menu_scale); }
++	static __fi ImVec2 LayoutScaleMenu(float x, float y) { return LayoutScale(x * g_menu_scale, y * g_menu_scale); }
++	/// Size of a pop-up: grows with the menu text, but stays inside the screen.
++	ImVec2 LayoutScaleDialog(float x, float y);
+ 	static __fi float LayoutUnscale(float v) { return ImCeil(g_rcp_layout_scale * v); }
+ 	static __fi ImVec2 LayoutUnscale(const ImVec2& v) { return ImVec2(ImCeil(v.x * g_rcp_layout_scale), ImCeil(v.y * g_rcp_layout_scale)); }
+ 	static __fi ImVec2 LayoutUnscale(float x, float y) { return ImVec2(ImCeil(x * g_rcp_layout_scale), ImCeil(y * g_rcp_layout_scale)); }
+@@ -104,6 +110,9 @@ namespace ImGuiFullscreen
  	bool UpdateLayoutScale();
  	void UpdateFontScale();
  
@@ -647,10 +1212,10 @@ index 6ee09af8ff..eeb16a2767 100644
  	void Shutdown(bool clear_state);
  
 diff --git a/pcsx2/ImGui/ImGuiManager.cpp b/pcsx2/ImGui/ImGuiManager.cpp
-index d1654a4904..e0f937ef91 100644
+index 307b00e8f0..59ecd2e69e 100644
 --- a/pcsx2/ImGui/ImGuiManager.cpp
 +++ b/pcsx2/ImGui/ImGuiManager.cpp
-@@ -1220,7 +1220,7 @@ ImFont* ImGuiManager::GetOSDFont()
+@@ -1288,7 +1288,7 @@ ImFont* ImGuiManager::GetOSDFont()
  
  float ImGuiManager::GetFontSizeStandard()
  {
