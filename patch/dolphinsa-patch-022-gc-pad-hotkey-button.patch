@@ -1,0 +1,18 @@
+GameCube controller: the hotkey button (Select) only exists in patch 008. Don't pass it, or the
+button pressed together with it for the menu, on to the game.
+
+diff --git a/Source/Core/Core/HW/SI/SI_DeviceGCController.cpp b/Source/Core/Core/HW/SI/SI_DeviceGCController.cpp
+index 1f7a7b631b..d542f5218b 100644
+--- a/Source/Core/Core/HW/SI/SI_DeviceGCController.cpp
++++ b/Source/Core/Core/HW/SI/SI_DeviceGCController.cpp
+@@ -147,6 +147,10 @@ GCPadStatus CSIDevice_GCController::GetPadStatus()
+   if (!NetPlay::IsNetPlayRunning())
+   {
+     pad_status = Pad::GetStatus(m_device_number);
++    // The hotkey button is not a game button (its bit is PAD_GET_ORIGIN to the code below), and
++    // X together with it opens the settings menu.
++    if (pad_status.button & PAD_BUTTON_HOTKEY)
++      pad_status.button &= ~(PAD_BUTTON_HOTKEY | PAD_BUTTON_X);
+   }
+ 
+   HandleMoviePadStatus(m_system.GetMovie(), m_device_number, &pad_status);
