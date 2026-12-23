@@ -255,6 +255,7 @@ SettingsVersion = 1
 IopThreadLagMigrated = true
 ThreadChoicesMigrated = true
 StartBigPictureMode = true
+FullscreenUIGlyphStyle = nintendo
 
 
 [Filenames]

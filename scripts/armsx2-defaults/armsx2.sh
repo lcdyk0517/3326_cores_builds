@@ -38,7 +38,8 @@ for d in /roms/bios /roms/ps2/bios /roms2/bios "$DATA/.config/ARMSX2/bios" /home
 done
 
 # Key settings: Renderer 14 (Vulkan). Auto (-1) is what makes it exit before the
-# GS comes up, i.e. the "flash quit". OpenPauseMenu/QuitApplication are written
+# GS comes up, i.e. the "flash quit". OpenPauseMenu (FN, or Select+X) and
+# QuitApplication (Start+Select) are written
 # here because ARMSX2 restores its keyboard defaults on exit.
 TEMPLATE=/opt/armsx2/PCSX2.ini.template
 if [ ! -f "$INI" ] || ! grep -q '^SettingsVersion' "$INI" 2>/dev/null; then
@@ -90,13 +91,16 @@ repair_ini() {
   put_ini EmuCore/GS Renderer 14
   [ -n "$BIOS_DIR" ] && sed -i "s|^Bios = .*|Bios = $BIOS_DIR|" "$INI"
   apply_performance
+  # Button names in the menus as printed on the console: B below, A on the right.
+  grep -q '^FullscreenUIGlyphStyle' "$INI" || put_ini UI FullscreenUIGlyphStyle nintendo
   sed -i -E '/^(OpenPauseMenu|QuitApplication)[[:space:]]*=/d' "$INI"
   if grep -q '^\[Hotkeys\]' "$INI"; then
-    awk -v a="OpenPauseMenu = SDL-0/Back & SDL-0/FaceWest" \
-        -v b="QuitApplication = SDL-0/Start & SDL-0/Back" \
-        '{ print } /^\[Hotkeys\]/{ print a; print b }' "$INI" > "$INI.tmp" && mv "$INI.tmp" "$INI"
+    awk -v a="OpenPauseMenu = SDL-0/Guide" \
+        -v b="OpenPauseMenu = SDL-0/Back & SDL-0/FaceNorth" \
+        -v c="QuitApplication = SDL-0/Start & SDL-0/Back" \
+        '{ print } /^\[Hotkeys\]/{ print a; print b; print c }' "$INI" > "$INI.tmp" && mv "$INI.tmp" "$INI"
   else
-    printf '\n[Hotkeys]\nOpenPauseMenu = SDL-0/Back & SDL-0/FaceWest\nQuitApplication = SDL-0/Start & SDL-0/Back\n' >> "$INI"
+    printf '\n[Hotkeys]\nOpenPauseMenu = SDL-0/Guide\nOpenPauseMenu = SDL-0/Back & SDL-0/FaceNorth\nQuitApplication = SDL-0/Start & SDL-0/Back\n' >> "$INI"
   fi
 }
 
@@ -122,7 +126,9 @@ export VK_ICD_FILENAMES=/opt/malisx2/malisx2.json
 # malisx2 presents by itself. The Vulkan WSI layer brings no speed here and cannot
 # create a swapchain on 4.4, which has no DMA-BUF heap.
 export DISABLE_WSI_LAYER=1
-export SDL_GAMECONTROLLERCONFIG="190000004b4800000011000000010000,GO-Super Gamepad,x:b2,a:b1,b:b0,y:b3,back:b12,start:b13,dpleft:b10,dpdown:b9,dpright:b11,dpup:b8,leftshoulder:b4,lefttrigger:b6,rightshoulder:b5,righttrigger:b7,leftstick:b14,rightstick:b15,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,"
+# By position, as on a PS2 pad: B is Cross, A is Circle, X is Triangle, Y is
+# Square. FN is the guide button.
+export SDL_GAMECONTROLLERCONFIG="190000004b4800000011000000010000,GO-Super Gamepad,x:b3,a:b0,b:b1,y:b2,back:b12,start:b13,dpleft:b10,dpdown:b9,dpright:b11,dpup:b8,leftshoulder:b4,lefttrigger:b6,rightshoulder:b5,righttrigger:b7,leftstick:b14,rightstick:b15,guide:b16,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,"
 
 # Follow the ES language, as kodi.sh does: zh-CN switches ARMSX2's UI too.
 if grep -q '<string name="Language" value="zh-CN" />' \
