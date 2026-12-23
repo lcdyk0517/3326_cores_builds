@@ -52,10 +52,10 @@ index 773b7c9043..4ef444a8e3 100644
  		unittest/TestVertexJit.h
  		unittest/TestVFS.cpp
 diff --git a/Common/Arm64Emitter.cpp b/Common/Arm64Emitter.cpp
-index 307965cacf..5b0386f9ac 100644
+index 1ecb5efb9e..2b9e11bd70 100644
 --- a/Common/Arm64Emitter.cpp
 +++ b/Common/Arm64Emitter.cpp
-@@ -3266,6 +3266,26 @@ void ARM64FloatEmitter::UMULL2(u8 src_size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg R
+@@ -3393,6 +3393,26 @@ void ARM64FloatEmitter::UMULL2(u8 src_size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg R
  {
  	Write32(EncodeUMULLByElement(true, src_size, Rd, Rn, Rm, index));
  }
@@ -83,10 +83,10 @@ index 307965cacf..5b0386f9ac 100644
  {
  	_assert_msg_(size < 64 && (size < 32 || IsQuad(Rn)), "%s: bad size", __FUNCTION__);
 diff --git a/Common/Arm64Emitter.h b/Common/Arm64Emitter.h
-index b5d0f644a0..06b1e4e88f 100644
+index f7772b3e88..7994d5acc4 100644
 --- a/Common/Arm64Emitter.h
 +++ b/Common/Arm64Emitter.h
-@@ -915,6 +915,10 @@ class ARM64FloatEmitter
+@@ -987,6 +987,10 @@ public:
  	// By element: the low (or for UMULL2, high) 32-bit lanes of Rn times lane index of Rm.
  	void UMULL(u8 src_size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm, u8 index);
  	void UMULL2(u8 src_size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm, u8 index);
@@ -98,10 +98,10 @@ index b5d0f644a0..06b1e4e88f 100644
  	void ADDV(u8 size, ARM64Reg Rd, ARM64Reg Rn);
  	void SMIN(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm);
 diff --git a/Common/GPU/Vulkan/VulkanContext.cpp b/Common/GPU/Vulkan/VulkanContext.cpp
-index 2b4cee77c6..f74939cc4c 100644
+index 4aa15e526e..217a731f3b 100644
 --- a/Common/GPU/Vulkan/VulkanContext.cpp
 +++ b/Common/GPU/Vulkan/VulkanContext.cpp
-@@ -11,6 +11,11 @@
+@@ -13,6 +13,11 @@
  #include "Common/GPU/Shader.h"
  #include "Common/GPU/MiscTypes.h"
  #include "Common/GPU/Vulkan/VulkanContext.h"
@@ -113,7 +113,7 @@ index 2b4cee77c6..f74939cc4c 100644
  #include "Common/GPU/Vulkan/VulkanDebug.h"
  #include "Common/GPU/Vulkan/FixedSPIRVCache.h"
  #include "Common/StringUtils.h"
-@@ -111,6 +116,21 @@ const char *WindowSystemToString(WindowSystem winsys) {
+@@ -113,6 +118,21 @@ const char *WindowSystemToString(WindowSystem winsys) {
  	}
  }
  
@@ -135,7 +135,7 @@ index 2b4cee77c6..f74939cc4c 100644
  VulkanContext::VulkanContext() {
  	// Do nothing here.
  }
-@@ -1171,6 +1191,16 @@ VkResult VulkanContext::CreateSurface(WindowSystem winsys, void *data1, void *da
+@@ -1173,6 +1193,16 @@ VkResult VulkanContext::CreateSurface(WindowSystem winsys, void *data1, void *da
  		break;
  	}
  #endif
@@ -152,7 +152,7 @@ index 2b4cee77c6..f74939cc4c 100644
  #if defined(VK_USE_PLATFORM_DISPLAY_KHR)
  	case WINDOWSYSTEM_DISPLAY:
  	{
-@@ -1207,6 +1237,7 @@ VkResult VulkanContext::CreateSurface(WindowSystem winsys, void *data1, void *da
+@@ -1209,6 +1239,7 @@ VkResult VulkanContext::CreateSurface(WindowSystem winsys, void *data1, void *da
  		// This is the chosen physical_device, it has been chosen elsewhere.
  		VkPhysicalDevice phys_device = physical_devices_[physical_device_];
  		VkDisplayModeKHR display_mode = VK_NULL_HANDLE;
@@ -160,7 +160,7 @@ index 2b4cee77c6..f74939cc4c 100644
  		VkDisplayPlaneAlphaFlagBitsKHR alpha_mode = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR;
  		uint32_t plane = UINT32_MAX;
  
-@@ -1243,49 +1274,93 @@ VkResult VulkanContext::CreateSurface(WindowSystem winsys, void *data1, void *da
+@@ -1245,49 +1276,93 @@ VkResult VulkanContext::CreateSurface(WindowSystem winsys, void *data1, void *da
  		plane_props = new VkDisplayPlanePropertiesKHR[plane_count];
  		vkGetPhysicalDeviceDisplayPlanePropertiesKHR(phys_device, &plane_count, plane_props);
  
@@ -280,7 +280,7 @@ index 2b4cee77c6..f74939cc4c 100644
  		for (i = 0; i < plane_count; i++) {
  			uint32_t supported_displays_count = 0;
  			VkDisplayKHR* supported_displays;
-@@ -1295,6 +1370,7 @@ VkResult VulkanContext::CreateSurface(WindowSystem winsys, void *data1, void *da
+@@ -1297,6 +1372,7 @@ VkResult VulkanContext::CreateSurface(WindowSystem winsys, void *data1, void *da
  			vkGetDisplayPlaneSupportedDisplaysKHR(phys_device, i, &supported_displays_count, NULL);
  			if (supported_displays_count == 0) {
  				/* This plane doesn't support any displays. Continue to the next plane. */
@@ -288,7 +288,7 @@ index 2b4cee77c6..f74939cc4c 100644
  				continue;
  			}
  
-@@ -1306,7 +1382,7 @@ VkResult VulkanContext::CreateSurface(WindowSystem winsys, void *data1, void *da
+@@ -1308,7 +1384,7 @@ VkResult VulkanContext::CreateSurface(WindowSystem winsys, void *data1, void *da
  			/* The plane must be bound to the chosen display, or not in use.
  			   If none of these is true, iterate to another plane. */
  			if ( !( (plane_props[i].currentDisplay == myDisplay) ||
@@ -297,7 +297,7 @@ index 2b4cee77c6..f74939cc4c 100644
  				continue;
  
  			/* Iterate the list of displays supported by this plane
-@@ -1323,16 +1399,20 @@ VkResult VulkanContext::CreateSurface(WindowSystem winsys, void *data1, void *da
+@@ -1325,16 +1401,20 @@ VkResult VulkanContext::CreateSurface(WindowSystem winsys, void *data1, void *da
  			delete [] supported_displays;
  
  			/* If the display is not supported by this plane, iterate to the next plane. */
@@ -319,7 +319,7 @@ index 2b4cee77c6..f74939cc4c 100644
  		}
  
  		/* If we couldn't find an appropiate plane, error out. */
-@@ -1340,10 +1420,11 @@ VkResult VulkanContext::CreateSurface(WindowSystem winsys, void *data1, void *da
+@@ -1342,10 +1422,11 @@ VkResult VulkanContext::CreateSurface(WindowSystem winsys, void *data1, void *da
  			_assert_msg_(false, "DISPLAY Vulkan couldn't find an appropiate plane");
  			return VK_ERROR_INITIALIZATION_FAILED;
  		}
@@ -335,7 +335,7 @@ index 2b4cee77c6..f74939cc4c 100644
  
  		display.displayMode = display_mode;
  		display.imageExtent = image_size;
-@@ -1358,6 +1439,7 @@ VkResult VulkanContext::CreateSurface(WindowSystem winsys, void *data1, void *da
+@@ -1360,6 +1441,7 @@ VkResult VulkanContext::CreateSurface(WindowSystem winsys, void *data1, void *da
  #endif
  		display.flags = 0;
  		retval = vkCreateDisplayPlaneSurfaceKHR(instance_, &display, nullptr, surface);
@@ -343,16 +343,16 @@ index 2b4cee77c6..f74939cc4c 100644
  		break;
  	}
  #endif
-@@ -1603,6 +1685,8 @@ bool VulkanContext::InitSwapchain(VkPresentModeKHR desiredPresentMode) {
- 	swapChainExtent_.width = clamp(currentExtent.width, surfCapabilities_.minImageExtent.width, surfCapabilities_.maxImageExtent.width);
- 	swapChainExtent_.height = clamp(currentExtent.height, surfCapabilities_.minImageExtent.height, surfCapabilities_.maxImageExtent.height);
+@@ -1599,6 +1681,8 @@ bool VulkanContext::InitSwapchain(VkPresentModeKHR desiredPresentMode) {
+ 	swapChainExtent_.width = std::clamp(currentExtent.width, surfCapabilities_.minImageExtent.width, surfCapabilities_.maxImageExtent.width);
+ 	swapChainExtent_.height = std::clamp(currentExtent.height, surfCapabilities_.minImageExtent.height, surfCapabilities_.maxImageExtent.height);
  
 +
 +
  	INFO_LOG(Log::G3D, "surfCapabilities_.current after clamp: %dx%d min: %dx%d max: %dx%d computed: %dx%d cbdraw",
  		currentExtent.width, currentExtent.height,
  		surfCapabilities_.minImageExtent.width, surfCapabilities_.minImageExtent.height,
-@@ -1685,6 +1769,30 @@ bool VulkanContext::InitSwapchain(VkPresentModeKHR desiredPresentMode) {
+@@ -1681,6 +1765,30 @@ bool VulkanContext::InitSwapchain(VkPresentModeKHR desiredPresentMode) {
  
  	swapchainTransformMismatch_ = preTransform != surfCapabilities_.currentTransform;
  
@@ -400,7 +400,7 @@ index 79aa23c875..c20f525db2 100644
  	newStruct->pNext = root.pNext;
  	root.pNext = newStruct;
 diff --git a/Common/GPU/Vulkan/VulkanQueueRunner.cpp b/Common/GPU/Vulkan/VulkanQueueRunner.cpp
-index 2c2652ca3e..adb71a256f 100644
+index e398549539..82325804f2 100644
 --- a/Common/GPU/Vulkan/VulkanQueueRunner.cpp
 +++ b/Common/GPU/Vulkan/VulkanQueueRunner.cpp
 @@ -1,3 +1,4 @@
@@ -408,7 +408,7 @@ index 2c2652ca3e..adb71a256f 100644
  #include <unordered_map>
  
  #include "Common/Data/Convert/SmallDataConvert.h"
-@@ -1250,6 +1251,48 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
+@@ -1251,6 +1252,48 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
  	VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
  
  	bool pipelineOK = false;
@@ -457,7 +457,7 @@ index 2c2652ca3e..adb71a256f 100644
  
  	int lastStencilWriteMask = -1;
  	int lastStencilCompareMask = -1;
-@@ -1309,6 +1352,7 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
+@@ -1310,6 +1353,7 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
  
  				if (pipeline != VK_NULL_HANDLE) {
  					vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
@@ -465,7 +465,7 @@ index 2c2652ca3e..adb71a256f 100644
  					descSets = &c.graphics_pipeline.pipelineLayout->frameData[curFrame].descSets_;
  					pipelineLayout = c.graphics_pipeline.pipelineLayout->pipelineLayout;
  					_dbg_assert_(pipelineLayout != VK_NULL_HANDLE);
-@@ -1391,11 +1435,11 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
+@@ -1392,11 +1436,11 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
  				_dbg_assert_(c.drawIndexed.descSetIndex < descSets->size());
  				VkDescriptorSet set = (*descSets)[c.drawIndexed.descSetIndex].set;
  				_dbg_assert_(set != VK_NULL_HANDLE);
@@ -480,7 +480,7 @@ index 2c2652ca3e..adb71a256f 100644
  				vkCmdDrawIndexed(cmd, c.drawIndexed.count, c.drawIndexed.instances, 0, 0, 0);
  			}
  			break;
-@@ -1405,11 +1449,11 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
+@@ -1406,11 +1450,11 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
  				_dbg_assert_(c.draw.descSetIndex < descSets->size());
  				VkDescriptorSet set = (*descSets)[c.draw.descSetIndex].set;
  				_dbg_assert_(set != VK_NULL_HANDLE);
@@ -494,7 +494,7 @@ index 2c2652ca3e..adb71a256f 100644
  				}
  				vkCmdDraw(cmd, c.draw.count, 1, c.draw.offset, 0);
  			}
-@@ -1906,6 +1950,19 @@ void VulkanQueueRunner::ResizeReadbackBuffer(CachedReadback *readback, VkDeviceS
+@@ -1907,6 +1951,19 @@ void VulkanQueueRunner::ResizeReadbackBuffer(CachedReadback *readback, VkDeviceS
  	readback->isCoherent = (memoryType.propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
  }
  
@@ -514,7 +514,7 @@ index 2c2652ca3e..adb71a256f 100644
  void VulkanQueueRunner::PerformReadback(const VKRStep &step, VkCommandBuffer cmd, FrameData &frameData) {
  	VkImage image;
  	VkImageLayout copyLayout;
-@@ -1944,14 +2001,9 @@ void VulkanQueueRunner::PerformReadback(const VKRStep &step, VkCommandBuffer cmd
+@@ -1945,14 +2002,9 @@ void VulkanQueueRunner::PerformReadback(const VKRStep &step, VkCommandBuffer cmd
  
  	CachedReadback *cached = nullptr;
  
@@ -532,7 +532,7 @@ index 2c2652ca3e..adb71a256f 100644
  
  		// See if there's already a buffer we can reuse
  		if (!frameData.readbacks_.Get(key, &cached)) {
-@@ -2023,18 +2075,12 @@ void VulkanQueueRunner::PerformReadbackImage(const VKRStep &step, VkCommandBuffe
+@@ -2024,18 +2076,12 @@ void VulkanQueueRunner::PerformReadbackImage(const VKRStep &step, VkCommandBuffe
  	// Doing that will also act like a heavyweight barrier ensuring that device writes are visible on the host.
  }
  
@@ -578,7 +578,7 @@ index 2bdb52cc8a..2f3b40176f 100644
  		} readback;
  		struct {
  			VkImage image;
-@@ -257,7 +261,7 @@ class VulkanQueueRunner {
+@@ -257,7 +261,7 @@ public:
  	}
  
  	// src == 0 means to copy from the sync readback buffer.
@@ -588,10 +588,10 @@ index 2bdb52cc8a..2f3b40176f 100644
  	VKRRenderPass *GetRenderPass(const RPKey &key);
  
 diff --git a/Common/GPU/Vulkan/VulkanRenderManager.cpp b/Common/GPU/Vulkan/VulkanRenderManager.cpp
-index c85e3d1bd0..3b1308b1da 100644
+index 7a6719ef2f..a6ee50c732 100644
 --- a/Common/GPU/Vulkan/VulkanRenderManager.cpp
 +++ b/Common/GPU/Vulkan/VulkanRenderManager.cpp
-@@ -1329,6 +1329,9 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
+@@ -1353,6 +1353,9 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
  				} else if (c.cmd == VKRRenderCommand::SCISSOR) {
  					curStepHasScissor_ = true;
  				}
@@ -601,7 +601,7 @@ index c85e3d1bd0..3b1308b1da 100644
  			}
  			if (clearMask != 0 && !MergeDepthStencilClear(clearMask, clearDepth, clearStencil)) {
  				if (depthLoad == VKRRenderPassLoadAction::CLEAR || stencilLoad == VKRRenderPassLoadAction::CLEAR) {
-@@ -1472,7 +1475,7 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
+@@ -1496,7 +1499,7 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
  bool VulkanRenderManager::CopyFramebufferToMemory(VKRFramebuffer *src, VkImageAspectFlags aspectBits, int x, int y, int w, int h, Draw::DataFormat destFormat, uint8_t *pixels, int pixelStride, Draw::ReadbackMode mode, const char *tag) {
  	_dbg_assert_(insideFrame_);
  
@@ -610,7 +610,7 @@ index c85e3d1bd0..3b1308b1da 100644
  		// The backbuffer is a different image every frame, so there's no earlier copy of it to hand back.
  		_dbg_assert_msg_(false, "Delayed readback of the backbuffer (%s)", tag);
  		return false;
-@@ -1529,7 +1532,7 @@ bool VulkanRenderManager::CopyFramebufferToMemory(VKRFramebuffer *src, VkImageAs
+@@ -1553,7 +1556,7 @@ bool VulkanRenderManager::CopyFramebufferToMemory(VKRFramebuffer *src, VkImageAs
  	step->readback.src = src;
  	step->readback.srcRect.offset = { x, y };
  	step->readback.srcRect.extent = { (uint32_t)w, (uint32_t)h };
@@ -619,7 +619,7 @@ index c85e3d1bd0..3b1308b1da 100644
  	step->dependencies.insert(src);
  	step->tag = tag;
  	steps_.push_back(step);
-@@ -1540,7 +1543,7 @@ bool VulkanRenderManager::CopyFramebufferToMemory(VKRFramebuffer *src, VkImageAs
+@@ -1564,7 +1567,7 @@ bool VulkanRenderManager::CopyFramebufferToMemory(VKRFramebuffer *src, VkImageAs
  
  	// Need to call this after FlushSync so the pixels are guaranteed to be ready in CPU-accessible VRAM.
  	return queueRunner_.CopyReadbackBuffer(frameData_[vulkan_->GetCurFrame()],
@@ -628,7 +628,7 @@ index c85e3d1bd0..3b1308b1da 100644
  }
  
  void VulkanRenderManager::CopyImageToMemorySync(VkImage image, int mipLevel, int x, int y, int w, int h, Draw::DataFormat destFormat, uint8_t *pixels, int pixelStride, const char *tag) {
-@@ -1559,7 +1562,7 @@ void VulkanRenderManager::CopyImageToMemorySync(VkImage image, int mipLevel, int
+@@ -1583,7 +1586,7 @@ void VulkanRenderManager::CopyImageToMemorySync(VkImage image, int mipLevel, int
  	FlushSync();
  
  	// Need to call this after FlushSync so the pixels are guaranteed to be ready in CPU-accessible VRAM.
@@ -637,7 +637,7 @@ index c85e3d1bd0..3b1308b1da 100644
  
  	_dbg_assert_(steps_.empty());
  }
-@@ -2295,7 +2298,7 @@ void VKRPipelineLayout::FlushDescSets(VulkanContext *vulkan, int frame, QueuePro
+@@ -2322,7 +2325,7 @@ void VKRPipelineLayout::FlushDescSets(VulkanContext *vulkan, int frame, QueuePro
  		// This is where we look up to see if we already have an identical descriptor previously in the array.
  		// We could do a simple custom hash map here that doesn't handle collisions, since those won't matter.
  		// Instead, for now we just check history one item backwards. Good enough, it seems.
@@ -647,7 +647,7 @@ index c85e3d1bd0..3b1308b1da 100644
  				if (!memcmp(descData.data() + d.offset, descData.data() + descSets[index - 1].offset, d.count * sizeof(PackedDescriptor))) {
  					d.set = descSets[index - 1].set;
 diff --git a/Common/GPU/thin3d.h b/Common/GPU/thin3d.h
-index 6b3e46ce4d..4e0ee9ea2c 100644
+index 45a796db32..31acc390ec 100644
 --- a/Common/GPU/thin3d.h
 +++ b/Common/GPU/thin3d.h
 @@ -294,6 +294,7 @@ enum class Event {
@@ -671,10 +671,10 @@ index e9a07bd104..1aed9a68a6 100644
  #include <stddef.h>
  #include <vector>
 diff --git a/Core/Compatibility.cpp b/Core/Compatibility.cpp
-index bf713ef32c..c0dfac727c 100644
+index d357d330fa..7a0bc4f4e8 100644
 --- a/Core/Compatibility.cpp
 +++ b/Core/Compatibility.cpp
-@@ -164,6 +164,8 @@ void Compatibility::CheckSettings(IniFile &iniFile, const std::string &gameID) {
+@@ -165,6 +165,8 @@ void Compatibility::CheckSettings(IniFile &iniFile, const std::string &gameID) {
  	CheckSetting(iniFile, gameID, "UseFFMPEGFindStreamInfo", &flags_.UseFFMPEGFindStreamInfo);
  	CheckSetting(iniFile, gameID, "SoftwareRasterDepth", &flags_.SoftwareRasterDepth);
  	CheckSetting(iniFile, gameID, "DepthRasterNoCallbackWait", &flags_.DepthRasterNoCallbackWait);
@@ -683,7 +683,7 @@ index bf713ef32c..c0dfac727c 100644
  	CheckSetting(iniFile, gameID, "DisableHLESceFont", &flags_.DisableHLESceFont);
  	CheckSetting(iniFile, gameID, "ForceHLEPsmf", &flags_.ForceHLEPsmf);
  	CheckSetting(iniFile, gameID, "SaveStatesNotRecommended", &flags_.SaveStatesNotRecommended);
-@@ -190,6 +192,7 @@ void Compatibility::CheckSettings(IniFile &iniFile, const std::string &gameID) {
+@@ -191,6 +193,7 @@ void Compatibility::CheckSettings(IniFile &iniFile, const std::string &gameID) {
  	CheckSetting(iniFile, gameID, "DepthCLUTIntoHalves", &flags_.DepthCLUTIntoHalves);
  	CheckSetting(iniFile, gameID, "AccurateSplines", &flags_.AccurateSplines);
  	CheckSetting(iniFile, gameID, "ReadbackShadow", &flags_.ReadbackShadow);
@@ -692,10 +692,10 @@ index bf713ef32c..c0dfac727c 100644
  	CheckSetting(iniFile, gameID, "SeparateLogicOpDraws", &flags_.SeparateLogicOpDraws);
  	CheckSetting(iniFile, gameID, "SnapHalfPixelSprites", &flags_.SnapHalfPixelSprites);
 diff --git a/Core/Compatibility.h b/Core/Compatibility.h
-index e2052036f3..53ef120960 100644
+index 91a00b567b..0c50a6a0ac 100644
 --- a/Core/Compatibility.h
 +++ b/Core/Compatibility.h
-@@ -119,6 +119,8 @@ struct CompatFlags {
+@@ -120,6 +120,8 @@ struct CompatFlags {
  	bool UseFFMPEGFindStreamInfo;
  	bool SoftwareRasterDepth;
  	bool DepthRasterNoCallbackWait;
@@ -704,7 +704,7 @@ index e2052036f3..53ef120960 100644
  	bool DisableHLESceFont;
  	bool ForceHLEPsmf;
  	bool SaveStatesNotRecommended;
-@@ -143,6 +145,7 @@ struct CompatFlags {
+@@ -144,6 +146,7 @@ struct CompatFlags {
  	bool DepthCLUTIntoHalves;
  	bool AccurateSplines;
  	bool ReadbackShadow;
@@ -713,10 +713,10 @@ index e2052036f3..53ef120960 100644
  	bool SeparateLogicOpDraws;
  	bool SnapHalfPixelSprites;
 diff --git a/Core/Config.cpp b/Core/Config.cpp
-index 26bcd17ac1..d4f88d7849 100644
+index 39bb5fd5d1..bcd2c068b9 100644
 --- a/Core/Config.cpp
 +++ b/Core/Config.cpp
-@@ -575,7 +575,7 @@ static constexpr ConfigSetting cpuSettings[] = {
+@@ -590,7 +590,7 @@ static constexpr ConfigSetting cpuSettings[] = {
  	ConfigSetting("CPUCore", SETTING(g_Config, iCpuCore), &DefaultCpuCore, CfgFlag::PER_GAME | CfgFlag::REPORT)
  		.Label(I18NCat::SYSTEM, "CPU Core").Choices(cPUCoreNames),
  	// Was SeparateSASThread, which defaulted to on. Renamed so that the new default also applies to old configs.
@@ -725,7 +725,7 @@ index 26bcd17ac1..d4f88d7849 100644
  		.Label(I18NCat::DEVELOPER, "Mix SAS audio on a separate thread"),
  	ConfigSetting("IOTimingMethod", SETTING(g_Config, iIOTimingMethod), IOTIMING_FAST, CfgFlag::PER_GAME | CfgFlag::REPORT)
  		.Label(I18NCat::SYSTEM, "I/O timing method").Choices(iOTimingMethodNames),
-@@ -593,7 +593,8 @@ static constexpr ConfigSetting cpuSettings[] = {
+@@ -608,7 +608,8 @@ static constexpr ConfigSetting cpuSettings[] = {
  };
  
  static int DefaultInternalResolution() {
@@ -735,7 +735,7 @@ index 26bcd17ac1..d4f88d7849 100644
  #if PPSSPP_PLATFORM(ANDROID)
  	if (System_GetPropertyInt(SYSPROP_DEVICE_TYPE) == DEVICE_TYPE_VR) {
  		return 4;
-@@ -605,7 +606,7 @@ static int DefaultInternalResolution() {
+@@ -620,7 +621,7 @@ static int DefaultInternalResolution() {
  #elif PPSSPP_PLATFORM(IOS)
  	return 2;
  #else
@@ -744,7 +744,7 @@ index 26bcd17ac1..d4f88d7849 100644
  #endif
  }
  
-@@ -970,6 +971,7 @@ static constexpr ConfigSetting graphicsSettings[] = {
+@@ -985,6 +986,7 @@ static constexpr ConfigSetting graphicsSettings[] = {
  		.Label(I18NCat::GRAPHICS, "Framerate mode").Choices(androidFramerateModeNames),
  	ConfigSetting("VendorBugChecksEnabled", SETTING(g_Config, bVendorBugChecksEnabled), true, CfgFlag::DONT_SAVE)
  		.Label(I18NCat::DEVELOPER, "Enable driver bug workarounds"),
@@ -752,7 +752,7 @@ index 26bcd17ac1..d4f88d7849 100644
  	ConfigSetting("SkipBufferEffects", SETTING(g_Config, bSkipBufferEffects), false, CfgFlag::PER_GAME | CfgFlag::REPORT)
  		.Label(I18NCat::GRAPHICS, "Skip Buffer Effects").OnChanged(&OnSkipBufferEffectsChanged),
  	ConfigSetting("DepthRasterMode", SETTING(g_Config, iDepthRasterMode), &DefaultDepthRaster, CfgFlag::PER_GAME | CfgFlag::REPORT)
-@@ -2230,11 +2232,6 @@ void Config::PostLoadCleanup() {
+@@ -2253,11 +2255,6 @@ void Config::PostLoadCleanup() {
  		bSkipBufferEffects = false;
  	}
  
@@ -765,10 +765,10 @@ index 26bcd17ac1..d4f88d7849 100644
  	// Automatically switch away from deprecated setting value.
  	if (iTexScalingLevel <= 0) {
 diff --git a/Core/Config.h b/Core/Config.h
-index 2631c10180..4c69803872 100644
+index 683bbd32ea..2e74e53bea 100644
 --- a/Core/Config.h
 +++ b/Core/Config.h
-@@ -342,6 +342,7 @@ struct Config : public ConfigBlock {
+@@ -343,6 +343,7 @@ public:
  
  	// Speedhacks (more will be moved here):
  	bool bSkipBufferEffects;
@@ -777,10 +777,10 @@ index 2631c10180..4c69803872 100644
  
  	int iTexFiltering; // 1 = auto , 2 = nearest , 3 = linear , 4 = auto max quality
 diff --git a/Core/CoreTiming.cpp b/Core/CoreTiming.cpp
-index 76c737fae0..008f4de4bc 100644
+index 76c973ca5b..f3603434c4 100644
 --- a/Core/CoreTiming.cpp
 +++ b/Core/CoreTiming.cpp
-@@ -31,10 +31,11 @@
+@@ -32,10 +32,11 @@
  #include "Core/CoreTiming.h"
  #include "Core/Core.h"
  #include "Core/Instance.h"
@@ -793,7 +793,7 @@ index 76c737fae0..008f4de4bc 100644
  
  static const int initialHz = 222000000;
  int CPU_HZ = 222000000;
-@@ -465,6 +466,9 @@ void ForceCheck(MIPSState *mips) {
+@@ -483,6 +484,9 @@ void ForceCheck(MIPSState *mips) {
  
  void Advance(MIPSState *mips) {
  	PROFILE_THIS_SCOPE("advance");
@@ -803,7 +803,7 @@ index 76c737fae0..008f4de4bc 100644
  	int cyclesExecuted = slicelength - mips->downcount;
  	RunOtherCPUs(cyclesExecuted);
  	globalTimer += cyclesExecuted;
-@@ -537,6 +541,9 @@ void LogPendingEvents() {
+@@ -555,6 +559,9 @@ void LogPendingEvents() {
  }
  
  void Idle(MIPSState *mips, int maxIdle) {
@@ -814,10 +814,10 @@ index 76c737fae0..008f4de4bc 100644
  	if (maxIdle != 0 && cyclesDown > maxIdle)
  		cyclesDown = maxIdle;
 diff --git a/Core/HLE/ReplaceTables.cpp b/Core/HLE/ReplaceTables.cpp
-index d16b42c786..afdd7daf21 100644
+index 243fc57470..aaed4e230d 100644
 --- a/Core/HLE/ReplaceTables.cpp
 +++ b/Core/HLE/ReplaceTables.cpp
-@@ -137,7 +137,9 @@ static int Replace_memcpy(MIPSState *mips) {
+@@ -139,7 +139,9 @@ static int Replace_memcpy(MIPSState *mips) {
  			skip = gpu->PerformMemoryCopy(destPtr, srcPtr, bytes);
  		}
  	}
@@ -828,7 +828,7 @@ index d16b42c786..afdd7daf21 100644
  	if (!skip && bytes != 0 && !MMIO::Copy(mips, destPtr, srcPtr, bytes)) {
  		u8 *dst = Memory::GetPointerWriteRangeOrException(destPtr, bytes);
  		const u8 *src = Memory::GetPointerRangeOrException(srcPtr, bytes);
-@@ -200,7 +202,9 @@ static int Replace_memcpy_jak(MIPSState *mips) {
+@@ -202,7 +204,9 @@ static int Replace_memcpy_jak(MIPSState *mips) {
  			skip = gpu->PerformMemoryCopy(destPtr, srcPtr, bytes);
  		}
  	}
@@ -839,7 +839,7 @@ index d16b42c786..afdd7daf21 100644
  	if (!skip && bytes > SLICE_SIZE && bytes != 512 * 272 * 4 && !PSP_CoreParameter().compat.flags().DisableMemcpySlicing) {
  		// This is a very slow func.  To avoid thread blocking, do a slice at a time.
  		// Avoiding exactly 512 * 272 * 4 to detect videos, though.
-@@ -269,7 +273,9 @@ static int Replace_memcpy16(MIPSState *mips) {
+@@ -271,7 +275,9 @@ static int Replace_memcpy16(MIPSState *mips) {
  			skip = gpu->PerformMemoryCopy(destPtr, srcPtr, bytes);
  		}
  	}
@@ -850,7 +850,7 @@ index d16b42c786..afdd7daf21 100644
  	if (!skip && bytes != 0 && !MMIO::Copy(mips, destPtr, srcPtr, bytes)) {
  		u8 *dst = Memory::GetPointerWriteRangeOrException(destPtr, bytes);
  		const u8 *src = Memory::GetPointerRangeOrException(srcPtr, bytes);
-@@ -341,7 +347,9 @@ static int Replace_memmove(MIPSState *mips) {
+@@ -343,7 +349,9 @@ static int Replace_memmove(MIPSState *mips) {
  			skip = gpu->PerformMemoryCopy(destPtr, srcPtr, bytes);
  		}
  	}
@@ -862,10 +862,10 @@ index d16b42c786..afdd7daf21 100644
  		u8 *dst = Memory::GetPointerWriteRangeOrException(destPtr, bytes);
  		const u8 *src = Memory::GetPointerRangeOrException(srcPtr, bytes);
 diff --git a/Core/HLE/sceDisplay.cpp b/Core/HLE/sceDisplay.cpp
-index 2d79b5c87f..6c8b43236f 100644
+index 03b224b896..c351b319f6 100644
 --- a/Core/HLE/sceDisplay.cpp
 +++ b/Core/HLE/sceDisplay.cpp
-@@ -222,7 +222,15 @@ static u64 nextFlipCycles = 0;
+@@ -223,7 +223,15 @@ static u64 nextFlipCycles = 0;
  static u64 lastVblankTicks = 0;
  // When the GE was done with the last frame, paced or not. 0 when there's none yet.
  static u64 pacedFrameDoneTicks = 0;
@@ -882,7 +882,7 @@ index 2d79b5c87f..6c8b43236f 100644
  // Times the game switched to a different framebuffer: its real frame rate, for headless's
  // --frame-stats. Setting the same buffer again (some games do it every vblank) doesn't count.
  static u32 lastSetTopaddr = 0;
-@@ -330,8 +338,10 @@ void __DisplayInit() {
+@@ -331,8 +339,10 @@ void __DisplayInit() {
  	nextFlipCycles = 0;
  	lastVblankTicks = 0;
  	pacedFrameDoneTicks = 0;
@@ -894,7 +894,7 @@ index 2d79b5c87f..6c8b43236f 100644
  
  	enterVblankEvent = CoreTiming::RegisterEvent("EnterVBlank", &hleEnterVblank);
  	leaveVblankEvent = CoreTiming::RegisterEvent("LeaveVBlank", &hleLeaveVblank);
-@@ -474,7 +484,7 @@ void __DisplayDoState(PointerWrap &p) {
+@@ -475,7 +485,7 @@ void __DisplayDoState(PointerWrap &p) {
  		lastFlipsTooFrequent = 0;
  		lastVblankTicks = 0;
  		pacedFrameDoneTicks = 0;
@@ -903,7 +903,7 @@ index 2d79b5c87f..6c8b43236f 100644
  	}
  
  	gpu->DoState(p);
-@@ -827,8 +837,26 @@ void hleEnterVblank(u64 userdata, int cyclesLate) {
+@@ -828,8 +838,26 @@ void hleEnterVblank(u64 userdata, int cyclesLate) {
  	g_controlMapper.UpdateAutoMovements(CoreTiming::GetGlobalTimeUs() / 1000000.0);
  
  	numVBlanksSinceFlip++;
@@ -930,7 +930,7 @@ index 2d79b5c87f..6c8b43236f 100644
  	if (framebufIsLatched) {
  		DEBUG_LOG(Log::sceDisplay, "Setting latched framebuffer %08x (prev: %08x)", latchedFramebuf.topaddr, framebuf.topaddr);
  		framebuf = latchedFramebuf;
-@@ -841,6 +869,20 @@ void hleEnterVblank(u64 userdata, int cyclesLate) {
+@@ -842,6 +870,20 @@ void hleEnterVblank(u64 userdata, int cyclesLate) {
  	}
  }
  
@@ -951,7 +951,7 @@ index 2d79b5c87f..6c8b43236f 100644
  static void NotifyUserIfSlow() {
  	// Let the user know if we're running slow, so they know to adjust settings.
  	// Sometimes users just think the sound emulation is broken.
-@@ -1029,7 +1071,7 @@ void __DisplayFlip(int cyclesLate) {
+@@ -1030,7 +1072,7 @@ void __DisplayFlip(int cyclesLate) {
  }
  
  void hleAfterFlip(u64 userdata, int cyclesLate) {
@@ -960,7 +960,7 @@ index 2d79b5c87f..6c8b43236f 100644
  
  	PPGeNotifyFrame();
  
-@@ -1204,6 +1246,21 @@ void __DisplaySetFramebuf(u32 topaddr, int linesize, int pixelFormat, int sync)
+@@ -1205,6 +1247,21 @@ void __DisplaySetFramebuf(u32 topaddr, int linesize, int pixelFormat, int sync)
  	}
  }
  
@@ -982,7 +982,7 @@ index 2d79b5c87f..6c8b43236f 100644
  // Some games (GTA) never call this during gameplay, so bad place to put a framerate counter.
  int sceDisplaySetFramebuf(MIPSState *mips, u32 topaddr, int linesize, int pixelformat, int sync) {
  	if (sync != PSP_DISPLAY_SETBUF_IMMEDIATE && sync != PSP_DISPLAY_SETBUF_NEXTFRAME) {
-@@ -1231,11 +1288,12 @@ int sceDisplaySetFramebuf(MIPSState *mips, u32 topaddr, int linesize, int pixelf
+@@ -1232,11 +1289,12 @@ int sceDisplaySetFramebuf(MIPSState *mips, u32 topaddr, int linesize, int pixelf
  	hleEatCycles(290);
  
  	s64 delayCycles = 0;
@@ -996,7 +996,7 @@ index 2d79b5c87f..6c8b43236f 100644
  		// sceDisplaySetFramebuf() isn't supposed to delay threads at all.  This is a hack.
  		// So let's only delay when it's more than 1ms.
  		const s64 FLIP_DELAY_CYCLES_MIN = usToCycles(1000);
-@@ -1259,15 +1317,22 @@ int sceDisplaySetFramebuf(MIPSState *mips, u32 topaddr, int linesize, int pixelf
+@@ -1260,15 +1318,22 @@ int sceDisplaySetFramebuf(MIPSState *mips, u32 topaddr, int linesize, int pixelf
  		}
  
  		// 1001 to account for NTSC timing (59.94 fps.)
@@ -1022,7 +1022,7 @@ index 2d79b5c87f..6c8b43236f 100644
  		if (topaddr != lastSetTopaddr) {
  			framebufChanges++;
  			lastSetTopaddr = topaddr;
-@@ -1290,7 +1355,7 @@ int sceDisplaySetFramebuf(MIPSState *mips, u32 topaddr, int linesize, int pixelf
+@@ -1291,7 +1356,7 @@ int sceDisplaySetFramebuf(MIPSState *mips, u32 topaddr, int linesize, int pixelf
  }
  
  // The start of the vblank that ticks falls in (it can be in the future, for a list the GE isn't done with).
@@ -1031,7 +1031,7 @@ index 2d79b5c87f..6c8b43236f 100644
  	s64 offset = (s64)(ticks - lastVblankTicks);
  	s64 frames = offset >= 0 ? offset / frameCycles : -((-offset + frameCycles - 1) / frameCycles);
  	return (s64)lastVblankTicks + frames * frameCycles;
-@@ -1300,37 +1365,61 @@ int __DisplayGetFramebufChanges() {
+@@ -1301,9 +1366,10 @@ int __DisplayGetFramebufChanges() {
  	return framebufChanges;
  }
  
@@ -1042,7 +1042,9 @@ index 2d79b5c87f..6c8b43236f 100644
 +	// If the game flips, that's what gets limited.
 +	case FrameRateLimit30::ALWAYS: return !LimitFlipsTo30() || vblanksSinceSetFramebuf >= NO_FLIPS_VBLANKS;
  	case FrameRateLimit30::OFF: return false;
- 	default: return PSP_CoreParameter().compat.flags().LimitFrameRateTo30;
+ 	default:
+ 	{
+@@ -1313,29 +1379,52 @@ bool __DisplayLimitTo30FPS() {
  	}
  }
  
@@ -1105,7 +1107,7 @@ index 2d79b5c87f..6c8b43236f 100644
  	const FrameBufferState &fbState = latchedMode == PSP_DISPLAY_SETBUF_NEXTFRAME ? latchedFramebuf : framebuf;
  	if (topaddr != nullptr)
 diff --git a/Core/HLE/sceDisplay.h b/Core/HLE/sceDisplay.h
-index 4a95172133..d3e2f36320 100644
+index 81bc490a34..c7b8669424 100644
 --- a/Core/HLE/sceDisplay.h
 +++ b/Core/HLE/sceDisplay.h
 @@ -31,11 +31,24 @@ void Register_sceDisplay();
@@ -1152,31 +1154,29 @@ index 810c912c95..9b515ededb 100644
  	if (!skip && size != 0) {
  		if (Memory::IsValidRange(dst, size) && Memory::IsValidRange(src, size)) {
  			// Into VRAM's depth mirrors as the CPU writes there (pspautotests video/mpeg/cscmirror).
-diff --git a/Core/HLE/sceFont.cpp b/Core/HLE/sceFont.cpp
-index f6f6a0c586..6d6b5d8783 100644
---- a/Core/HLE/sceFont.cpp
-+++ b/Core/HLE/sceFont.cpp
-@@ -699,9 +699,11 @@ class FontLib {
- 			openAllocatedAddresses_.resize(params_.numFonts);
- 			charInfoBitmapAddress_ = 0;
- 		}
--		// They're all indexed by font number.
-+		// They're all indexed by font number. Until its memory is allocated and after it's closed, a library has none of
-+		// them (Metal Gear Solid: Peace Walker keeps a closed one around).
-+		const bool empty = fonts_.empty() && fontRefCount_.empty() && openAllocatedAddresses_.empty();
- 		const size_t numFonts = (size_t)params_.numFonts;
--		if (p.mode == p.MODE_READ && (fonts_.size() != numFonts || fontRefCount_.size() != numFonts || openAllocatedAddresses_.size() != numFonts)) {
-+		if (p.mode == p.MODE_READ && !empty && (fonts_.size() != numFonts || fontRefCount_.size() != numFonts || openAllocatedAddresses_.size() != numFonts)) {
- 			ERROR_LOG(Log::SaveState, "FontLib: font counts in savestate don't match (%d)", (int)params_.numFonts);
- 			p.SetError(p.ERROR_FAILURE);
- 		}
 diff --git a/Core/HLE/sceGe.cpp b/Core/HLE/sceGe.cpp
-index 511aff44d4..3e725bd954 100644
+index 4799d893fd..052d873825 100644
 --- a/Core/HLE/sceGe.cpp
 +++ b/Core/HLE/sceGe.cpp
-@@ -61,6 +61,12 @@ static int geSyncEvent;
- static int geInterruptEvent;
+@@ -63,19 +63,25 @@ static int geInterruptEvent;
  static int geCycleEvent;
+ 
+ // Runs the display list queue from inside a syscall. With the GE debugger active, the syscall is split
+-// over the GE, so the core loop can stop in a list.
+-static void ProcessDLQueueFromSyscall() {
++// over the GE, so the core loop can stop in a list. For lazy, see GeThread::Push().
++static void ProcessDLQueueFromSyscall(bool lazy = false) {
+ 	if (gpu->ShouldSplitOverGe()) {
+ 		hleSplitSyscallOverGe();
+ 		return;
+ 	}
+-	if (gpu->ProcessDLQueue() == DLResult::DebugBreak) {
++	if (gpu->StartDLQueue(lazy) == DLResult::DebugBreak) {
+ 		// A GE break was asked for (from the debugger's own thread) after the check above. Split now:
+ 		// Core_SwitchToGe() sees the list stopped and enters stepping.
+ 		hleSplitSyscallOverGe();
+ 	}
+ }
  
 +// Whether the callbacks of this game wake up threads. For the GE thread: then an idle CPU may be waiting for it.
 +static bool geCallbackRunning;
@@ -1187,7 +1187,7 @@ index 511aff44d4..3e725bd954 100644
  class GeIntrHandler : public IntrHandler {
  public:
  	GeIntrHandler() : IntrHandler(PSP_GE_INTR) {}
-@@ -133,6 +139,8 @@ class GeIntrHandler : public IntrHandler {
+@@ -148,6 +154,8 @@ public:
  				gpu->WaitForSubmittedDepth();
  			}
  			DEBUG_LOG(Log::CPU, "Entering GE interrupt handler %08x", handler->handlerAddress);
@@ -1196,7 +1196,7 @@ index 511aff44d4..3e725bd954 100644
  			currentMIPS->pc = handler->handlerAddress;
  			u32 data = dl->subIntrToken;
  			currentMIPS->r[MIPS_REG_A0] = data & 0xFFFF;
-@@ -150,6 +158,8 @@ class GeIntrHandler : public IntrHandler {
+@@ -165,6 +173,8 @@ public:
  			}
  		}
  
@@ -1205,13 +1205,14 @@ index 511aff44d4..3e725bd954 100644
  		ge_pending_cb.pop_front();
  		gpu->InterruptEnd(intrdata.listid);
  		// Seen in GoW.
-@@ -157,12 +167,13 @@ class GeIntrHandler : public IntrHandler {
- 			DEBUG_LOG(Log::sceGe, "Ignoring interrupt for display list %d, already been released.", intrdata.listid);
+@@ -179,13 +189,15 @@ public:
  		}
- 
--		DLResult result = gpu->ProcessDLQueue();
--		_dbg_assert_(result != DLResult::DebugBreak);
-+		gpu->StartDLQueue();
+ 		// There's no syscall to split over the GE here, so if the GE debugger stops the list, the core
+ 		// loop takes it from there.
+-		if (gpu->ProcessDLQueue() == DLResult::DebugBreak) {
++		if (gpu->StartDLQueue() == DLResult::DebugBreak) {
+ 			Core_EnterGeSteppingOutsideSyscall();
+ 		}
  		return false;
  	}
  
@@ -1221,17 +1222,7 @@ index 511aff44d4..3e725bd954 100644
  		// Only from a broken savestate: the interrupt was running, but nothing is pending.
  		if (ge_pending_cb.empty()) {
  			ERROR_LOG(Log::sceGe, "GE interrupt finished with nothing pending");
-@@ -213,8 +224,7 @@ class GeIntrHandler : public IntrHandler {
- 		if (gpu->ShouldSplitOverGe()) {
- 			hleSplitSyscallOverGe();
- 		} else {
--			DLResult result = gpu->ProcessDLQueue();
--			_dbg_assert_(result != DLResult::DebugBreak);
-+			gpu->StartDLQueue();
- 		}
- 	}
- };
-@@ -248,6 +258,10 @@ void __GeInit() {
+@@ -266,6 +278,10 @@ void __GeInit() {
  
  	listWaitingThreads.clear();
  	drawWaitingThreads.clear();
@@ -1242,7 +1233,7 @@ index 511aff44d4..3e725bd954 100644
  }
  
  struct GeInterruptData_v1 {
-@@ -299,6 +313,22 @@ void __GeDoState(PointerWrap &p) {
+@@ -317,6 +333,22 @@ void __GeDoState(PointerWrap &p) {
  	// Everything else is done in sceDisplay.
  }
  
@@ -1265,7 +1256,7 @@ index 511aff44d4..3e725bd954 100644
  void __GeShutdown() {
  }
  
-@@ -329,17 +359,16 @@ void __GeCancelRaisedInterrupts(bool interruptRunning) {
+@@ -347,17 +379,16 @@ void __GeCancelRaisedInterrupts(bool interruptRunning) {
  	}
  }
  
@@ -1285,7 +1276,7 @@ index 511aff44d4..3e725bd954 100644
  }
  
  void __GeWaitCurrentThread(GPUSyncType type, SceUID waitId, const char *reason) {
-@@ -364,6 +393,7 @@ static bool __GeTriggerWait(WaitType waitType, SceUID waitId, WaitingThreadList
+@@ -382,6 +413,7 @@ static bool __GeTriggerWait(WaitType waitType, SceUID waitId, WaitingThreadList
  	for (int threadID : waitingThreads)
  		wokeThreads |= HLEKernel::ResumeFromWait(threadID, waitType, waitId, 0);
  	waitingThreads.clear();
@@ -1293,25 +1284,7 @@ index 511aff44d4..3e725bd954 100644
  	gstate_c.textureSyncTimeDomain++;
  	gpuStats.perFrame.numGEInterrupts++;
  	return wokeThreads;
-@@ -420,7 +450,7 @@ u32 sceGeListEnQueue(MIPSState *mips, u32 listAddress, u32 stallAddress, int cal
- 		if (gpu->ShouldSplitOverGe()) {
- 			hleSplitSyscallOverGe();
- 		} else {
--			gpu->ProcessDLQueue();
-+			gpu->StartDLQueue();
- 		}
- 	}
- 	hleEatCycles(490);
-@@ -445,7 +475,7 @@ u32 sceGeListEnQueueHead(MIPSState *mips, u32 listAddress, u32 stallAddress, int
- 		if (gpu->ShouldSplitOverGe()) {
- 			hleSplitSyscallOverGe();
- 		} else {
--			gpu->ProcessDLQueue();
-+			gpu->StartDLQueue();
- 		}
- 	}
- 	hleEatCycles(480);
-@@ -467,13 +497,16 @@ static int sceGeListUpdateStallAddr(u32 displayListID, u32 stallAddress) {
+@@ -477,10 +509,13 @@ static int sceGeListUpdateStallAddr(u32 displayListID, u32 stallAddress) {
  	hleCoreTimingForceCheck();
  
  	DEBUG_LOG(Log::sceGe, "sceGeListUpdateStallAddr(dlid=%i, stalladdr=%08x)", displayListID, stallAddress);
@@ -1321,15 +1294,12 @@ index 511aff44d4..3e725bd954 100644
  	bool runList;
  	int retval = gpu->UpdateStall(LIST_ID_MAGIC ^ displayListID, stallAddress, &runList);
  	if (runList) {
- 		if (gpu->ShouldSplitOverGe()) {
- 			hleSplitSyscallOverGe();
- 		} else {
--			gpu->ProcessDLQueue();
-+			gpu->StartDLQueue(true);
- 		}
+-		ProcessDLQueueFromSyscall();
++		ProcessDLQueueFromSyscall(true);
  	}
  	return hleNoLog(retval);
-@@ -482,6 +515,7 @@ static int sceGeListUpdateStallAddr(u32 displayListID, u32 stallAddress) {
+ }
+@@ -488,6 +523,7 @@ static int sceGeListUpdateStallAddr(u32 displayListID, u32 stallAddress) {
  // 0 : wait for completion. 1:check and return
  int sceGeListSync(u32 displayListID, u32 mode) {
  	hleEatCycles(220);  // Fudged without measuring, copying sceGeContinue.
@@ -1337,7 +1307,7 @@ index 511aff44d4..3e725bd954 100644
  	gstate_c.textureSyncTimeDomain++;
  	return hleLogDebug(Log::sceGe, gpu->ListSync(LIST_ID_MAGIC ^ displayListID, mode));
  }
-@@ -492,6 +526,12 @@ static u32 sceGeDrawSync(u32 mode) {
+@@ -498,6 +534,12 @@ static u32 sceGeDrawSync(u32 mode) {
  		hleEatCycles(500000); //HACK(?) : Potential fix for Crash Tag Team Racing and a few Gundam games
  	else if (!PSP_CoreParameter().compat.flags().DrawSyncInstant)
  		hleEatCycles(1240);
@@ -1350,16 +1320,7 @@ index 511aff44d4..3e725bd954 100644
  	gstate_c.textureSyncTimeDomain++;
  	u32 result = gpu->DrawSync(mode);
  	if (mode == 0 && PSP_CoreParameter().compat.flags().ColorPickingDrawSyncReadback) {
-@@ -512,7 +552,7 @@ static int sceGeContinue() {
- 		if (gpu->ShouldSplitOverGe()) {
- 			hleSplitSyscallOverGe();
- 		} else {
--			gpu->ProcessDLQueue();
-+			gpu->StartDLQueue();
- 		}
- 	}
- 	hleEatCycles(220);
-@@ -644,6 +684,7 @@ static int sceGeGetMtx(int type, u32 matrixPtr) {
+@@ -646,6 +688,7 @@ static int sceGeGetMtx(int type, u32 matrixPtr) {
  }
  
  static u32 sceGeGetCmd(int cmd) {
@@ -1449,7 +1410,7 @@ index c8344c2d54..ec17f6f81d 100644
  	// Technically should crash if these are invalid and size > 0...
  	// Checking just the two ends isn't enough: a range can start and end in valid memory with a gap in between.
 diff --git a/Core/HLE/sceKernelThread.cpp b/Core/HLE/sceKernelThread.cpp
-index 6b81dca1f3..7172fb4b2a 100644
+index 5b704064ca..79e8ce02b7 100644
 --- a/Core/HLE/sceKernelThread.cpp
 +++ b/Core/HLE/sceKernelThread.cpp
 @@ -46,6 +46,7 @@
@@ -1460,7 +1421,7 @@ index 6b81dca1f3..7172fb4b2a 100644
  #include "Core/HLE/sceKernelModule.h"
  #include "Core/HLE/sceKernelInterrupt.h"
  #include "Core/HLE/KernelThreadDebugInterface.h"
-@@ -3286,6 +3287,7 @@ void PSPThread::setReturnValue(u64 retval) {
+@@ -3322,6 +3323,7 @@ void PSPThread::setReturnValue(u64 retval) {
  }
  
  void PSPThread::resumeFromWait() {
@@ -1571,10 +1532,10 @@ index 71066b7815..bafbddebc1 100644
  
  static u32 sceSasSetVoice(u32 core, int voiceNum, u32 vagAddr, int size, int loop) {
 diff --git a/Core/HW/MediaEngine.cpp b/Core/HW/MediaEngine.cpp
-index 1b01a8951e..c723c9367c 100644
+index 924c53f9ab..54c4a34dfc 100644
 --- a/Core/HW/MediaEngine.cpp
 +++ b/Core/HW/MediaEngine.cpp
-@@ -307,7 +307,7 @@ bool MediaEngine::openContext(bool keepReadPos) {
+@@ -315,7 +315,7 @@ bool MediaEngine::openContext(bool keepReadPos) {
  	av_dict_free(&open_opt);
  
  	bool usedFFMPEGFindStreamInfo = false;
@@ -1584,18 +1545,20 @@ index 1b01a8951e..c723c9367c 100644
  		// SetupStreams sometimes work for newer FFmpeg 3.1+ now, but sometimes framerate is missing.
  		WARN_LOG_REPORT_ONCE(setupStreams, Log::ME, "Failed to read valid video stream data from header");
 diff --git a/Core/MIPS/ARM64/Arm64IRAsm.cpp b/Core/MIPS/ARM64/Arm64IRAsm.cpp
-index 258f568bc9..f8d8cc59d3 100644
+index 55731c4e9e..f3f4440e66 100644
 --- a/Core/MIPS/ARM64/Arm64IRAsm.cpp
 +++ b/Core/MIPS/ARM64/Arm64IRAsm.cpp
-@@ -317,8 +317,12 @@ void Arm64JitBackend::GenerateFixedCode(MIPSState *mipsState) {
- 
- 	vfpuDotSpecial_ = GenerateArm64VfpuDotSpecial(this, &fp_, CTXREG);
- 	vfpuDot_ = GenerateArm64VfpuDotCall(this, &fp_, CTXREG, vfpuDotSpecial_);
+@@ -333,10 +333,14 @@ void Arm64JitBackend::GenerateFixedCode(MIPSState *mipsState) {
+ 	unwind_.push_back(vfpuUnwind);
+ 	vfpuDot_ = GenerateArm64VfpuDotCall(this, &fp_, CTXREG, vfpuDotSpecial_, &vfpuUnwind);
+ 	unwind_.push_back(vfpuUnwind);
 +	const u8 *generalMultiDot[5]{};
- 	for (int terms = 2; terms <= 4; terms++)
--		vfpuMultiDot_[terms] = GenerateArm64VfpuMultiDot(this, &fp_, CTXREG, terms);
-+		generalMultiDot[terms] = GenerateArm64VfpuMultiDot(this, &fp_, CTXREG, terms);
-+	// The ones that are used most, next to each other.
+ 	for (int terms = 2; terms <= 4; terms++) {
+-		vfpuMultiDot_[terms] = GenerateArm64VfpuMultiDot(this, &fp_, CTXREG, terms, &vfpuUnwind);
++		generalMultiDot[terms] = GenerateArm64VfpuMultiDot(this, &fp_, CTXREG, terms, &vfpuUnwind);
+ 		unwind_.push_back(vfpuUnwind);
+ 	}
++	// The ones that are used most, next to each other. They have no frame.
 +	for (int terms = 2; terms <= 4; terms++)
 +		vfpuMultiDot_[terms] = GenerateArm64VfpuMultiDotFast(this, &fp_, terms, generalMultiDot[terms]);
  
@@ -1638,10 +1601,10 @@ index 60d0de1a41..814a458aa8 100644
  			BR(SCRATCH1_64);
  		}
 diff --git a/Core/MIPS/ARM64/Arm64IRJit.cpp b/Core/MIPS/ARM64/Arm64IRJit.cpp
-index 1c7a773357..fcd5037915 100644
+index 8489b8e5b0..e1d691a14e 100644
 --- a/Core/MIPS/ARM64/Arm64IRJit.cpp
 +++ b/Core/MIPS/ARM64/Arm64IRJit.cpp
-@@ -39,6 +39,12 @@ static constexpr int MIN_BLOCK_NORMAL_LEN = 12;
+@@ -46,6 +46,12 @@ static constexpr int MIN_BLOCK_NORMAL_LEN = 12;
  // As long as we can fit a B, we should be fine.
  static constexpr int MIN_BLOCK_EXIT_LEN = 4;
  
@@ -1654,7 +1617,7 @@ index 1c7a773357..fcd5037915 100644
  Arm64JitBackend::Arm64JitBackend(JitOptions &jitopt)
  	: jo(jitopt), regs_(&jo), fp_(this) {
  	// Automatically disable incompatible options. Pointerify also depends on the CPU's memory base,
-@@ -97,6 +103,8 @@ bool Arm64JitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *ins
+@@ -167,6 +173,8 @@ bool Arm64JitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *ins
  		}
  	}
  	BeginWrite(std::min(GetSpaceLeft(), sizeEstimate));
@@ -1663,7 +1626,7 @@ index 1c7a773357..fcd5037915 100644
  
  	bool wroteCheckedOffset = false;
  	if (jo.enableBlocklink && !jo.useBackJump) {
-@@ -106,10 +114,14 @@ bool Arm64JitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *ins
+@@ -176,10 +184,14 @@ bool Arm64JitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *ins
  		WriteDebugPC(startPC);
  
  		// Check the sign bit to check if negative.
@@ -1682,7 +1645,7 @@ index 1c7a773357..fcd5037915 100644
  	}
  
  	// Don't worry, the codespace isn't large enough to overflow offsets.
-@@ -219,6 +231,8 @@ bool Arm64JitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *ins
+@@ -290,6 +302,8 @@ bool Arm64JitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *ins
  	const u8 *flushStart, *flushEnd;
  	TakeIcacheFlushRange(&flushStart, &flushEnd);
  	AddPendingIcacheFlush(flushStart, flushEnd);
@@ -1691,7 +1654,7 @@ index 1c7a773357..fcd5037915 100644
  	compilingBlockNum_ = -1;
  
  	return true;
-@@ -239,6 +253,34 @@ void Arm64JitBackend::FlushPendingIcache() {
+@@ -310,6 +324,34 @@ void Arm64JitBackend::FlushPendingIcache() {
  	numPendingFlushes_ = 0;
  }
  
@@ -1726,7 +1689,7 @@ index 1c7a773357..fcd5037915 100644
  void Arm64JitBackend::WriteConstExit(uint32_t pc) {
  	int block_num = FindBlockByStart(pc);
  	const IRNativeBlock *nativeBlock = GetNativeBlock(block_num);
-@@ -246,6 +288,8 @@ void Arm64JitBackend::WriteConstExit(uint32_t pc) {
+@@ -317,6 +359,8 @@ void Arm64JitBackend::WriteConstExit(uint32_t pc) {
  	int exitStart = (int)GetOffset(GetCodePointer());
  	if (block_num >= 0 && jo.enableBlocklink && nativeBlock && nativeBlock->checkedOffset != 0) {
  		B(GetBasePtr() + nativeBlock->checkedOffset);
@@ -1735,7 +1698,7 @@ index 1c7a773357..fcd5037915 100644
  	} else {
  		MOVI2R(SCRATCH1, pc);
  		B(dispatcherPCInSCRATCH1_);
-@@ -374,6 +418,8 @@ bool Arm64JitBackend::DescribeCodePtr(const u8 *ptr, std::string &name) const {
+@@ -445,6 +489,8 @@ bool Arm64JitBackend::DescribeCodePtr(const u8 *ptr, std::string &name) const {
  
  void Arm64JitBackend::ClearAllBlocks() {
  	const size_t end = ClearCodeSpace(jitStartOffset_);
@@ -1745,10 +1708,10 @@ index 1c7a773357..fcd5037915 100644
  	numPendingFlushes_ = 0;
  	FlushIcacheSection(region + jitStartOffset_, region + end);
 diff --git a/Core/MIPS/ARM64/Arm64IRJit.h b/Core/MIPS/ARM64/Arm64IRJit.h
-index 3fe7b65b90..7d5b52fe67 100644
+index 5f7f702359..bb63775825 100644
 --- a/Core/MIPS/ARM64/Arm64IRJit.h
 +++ b/Core/MIPS/ARM64/Arm64IRJit.h
-@@ -75,6 +75,8 @@ class Arm64JitBackend : public Arm64Gen::ARM64CodeBlock, public IRNativeBackend
+@@ -81,6 +81,8 @@ private:
  	void FlushAll();
  
  	void WriteConstExit(uint32_t pc);
@@ -1757,8 +1720,8 @@ index 3fe7b65b90..7d5b52fe67 100644
  	void OverwriteExit(int srcOffset, int len, int block_num) override;
  
  	void CompIR_Arith(IRInst inst) override;
-@@ -173,6 +175,14 @@ class Arm64JitBackend : public Arm64Gen::ARM64CodeBlock, public IRNativeBackend
- 	const u8 *currentRoundingFunc_ = nullptr;
+@@ -185,6 +187,14 @@ private:
+ 	void *unwindTable_ = nullptr;
  
  	int jitStartOffset_ = 0;
 +
@@ -1773,10 +1736,10 @@ index 3fe7b65b90..7d5b52fe67 100644
  	// The block's instructions while compiling, for looking at the next one.
  	const IRInst *compilingInsts_ = nullptr;
 diff --git a/Core/MIPS/ARM64/Arm64VfpuDot.h b/Core/MIPS/ARM64/Arm64VfpuDot.h
-index a2d31d84e4..e69767c799 100644
+index bc21d647f1..189bf4c6e1 100644
 --- a/Core/MIPS/ARM64/Arm64VfpuDot.h
 +++ b/Core/MIPS/ARM64/Arm64VfpuDot.h
-@@ -410,4 +410,128 @@ inline const u8 *GenerateArm64VfpuMultiDot(Arm64Gen::ARM64XEmitter *e, Arm64Gen:
+@@ -446,4 +446,128 @@ inline const u8 *GenerateArm64VfpuMultiDot(Arm64Gen::ARM64XEmitter *e, Arm64Gen:
  	return start;
  }
  
@@ -1906,7 +1869,7 @@ index a2d31d84e4..e69767c799 100644
 +
  }  // namespace MIPSComp
 diff --git a/Core/SaveState.cpp b/Core/SaveState.cpp
-index 8473c39303..ec401dff39 100644
+index 2ed28ece2d..0fbae9dd6c 100644
 --- a/Core/SaveState.cpp
 +++ b/Core/SaveState.cpp
 @@ -230,8 +230,10 @@ int g_screenshotFailures;
@@ -2432,7 +2395,7 @@ diff --git a/GPU/Common/FramebufferManagerCommon.h b/GPU/Common/FramebufferManag
 index 821759ad31..bc3cac6eda 100644
 --- a/GPU/Common/FramebufferManagerCommon.h
 +++ b/GPU/Common/FramebufferManagerCommon.h
-@@ -613,7 +613,8 @@ class FramebufferManagerCommon {
+@@ -613,7 +613,8 @@ public:
  
  protected:
  	// With shadow, writes there instead of to PSP memory, at the same offsets from the buffer's address.
@@ -2443,7 +2406,7 @@ index 821759ad31..bc3cac6eda 100644
  	static int ShadowWidth(const VirtualFramebuffer *vfb) {
  		return std::min((int)vfb->bufferWidth, (int)vfb->fb_stride);
 diff --git a/GPU/Common/SoftwareTransformCommon.cpp b/GPU/Common/SoftwareTransformCommon.cpp
-index a04b2cd526..9aa33474bb 100644
+index a8d5943e2e..de67a3f63e 100644
 --- a/GPU/Common/SoftwareTransformCommon.cpp
 +++ b/GPU/Common/SoftwareTransformCommon.cpp
 @@ -158,6 +158,73 @@ static int SpriteDepalByte(const TransformedVertex &a, const TransformedVertex &
@@ -2680,7 +2643,7 @@ index e640e7a6d9..a8d6ad49d4 100644
  namespace Draw {
  	class DrawContext;
 diff --git a/GPU/GPUCommon.cpp b/GPU/GPUCommon.cpp
-index 063828b542..d144749150 100644
+index 2411de9629..af15e52f0b 100644
 --- a/GPU/GPUCommon.cpp
 +++ b/GPU/GPUCommon.cpp
 @@ -131,6 +131,7 @@ void GPUCommon::Reinitialize() {
@@ -2731,7 +2694,7 @@ index 063828b542..d144749150 100644
  				}
  				if (g_coreCollectDebugStats) {
  					gpuStats.perFrame.otherGPUCycles += cyclesExecuted;
-@@ -1147,11 +1155,271 @@ DLResult GPUCommon::ProcessDLQueue() {
+@@ -1147,11 +1155,270 @@ DLResult GPUCommon::ProcessDLQueue() {
  	drawCompleteTicks = startingTicks + cyclesExecuted;
  	busyTicks = std::max(busyTicks, drawCompleteTicks);
  
@@ -2894,19 +2857,18 @@ index 063828b542..d144749150 100644
 +	return false;
 +}
 +
-+void GPUCommon::StartDLQueue(bool lazy) {
++DLResult GPUCommon::StartDLQueue(bool lazy) {
 +	const DisplayPaceInfo pace = __DisplayGetPaceInfo();
 +	// A short list's interrupt should come right on time, not when the thread gets to it.
 +	if (!CanUseGeThread() || (!geThread_->Busy() && NextRunIsShort())) {
-+		DLResult result = ProcessDLQueue();
-+		_dbg_assert_(result != DLResult::DebugBreak);
-+		return;
++		return ProcessDLQueue();
 +	}
 +	GeThread::Job job{};
 +	job.type = GeThread::JobType::RUN;
 +	job.ticks = CoreTiming::GetTicks(currentMIPS);
 +	job.pace = pace;
 +	geThread_->Push(job, lazy);
++	return DLResult::Done;
 +}
 +
 +bool GPUCommon::QueueUpdateStall(int listid, u32 newstall) {
@@ -3004,7 +2966,7 @@ index 063828b542..d144749150 100644
  bool GPUCommon::ShouldSplitOverGe() const {
  	// Check for debugger active.
  	// We only need to do this if we want to be able to step through Ge display lists using the Ge debuggers.
-@@ -1415,10 +1683,9 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
+@@ -1415,10 +1682,9 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
  			}
  			// TODO: Technically, jump/call/ret should generate an interrupt, but before the pc change maybe?
  			if (currentList->interruptsEnabled && trigger) {
@@ -3018,7 +2980,7 @@ index 063828b542..d144749150 100644
  			}
  		}
  		break;
-@@ -1427,10 +1694,9 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
+@@ -1427,10 +1693,9 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
  		case PSP_GE_SIGNAL_HANDLER_PAUSE:
  			currentList->state = PSP_GE_DL_STATE_PAUSED;
  			if (currentList->interruptsEnabled) {
@@ -3032,7 +2994,7 @@ index 063828b542..d144749150 100644
  			}
  			break;
  
-@@ -1444,15 +1710,16 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
+@@ -1444,15 +1709,16 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
  			currentList->subIntrToken = prev & 0xFFFF;
  			UpdateState(GPUSTATE_DONE);
  
@@ -3052,7 +3014,7 @@ index 063828b542..d144749150 100644
  				// The context is restored once the finish callback has run, which gets to see the state
  				// the list left behind.  Nothing else runs before then, see InterruptEnd().
  				currentList->pendingInterrupt = true;
-@@ -1467,7 +1734,7 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
+@@ -1467,7 +1733,7 @@ void GPUCommon::Execute_End(u32 op, u32 diff) {
  				currentList->state = PSP_GE_DL_STATE_COMPLETED;
  				currentList->waitUntilTicks = startingTicks + cyclesExecuted;
  				busyTicks = std::max(busyTicks, currentList->waitUntilTicks);
@@ -3061,7 +3023,7 @@ index 063828b542..d144749150 100644
  			}
  			break;
  		}
-@@ -1489,7 +1756,7 @@ void GPUCommon::CompleteFailedList(DisplayList &list) {
+@@ -1489,7 +1755,7 @@ void GPUCommon::CompleteFailedList(DisplayList &list) {
  	list.state = PSP_GE_DL_STATE_COMPLETED;
  	list.waitUntilTicks = startingTicks + cyclesExecuted;
  	busyTicks = std::max(busyTicks, list.waitUntilTicks);
@@ -3070,7 +3032,7 @@ index 063828b542..d144749150 100644
  }
  
  void GPUCommon::Execute_BoundingBox(u32 op, u32 diff) {
-@@ -2097,6 +2364,7 @@ void GPUCommon::DoState(PointerWrap &p) {
+@@ -2104,6 +2370,7 @@ void GPUCommon::DoState(PointerWrap &p) {
  		}
  		// Video frames aren't saved, and the ones before the load are no longer in memory.
  		videos_.clear();
@@ -3079,7 +3041,7 @@ index 063828b542..d144749150 100644
  	// List 0 looks the same as no list here, but no list means an empty queue.
  	if (currentID == 0 && (dlQueue.empty() || dlQueue.front() != 0)) {
 diff --git a/GPU/GPUCommon.h b/GPU/GPUCommon.h
-index 278aee8e3b..4c64406ba1 100644
+index 5ea9d76048..971bade759 100644
 --- a/GPU/GPUCommon.h
 +++ b/GPU/GPUCommon.h
 @@ -2,6 +2,7 @@
@@ -3098,7 +3060,7 @@ index 278aee8e3b..4c64406ba1 100644
  #include "GPU/Debugger/Record.h"
  #include "GPU/Debugger/Breakpoints.h"
  #include "GPU/GPUDefinitions.h"
-@@ -61,7 +63,7 @@ class GPUCommon {
+@@ -61,7 +63,7 @@ public:
  	GPUCommon &operator=(const GPUCommon &) = delete;
  	// The constructor might run on the loader thread.
  	GPUCommon(GraphicsContext *gfxCtx, Draw::DrawContext *draw);
@@ -3107,13 +3069,13 @@ index 278aee8e3b..4c64406ba1 100644
  
  	virtual void GetStats(StringWriter &w) = 0;
  	virtual std::vector<const VirtualFramebuffer *> GetFramebufferList() const = 0;
-@@ -122,6 +124,27 @@ class GPUCommon {
+@@ -122,6 +124,27 @@ public:
  
  	DLResult ProcessDLQueue();
  
 +	// Like ProcessDLQueue, but on the GE thread if there is one. What comes out of it is only known after
 +	// getting to the GPU through the gpu pointer. A lazy run may wait a little for more work.
-+	void StartDLQueue(bool lazy = false);
++	DLResult StartDLQueue(bool lazy = false);
 +	// These may be called without waiting for the GE thread (gpu.Unsynced()).
 +	// Queues a stall address update, if that's possible. Otherwise it has to be done the normal way.
 +	bool QueueUpdateStall(int listid, u32 newstall);
@@ -3135,7 +3097,7 @@ index 278aee8e3b..4c64406ba1 100644
  	u32 UpdateStall(int listid, u32 newstall, bool *runList);
  	u32 EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<PspGeListArgs> args, bool head, bool *runList);
  	u32 DequeueList(int listid);
-@@ -432,6 +455,7 @@ class GPUCommon {
+@@ -434,6 +457,7 @@ protected:
  	void NoteVideoRange(u32 addr, u32 size, u32 rowBytes = 0);
  	void DecimateVideos();
  	std::vector<VideoInfo> videos_;
@@ -3143,7 +3105,7 @@ index 278aee8e3b..4c64406ba1 100644
  
  	int downcount;
  	u64 startingTicks;
-@@ -505,6 +529,16 @@ class GPUCommon {
+@@ -507,6 +531,16 @@ protected:
  	std::string restrictPrimRule_;
  
  private:
@@ -3550,7 +3512,7 @@ index 0000000000..cba5890b07
 +	std::thread thread_;
 +};
 diff --git a/GPU/Vulkan/GPU_Vulkan.cpp b/GPU/Vulkan/GPU_Vulkan.cpp
-index 2afb635988..437d77fb5c 100644
+index 118ef87bf2..4d3c60f647 100644
 --- a/GPU/Vulkan/GPU_Vulkan.cpp
 +++ b/GPU/Vulkan/GPU_Vulkan.cpp
 @@ -25,6 +25,7 @@
@@ -3698,10 +3660,10 @@ index 0378b3c353..71f3256330 100644
  	if (!vgpu) {
  		return;
 diff --git a/UI/FirmwareScreen.cpp b/UI/FirmwareScreen.cpp
-index d936f8f0cd..a8265cd255 100644
+index 6480bee9ef..7064c1daae 100644
 --- a/UI/FirmwareScreen.cpp
 +++ b/UI/FirmwareScreen.cpp
-@@ -202,6 +202,25 @@ void FirmwareScreen::CreateSettingsViews(UI::ViewGroup *parent, bool inPopup) {
+@@ -204,6 +204,25 @@ void FirmwareScreen::CreateSettingsViews(UI::ViewGroup *parent, bool inPopup) {
  			BrowseForUpdater();
  		});
  		install->SetEnabled(!gameRunning && !scanning);
@@ -3728,10 +3690,10 @@ index d936f8f0cd..a8265cd255 100644
  
  	if (info_.anythingInstalled) {
 diff --git a/assets/compat.ini b/assets/compat.ini
-index 2a6e09ec6d..3f118e59fc 100644
+index a724fb4fd4..26a645e881 100644
 --- a/assets/compat.ini
 +++ b/assets/compat.ini
-@@ -2351,6 +2351,17 @@ ULJS00394 = true
+@@ -2407,6 +2407,17 @@ ULJS00394 = true
  ULJS19068 = true
  NPJH50518 = true
  
@@ -3749,9 +3711,9 @@ index 2a6e09ec6d..3f118e59fc 100644
  [ColorPickingDrawSyncReadback]
  # In 3D investigation mode, the Amagoushi no Yakata games render a solid color ID picking pass, wait for it
  # with sceGeDrawSync(0) and read it from VRAM to find what the cursor is over (#22514). Read back the
-@@ -2421,6 +2432,68 @@ NPJH50440 = true
- ULUS10021 = true
- ULES00108 = true
+@@ -2548,6 +2559,68 @@ UCJS18039 = true
+ UCAS40308 = true
+ NPJG00021 = true
  
 +[LimitFlipsTo30]
 +# Limits these to 30fps by holding back their flips, unless the 30fps limit is off. For games that want to run at 60fps
@@ -6150,10 +6112,10 @@ index 9129256701..8cf1b82717 100644
  		WORKING_DIRECTORY ${SOURCE_DIR}
  		RESULT_VARIABLE exit_code
 diff --git a/unittest/JitHarness.cpp b/unittest/JitHarness.cpp
-index 3527acaffc..85486b4e4f 100644
+index d14119acf1..6826a657f9 100644
 --- a/unittest/JitHarness.cpp
 +++ b/unittest/JitHarness.cpp
-@@ -2267,9 +2267,13 @@ bool TestVFPUDotJit() {
+@@ -2268,9 +2268,13 @@ bool TestVFPUDotJit() {
  		if (!check("ARM64 dot", (DotFunc)start))
  			success = false;
  	}
@@ -6168,7 +6130,7 @@ index 3527acaffc..85486b4e4f 100644
  		const u8 *start = code.AlignCode16();
  		code.STP(INDEX_PRE, X29, X30, SP, -16);
  		code.MOV(X9, X2);
-@@ -2289,7 +2293,15 @@ bool TestVFPUDotJit() {
+@@ -2290,7 +2294,15 @@ bool TestVFPUDotJit() {
  		code.EndWrite();
  		const MultiDotFunc fn = (MultiDotFunc)start;
  
@@ -6387,10 +6349,10 @@ index 0000000000..b4f99e314b
 +	return true;
 +}
 diff --git a/unittest/UnitTest.cpp b/unittest/UnitTest.cpp
-index 55d1e2cccf..2cfa8881db 100644
+index cc435008d7..c38d0378e0 100644
 --- a/unittest/UnitTest.cpp
 +++ b/unittest/UnitTest.cpp
-@@ -4491,6 +4491,7 @@ bool TestSplineTessellation();
+@@ -4598,6 +4598,7 @@ bool TestSplineTessellation();
  bool TestGEMath();
  bool TestBoundingBoxFast();
  bool TestDepthRaster();
@@ -6398,7 +6360,7 @@ index 55d1e2cccf..2cfa8881db 100644
  bool TestDemangle();
  
  // The 8.3 short names games read out of d_private. These aren't verified against hardware yet (no
-@@ -5388,6 +5389,7 @@ TestItem availableTests[] = {
+@@ -5495,6 +5496,7 @@ TestItem availableTests[] = {
  	TEST_ITEM(VertexJit),
  	TEST_ITEM(BoundingBoxFast),
  	TEST_ITEM(DepthRaster),

@@ -20,6 +20,7 @@ set(PKG_CONFIG_EXECUTABLE /usr/bin/pkg-config)
 # instructions and a register: 2-3% of the time of PPSSPP's graphics thread.
 set(CMAKE_C_FLAGS_INIT "-O3 -fomit-frame-pointer")
 set(CMAKE_CXX_FLAGS_INIT "-O3 -fomit-frame-pointer -fno-strict-aliasing")
-set(CMAKE_EXE_LINKER_FLAGS_INIT "--ld-path=/usr/bin/aarch64-linux-gnu-ld.bfd -Wl,-rpath-link,${SYSROOT}/usr/lib/aarch64-linux-gnu -Wl,-rpath-link,${SYSROOT}/lib/aarch64-linux-gnu")
+# The sysroot first: Debian's ld also looks in its own ARM64 glibc, where libpthread is empty.
+set(CMAKE_EXE_LINKER_FLAGS_INIT "--ld-path=/usr/bin/aarch64-linux-gnu-ld.bfd -L${SYSROOT}/usr/lib/aarch64-linux-gnu -Wl,-rpath-link,${SYSROOT}/usr/lib/aarch64-linux-gnu -Wl,-rpath-link,${SYSROOT}/lib/aarch64-linux-gnu")
 set(CMAKE_SHARED_LINKER_FLAGS_INIT "${CMAKE_EXE_LINKER_FLAGS_INIT}")
 set(CMAKE_CXX_STANDARD_LIBRARIES "-lstdc++fs")
