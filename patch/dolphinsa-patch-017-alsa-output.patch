@@ -1,0 +1,512 @@
+Bring back the ALSA sound output, which upstream removed in favour of Cubeb, and make it follow
+the volume and mute settings. The consoles play through ALSA directly.
+
+diff --git a/CMake/FindALSA.cmake b/CMake/FindALSA.cmake
+new file mode 100644
+index 0000000000..45e2bccdf4
+--- /dev/null
++++ b/CMake/FindALSA.cmake
+@@ -0,0 +1,59 @@
++# Distributed under the OSI-approved BSD 3-Clause License.  See accompanying
++# file Copyright.txt or https://cmake.org/licensing for details.
++
++#.rst:
++# FindALSA
++# --------
++#
++# Find alsa
++#
++# Find the alsa libraries (asound)
++#
++# ::
++#
++#   This module defines the following variables:
++#      ALSA_FOUND       - True if ALSA_INCLUDE_DIR & ALSA_LIBRARY are found
++#      ALSA_LIBRARIES   - Set when ALSA_LIBRARY is found
++#      ALSA_INCLUDE_DIRS - Set when ALSA_INCLUDE_DIR is found
++#
++#
++#
++# ::
++#
++#      ALSA_INCLUDE_DIR - where to find asoundlib.h, etc.
++#      ALSA_LIBRARY     - the asound library
++#      ALSA_VERSION_STRING - the version of alsa found (since CMake 2.8.8)
++
++find_path(ALSA_INCLUDE_DIR NAMES alsa/asoundlib.h
++          DOC "The ALSA (asound) include directory"
++)
++
++find_library(ALSA_LIBRARY NAMES asound
++          DOC "The ALSA (asound) library"
++)
++
++if(ALSA_INCLUDE_DIR AND EXISTS "${ALSA_INCLUDE_DIR}/alsa/version.h")
++  file(STRINGS "${ALSA_INCLUDE_DIR}/alsa/version.h" alsa_version_str REGEX "^#define[\t ]+SND_LIB_VERSION_STR[\t ]+\".*\"")
++
++  string(REGEX REPLACE "^.*SND_LIB_VERSION_STR[\t ]+\"([^\"]*)\".*$" "\\1" ALSA_VERSION_STRING "${alsa_version_str}")
++  unset(alsa_version_str)
++endif()
++
++include(FindPackageHandleStandardArgs)
++FIND_PACKAGE_HANDLE_STANDARD_ARGS(ALSA
++                                  REQUIRED_VARS ALSA_LIBRARY ALSA_INCLUDE_DIR
++                                  VERSION_VAR ALSA_VERSION_STRING)
++
++if(ALSA_FOUND)
++  set( ALSA_LIBRARIES ${ALSA_LIBRARY} )
++  set( ALSA_INCLUDE_DIRS ${ALSA_INCLUDE_DIR} )
++  if(NOT TARGET ALSA::ALSA)
++    add_library(ALSA::ALSA UNKNOWN IMPORTED)
++    set_target_properties(ALSA::ALSA PROPERTIES
++      IMPORTED_LOCATION ${ALSA_LIBRARY}
++      INTERFACE_INCLUDE_DIRECTORIES ${ALSA_INCLUDE_DIR}
++    )
++  endif()
++endif()
++
++mark_as_advanced(ALSA_INCLUDE_DIR ALSA_LIBRARY)
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e10a134cfa..25ac8f2664 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -109,6 +109,7 @@ option(ENABLE_LTO "Enables Link Time Optimization" OFF)
+ option(ENABLE_GENERIC "Enables generic build that should run on any little-endian host" OFF)
+ option(ENABLE_HEADLESS "Enables running Dolphin as a headless variant" OFF)
+ option(ENABLE_DRM "Enables DRM/KMS support (Vulkan display WSI)" OFF)
++option(ENABLE_ALSA "Enables ALSA sound backend" ON)
+ option(ENABLE_CUBEB "Enables Cubeb sound backend" ON)
+ option(ENABLE_LLVM "Enables LLVM support, for disassembly" ON)
+ option(ENABLE_TESTS "Enables building the unit tests" ON)
+diff --git a/Source/Core/AudioCommon/AlsaSoundStream.cpp b/Source/Core/AudioCommon/AlsaSoundStream.cpp
+new file mode 100644
+index 0000000000..5a60f9d45a
+--- /dev/null
++++ b/Source/Core/AudioCommon/AlsaSoundStream.cpp
+@@ -0,0 +1,238 @@
++// Copyright 2009 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "AudioCommon/AlsaSoundStream.h"
++
++#include <mutex>
++
++#include "Common/Logging/Log.h"
++#include "Common/Thread.h"
++
++AlsaSound::AlsaSound()
++    : m_thread_status(ALSAThreadStatus::STOPPED), handle(nullptr),
++      frames_to_deliver(FRAME_COUNT_MIN)
++{
++}
++
++AlsaSound::~AlsaSound()
++{
++  m_thread_status.store(ALSAThreadStatus::STOPPING);
++
++  // Immediately lock and unlock mutex to prevent cv race.
++  std::unique_lock<std::mutex>{cv_m}.unlock();
++
++  // Give the opportunity to the audio thread
++  // to realize we are stopping the emulation
++  cv.notify_one();
++  if (thread.joinable())
++    thread.join();
++}
++
++bool AlsaSound::Init()
++{
++  m_thread_status.store(ALSAThreadStatus::PAUSED);
++  if (!AlsaInit())
++  {
++    m_thread_status.store(ALSAThreadStatus::STOPPED);
++    return false;
++  }
++
++  thread = std::thread(&AlsaSound::SoundLoop, this);
++  return true;
++}
++
++// Called on audio thread.
++void AlsaSound::SoundLoop()
++{
++  Common::SetCurrentThreadName("Audio thread - alsa");
++  while (m_thread_status.load() != ALSAThreadStatus::STOPPING)
++  {
++    while (m_thread_status.load() == ALSAThreadStatus::RUNNING)
++    {
++      m_mixer->Mix(mix_buffer, frames_to_deliver);
++      int rc = snd_pcm_writei(handle, mix_buffer, frames_to_deliver);
++      if (rc == -EPIPE)
++      {
++        // Underrun
++        snd_pcm_prepare(handle);
++      }
++      else if (rc < 0)
++      {
++        ERROR_LOG_FMT(AUDIO, "writei fail: {}", snd_strerror(rc));
++      }
++    }
++    if (m_thread_status.load() == ALSAThreadStatus::PAUSED)
++    {
++      snd_pcm_drop(handle);  // Stop sound output
++
++      // Block until thread status changes.
++      std::unique_lock<std::mutex> lock(cv_m);
++      cv.wait(lock, [this] { return m_thread_status.load() != ALSAThreadStatus::PAUSED; });
++
++      snd_pcm_prepare(handle);  // resume sound output
++    }
++  }
++  AlsaShutdown();
++  m_thread_status.store(ALSAThreadStatus::STOPPED);
++}
++
++bool AlsaSound::SetRunning(bool running)
++{
++  m_thread_status.store(running ? ALSAThreadStatus::RUNNING : ALSAThreadStatus::PAUSED);
++
++  // Immediately lock and unlock mutex to prevent cv race.
++  std::unique_lock<std::mutex>{cv_m}.unlock();
++
++  // Notify thread that status has changed
++  cv.notify_one();
++  return true;
++}
++
++bool AlsaSound::AlsaInit()
++{
++  unsigned int sample_rate = m_mixer->GetSampleRate();
++  int err;
++  int dir;
++  snd_pcm_sw_params_t* swparams;
++  snd_pcm_hw_params_t* hwparams;
++  snd_pcm_uframes_t buffer_size, buffer_size_max;
++  unsigned int periods;
++
++  err = snd_pcm_open(&handle, "default", SND_PCM_STREAM_PLAYBACK, 0);
++  if (err < 0)
++  {
++    ERROR_LOG_FMT(AUDIO, "Audio open error: {}", snd_strerror(err));
++    return false;
++  }
++
++  snd_pcm_hw_params_alloca(&hwparams);
++
++  err = snd_pcm_hw_params_any(handle, hwparams);
++  if (err < 0)
++  {
++    ERROR_LOG_FMT(AUDIO, "Broken configuration for this PCM: {}", snd_strerror(err));
++    return false;
++  }
++
++  err = snd_pcm_hw_params_set_access(handle, hwparams, SND_PCM_ACCESS_RW_INTERLEAVED);
++  if (err < 0)
++  {
++    ERROR_LOG_FMT(AUDIO, "Access type not available: {}", snd_strerror(err));
++    return false;
++  }
++
++  err = snd_pcm_hw_params_set_format(handle, hwparams, SND_PCM_FORMAT_S16_LE);
++  if (err < 0)
++  {
++    ERROR_LOG_FMT(AUDIO, "Sample format not available: {}", snd_strerror(err));
++    return false;
++  }
++
++  dir = 0;
++  err = snd_pcm_hw_params_set_rate_near(handle, hwparams, &sample_rate, &dir);
++  if (err < 0)
++  {
++    ERROR_LOG_FMT(AUDIO, "Rate not available: {}", snd_strerror(err));
++    return false;
++  }
++
++  err = snd_pcm_hw_params_set_channels(handle, hwparams, CHANNEL_COUNT);
++  if (err < 0)
++  {
++    ERROR_LOG_FMT(AUDIO, "Channels count not available: {}", snd_strerror(err));
++    return false;
++  }
++
++  periods = BUFFER_SIZE_MAX / FRAME_COUNT_MIN;
++  err = snd_pcm_hw_params_set_periods_max(handle, hwparams, &periods, &dir);
++  if (err < 0)
++  {
++    ERROR_LOG_FMT(AUDIO, "Cannot set maximum periods per buffer: {}", snd_strerror(err));
++    return false;
++  }
++
++  buffer_size_max = BUFFER_SIZE_MAX;
++  err = snd_pcm_hw_params_set_buffer_size_max(handle, hwparams, &buffer_size_max);
++  if (err < 0)
++  {
++    ERROR_LOG_FMT(AUDIO, "Cannot set maximum buffer size: {}", snd_strerror(err));
++    return false;
++  }
++
++  err = snd_pcm_hw_params(handle, hwparams);
++  if (err < 0)
++  {
++    ERROR_LOG_FMT(AUDIO, "Unable to install hw params: {}", snd_strerror(err));
++    return false;
++  }
++
++  err = snd_pcm_hw_params_get_buffer_size(hwparams, &buffer_size);
++  if (err < 0)
++  {
++    ERROR_LOG_FMT(AUDIO, "Cannot get buffer size: {}", snd_strerror(err));
++    return false;
++  }
++
++  err = snd_pcm_hw_params_get_periods_max(hwparams, &periods, &dir);
++  if (err < 0)
++  {
++    ERROR_LOG_FMT(AUDIO, "Cannot get periods: {}", snd_strerror(err));
++    return false;
++  }
++
++  // periods is the number of fragments alsa can wait for during one
++  // buffer_size
++  frames_to_deliver = buffer_size / periods;
++  // limit the minimum size. pulseaudio advertises a minimum of 32 samples.
++  if (frames_to_deliver < FRAME_COUNT_MIN)
++    frames_to_deliver = FRAME_COUNT_MIN;
++  // it is probably a bad idea to try to send more than one buffer of data
++  if ((unsigned int)frames_to_deliver > buffer_size)
++    frames_to_deliver = buffer_size;
++  NOTICE_LOG_FMT(AUDIO,
++                 "ALSA gave us a {} sample \"hardware\" buffer with {} periods. Will send {} "
++                 "samples per fragments.",
++                 buffer_size, periods, frames_to_deliver);
++
++  snd_pcm_sw_params_alloca(&swparams);
++
++  err = snd_pcm_sw_params_current(handle, swparams);
++  if (err < 0)
++  {
++    ERROR_LOG_FMT(AUDIO, "cannot init sw params: {}", snd_strerror(err));
++    return false;
++  }
++
++  err = snd_pcm_sw_params_set_start_threshold(handle, swparams, 0U);
++  if (err < 0)
++  {
++    ERROR_LOG_FMT(AUDIO, "cannot set start thresh: {}", snd_strerror(err));
++    return false;
++  }
++
++  err = snd_pcm_sw_params(handle, swparams);
++  if (err < 0)
++  {
++    ERROR_LOG_FMT(AUDIO, "cannot set sw params: {}", snd_strerror(err));
++    return false;
++  }
++
++  err = snd_pcm_prepare(handle);
++  if (err < 0)
++  {
++    ERROR_LOG_FMT(AUDIO, "Unable to prepare: {}", snd_strerror(err));
++    return false;
++  }
++  NOTICE_LOG_FMT(AUDIO, "ALSA successfully initialized.");
++  return true;
++}
++
++void AlsaSound::AlsaShutdown()
++{
++  if (handle != nullptr)
++  {
++    snd_pcm_drop(handle);
++    snd_pcm_close(handle);
++    handle = nullptr;
++  }
++}
+diff --git a/Source/Core/AudioCommon/AlsaSoundStream.h b/Source/Core/AudioCommon/AlsaSoundStream.h
+new file mode 100644
+index 0000000000..d3e34386a7
+--- /dev/null
++++ b/Source/Core/AudioCommon/AlsaSoundStream.h
+@@ -0,0 +1,62 @@
++// Copyright 2008 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <atomic>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
++
++#if defined(HAVE_ALSA) && HAVE_ALSA
++#include <alsa/asoundlib.h>
++#endif
++
++#include "AudioCommon/SoundStream.h"
++#include "Common/CommonTypes.h"
++
++class AlsaSound final : public SoundStream
++{
++#if defined(HAVE_ALSA) && HAVE_ALSA
++public:
++  AlsaSound();
++  ~AlsaSound() override;
++
++  bool Init() override;
++  bool SetRunning(bool running) override;
++
++  static bool IsValid() { return true; }
++
++private:
++  void SoundLoop();
++
++  // maximum number of frames the buffer can hold
++  static constexpr size_t BUFFER_SIZE_MAX = 8192;
++
++  // minimum number of frames to deliver in one transfer
++  static constexpr u32 FRAME_COUNT_MIN = 256;
++
++  // number of channels per frame
++  static constexpr u32 CHANNEL_COUNT = 2;
++
++  enum class ALSAThreadStatus
++  {
++    RUNNING,
++    PAUSED,
++    STOPPING,
++    STOPPED,
++  };
++
++  bool AlsaInit();
++  void AlsaShutdown();
++
++  s16 mix_buffer[BUFFER_SIZE_MAX * CHANNEL_COUNT];
++  std::thread thread;
++  std::atomic<ALSAThreadStatus> m_thread_status;
++  std::condition_variable cv;
++  std::mutex cv_m;
++
++  snd_pcm_t* handle;
++  unsigned int frames_to_deliver;
++#endif
++};
+diff --git a/Source/Core/AudioCommon/AudioCommon.cpp b/Source/Core/AudioCommon/AudioCommon.cpp
+index 6560f41c4f..49b0194ffa 100644
+--- a/Source/Core/AudioCommon/AudioCommon.cpp
++++ b/Source/Core/AudioCommon/AudioCommon.cpp
+@@ -6,6 +6,7 @@
+ #include <fmt/chrono.h>
+ #include <fmt/format.h>
+ 
++#include "AudioCommon/AlsaSoundStream.h"
+ #include "AudioCommon/CubebStream.h"
+ #include "AudioCommon/Mixer.h"
+ #include "AudioCommon/NullSoundStream.h"
+@@ -32,6 +33,8 @@ static std::unique_ptr<SoundStream> CreateSoundStreamForBackend(std::string_view
+     return std::make_unique<OpenALStream>();
+   else if (backend == BACKEND_NULLSOUND)
+     return std::make_unique<NullSound>();
++  else if (backend == BACKEND_ALSA && AlsaSound::IsValid())
++    return std::make_unique<AlsaSound>();
+   else if (backend == BACKEND_OPENSLES && OpenSLESStream::IsValid())
+     return std::make_unique<OpenSLESStream>();
+   else if (backend == BACKEND_WASAPI && WASAPIStream::IsValid())
+@@ -94,6 +97,12 @@ std::string GetDefaultSoundBackend()
+   if (CubebStream::IsValid())
+     return BACKEND_CUBEB;
+ #endif
++
++#if defined(__linux__)
++  if (AlsaSound::IsValid())
++    return BACKEND_ALSA;
++#endif
++
+   return BACKEND_NULLSOUND;
+ }
+ 
+@@ -109,6 +118,8 @@ std::vector<std::string> GetSoundBackends()
+   backends.emplace_back(BACKEND_NULLSOUND);
+   if (CubebStream::IsValid())
+     backends.emplace_back(BACKEND_CUBEB);
++  if (AlsaSound::IsValid())
++    backends.emplace_back(BACKEND_ALSA);
+   if (OpenALStream::IsValid())
+     backends.emplace_back(BACKEND_OPENAL);
+   if (OpenSLESStream::IsValid())
+diff --git a/Source/Core/AudioCommon/CMakeLists.txt b/Source/Core/AudioCommon/CMakeLists.txt
+index b98f1b39bf..af8b14e045 100644
+--- a/Source/Core/AudioCommon/CMakeLists.txt
++++ b/Source/Core/AudioCommon/CMakeLists.txt
+@@ -15,6 +15,23 @@ add_library(audiocommon
+   WaveFile.h
+ )
+ 
++if(ENABLE_ALSA)
++  find_package(ALSA)
++  if(ALSA_FOUND)
++    message(STATUS "ALSA found, enabling ALSA sound backend")
++    target_sources(audiocommon PRIVATE
++      AlsaSoundStream.cpp
++      AlsaSoundStream.h
++    )
++    target_link_libraries(audiocommon PRIVATE ALSA::ALSA)
++    target_compile_definitions(audiocommon PRIVATE HAVE_ALSA=1)
++  else()
++    message(STATUS "ALSA NOT found, disabling ALSA sound backend")
++  endif()
++else()
++  message(STATUS "ALSA explicitly disabled, disabling ALSA sound backend")
++endif()
++
+ if(ENABLE_CUBEB)
+   message(STATUS "Cubeb found, enabling Cubeb sound backend")
+   target_sources(audiocommon PRIVATE
+diff --git a/Source/Core/Core/Config/MainSettings.h b/Source/Core/Core/Config/MainSettings.h
+index 6317a2a0ee..aecca3c469 100644
+--- a/Source/Core/Core/Config/MainSettings.h
++++ b/Source/Core/Core/Config/MainSettings.h
+@@ -16,6 +16,7 @@
+ 
+ // DSP Backend Types
+ #define BACKEND_NULLSOUND _trans("No Audio Output")
++#define BACKEND_ALSA "ALSA"
+ #define BACKEND_CUBEB "Cubeb"
+ #define BACKEND_OPENAL "OpenAL"
+ #define BACKEND_OPENSLES "OpenSLES"
+diff --git a/Source/Core/AudioCommon/AlsaSoundStream.cpp b/Source/Core/AudioCommon/AlsaSoundStream.cpp
+index 5a60f9d45a..cf5772cf92 100644
+--- a/Source/Core/AudioCommon/AlsaSoundStream.cpp
++++ b/Source/Core/AudioCommon/AlsaSoundStream.cpp
+@@ -50,6 +50,12 @@ void AlsaSound::SoundLoop()
+     while (m_thread_status.load() == ALSAThreadStatus::RUNNING)
+     {
+       m_mixer->Mix(mix_buffer, frames_to_deliver);
++      const int volume = m_volume;
++      if (volume < 100)
++      {
++        for (u32 i = 0; i < frames_to_deliver * CHANNEL_COUNT; ++i)
++          mix_buffer[i] = static_cast<s16>(mix_buffer[i] * volume / 100);
++      }
+       int rc = snd_pcm_writei(handle, mix_buffer, frames_to_deliver);
+       if (rc == -EPIPE)
+       {
+diff --git a/Source/Core/AudioCommon/AlsaSoundStream.h b/Source/Core/AudioCommon/AlsaSoundStream.h
+index d3e34386a7..c2292c05f7 100644
+--- a/Source/Core/AudioCommon/AlsaSoundStream.h
++++ b/Source/Core/AudioCommon/AlsaSoundStream.h
+@@ -24,6 +24,7 @@ public:
+ 
+   bool Init() override;
+   bool SetRunning(bool running) override;
++  void SetVolume(int volume) override { m_volume = volume; }
+ 
+   static bool IsValid() { return true; }
+ 
+@@ -53,6 +54,7 @@ private:
+   s16 mix_buffer[BUFFER_SIZE_MAX * CHANNEL_COUNT];
+   std::thread thread;
+   std::atomic<ALSAThreadStatus> m_thread_status;
++  std::atomic<int> m_volume = 100;
+   std::condition_variable cv;
+   std::mutex cv_m;
+ 

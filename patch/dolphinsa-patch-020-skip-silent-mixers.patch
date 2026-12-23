@@ -1,0 +1,58 @@
+Mixer: skip the resampling of streams that have been silent for the whole buffer (streaming audio,
+Wii Remote speakers and so on).
+
+diff --git a/Source/Core/AudioCommon/Mixer.cpp b/Source/Core/AudioCommon/Mixer.cpp
+index 59d81892d5..5d71ea5fd1 100644
+--- a/Source/Core/AudioCommon/Mixer.cpp
++++ b/Source/Core/AudioCommon/Mixer.cpp
+@@ -63,6 +63,13 @@ void Mixer::DoState(PointerWrap& p)
+ // Executed from sound stream thread
+ void Mixer::MixerFifo::Mix(s16* samples, std::size_t num_samples)
+ {
++  if (m_silent_granules.load(std::memory_order_acquire) == MAX_GRANULE_QUEUE_SIZE)
++    return;
++
++  // Also stop if new samples stopped arriving, and what is being repeated has faded out completely.
++  if (m_queue_fading.load(std::memory_order_relaxed) && m_fade_volume < 1.0f / 0x10000)
++    return;
++
+   constexpr u32 INDEX_HALF = 0x80000000;
+   constexpr DT_s FADE_IN_RC = DT_s(0.008);
+   constexpr DT_s FADE_OUT_RC = DT_s(0.064);
+@@ -565,6 +572,12 @@ void Mixer::MixerFifo::Enqueue()
+       0.0002984010f, 0.0002102045f, 0.0001443499f, 0.0000961509f, 0.0000616906f, 0.0000377350f,
+       0.0000216492f, 0.0000113187f, 0.0000050749f, 0.0000016272f};
+ 
++  const bool is_silent = std::ranges::all_of(
++      m_next_buffer, [](const StereoPair& sample) { return sample.l == 0.0f && sample.r == 0.0f; });
++  const std::size_t silent_granules = m_silent_granules.load(std::memory_order_relaxed);
++  if (is_silent && silent_granules == MAX_GRANULE_QUEUE_SIZE)
++    return;
++
+   const std::size_t head = m_queue_head.load(std::memory_order_acquire);
+ 
+   // Check if we run out of space in the circular queue. (rare)
+@@ -584,6 +597,7 @@ void Mixer::MixerFifo::Enqueue()
+     m_queue[head][i] = m_next_buffer[(i + start_index) & GRANULE_MASK] * GRANULE_WINDOW[i];
+ 
+   m_queue_head.store(next_head, std::memory_order_release);
++  m_silent_granules.store(is_silent ? silent_granules + 1 : 0, std::memory_order_release);
+   m_queue_fading.store(false, std::memory_order_relaxed);
+   m_queue_looping.store(false, std::memory_order_relaxed);
+ }
+diff --git a/Source/Core/AudioCommon/Mixer.h b/Source/Core/AudioCommon/Mixer.h
+index 268ce01543..32013b256c 100644
+--- a/Source/Core/AudioCommon/Mixer.h
++++ b/Source/Core/AudioCommon/Mixer.h
+@@ -157,6 +157,11 @@ private:
+     std::atomic<bool> m_queue_looping{false};
+     float m_fade_volume = 1.0;
+ 
++    // How many silent granules have been enqueued since the last one which wasn't silent, up to
++    // MAX_GRANULE_QUEUE_SIZE, which means that there's nothing but silence in the queue. Most of the
++    // mixers are never used by most games, so not mixing silence makes a big difference.
++    std::atomic<std::size_t> m_silent_granules{MAX_GRANULE_QUEUE_SIZE};
++
+     void Enqueue();
+     bool Dequeue(Granule* granule);
+ 

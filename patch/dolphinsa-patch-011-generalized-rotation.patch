@@ -5,7 +5,7 @@ overlay rotates with the game. Rotation is read from console_detect -o (0/90/
 180/270) and disabled when HDMI is connected.
 
 diff --git a/Source/Core/VideoBackends/Vulkan/VKGfx.cpp b/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
-index c88e422..4bb4e18 100644
+index c88e422c98..4bb4e1848a 100644
 --- a/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
 +++ b/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
 @@ -22,6 +22,7 @@
@@ -103,7 +103,7 @@ index c88e422..4bb4e18 100644
  
  void VKGfx::BindFramebuffer(VKFramebuffer* fb)
 diff --git a/Source/Core/VideoBackends/Vulkan/VKGfx.h b/Source/Core/VideoBackends/Vulkan/VKGfx.h
-index e044bf5..5252c12 100644
+index e044bf59ca..5252c121d0 100644
 --- a/Source/Core/VideoBackends/Vulkan/VKGfx.h
 +++ b/Source/Core/VideoBackends/Vulkan/VKGfx.h
 @@ -99,6 +99,11 @@ private:
@@ -119,7 +119,7 @@ index e044bf5..5252c12 100644
    std::array<SamplerState, VideoCommon::MAX_PIXEL_SHADER_SAMPLERS> m_sampler_states = {};
  };
 diff --git a/Source/Core/VideoCommon/PostProcessing.cpp b/Source/Core/VideoCommon/PostProcessing.cpp
-index b4e80e4..4f9bc45 100644
+index b4e80e46ed..4f9bc45866 100644
 --- a/Source/Core/VideoCommon/PostProcessing.cpp
 +++ b/Source/Core/VideoCommon/PostProcessing.cpp
 @@ -3,6 +3,8 @@
@@ -278,7 +278,7 @@ index b4e80e4..4f9bc45 100644
    std::memcpy(buffer, &builtin_uniforms, sizeof(builtin_uniforms));
    buffer += sizeof(builtin_uniforms);
 diff --git a/Source/Core/VideoCommon/PostProcessing.h b/Source/Core/VideoCommon/PostProcessing.h
-index 30a0cac..fc335ce 100644
+index 30a0cac2c2..fc335ce42b 100644
 --- a/Source/Core/VideoCommon/PostProcessing.h
 +++ b/Source/Core/VideoCommon/PostProcessing.h
 @@ -20,6 +20,10 @@ class AbstractFramebuffer;
@@ -312,7 +312,7 @@ index 30a0cac..fc335ce 100644
    // Timer for determining our time value
    Common::Timer m_timer;
 diff --git a/Source/Core/VideoCommon/Present.cpp b/Source/Core/VideoCommon/Present.cpp
-index 41d05f3..1182524 100644
+index 41d05f3652..1182524c32 100644
 --- a/Source/Core/VideoCommon/Present.cpp
 +++ b/Source/Core/VideoCommon/Present.cpp
 @@ -742,7 +742,8 @@ void Presenter::UpdateDrawRectangle()
@@ -358,3 +358,25 @@ index 41d05f3..1182524 100644
    }
  }
  
+diff --git a/Source/Core/VideoBackends/Vulkan/VKGfx.cpp b/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
+index 4bb4e1848a..058c1476eb 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
+@@ -1,6 +1,9 @@
+ // Copyright 2016 Dolphin Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++// Before the Vulkan headers: with X11 enabled those bring in its macros
++#include "VideoCommon/PostProcessing.h"
++
+ #include "VideoBackends/Vulkan/VKGfx.h"
+ 
+ #include <cstddef>
+@@ -22,7 +25,6 @@
+ 
+ #include "VideoCommon/DriverDetails.h"
+ #include "VideoCommon/FramebufferManager.h"
+-#include "VideoCommon/PostProcessing.h"
+ #include "VideoCommon/Present.h"
+ #include "VideoCommon/RenderState.h"
+ #include "VideoCommon/VideoConfig.h"

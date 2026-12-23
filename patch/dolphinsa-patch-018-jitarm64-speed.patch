@@ -1,0 +1,2157 @@
+JitArm64: shorter and faster code for the in-order Cortex-A35.
+
+- Keep the downcount in a register, link blocks with two instructions and move the rarely taken
+  exits, slow paths and exception checks to the far code.
+- Convert registers from single to double precision in batches, without a call or a branch.
+- Keep the host address of a base register for loads and stores with an immediate offset, instead of
+  calculating it for each access.
+- Treat "floating point enabled and GQR0 = 0" as part of the block key instead of checking it at the
+  start of blocks.
+- Write paired stores to the graphics FIFO directly instead of through the slow path.
+
+The emulated memory and registers stay bit-identical to the unpatched JIT (compared in six games).
+
+diff --git a/Source/Core/Core/PowerPC/Gekko.h b/Source/Core/Core/PowerPC/Gekko.h
+index c90bb26a1a..9b5f8fd926 100644
+--- a/Source/Core/Core/PowerPC/Gekko.h
++++ b/Source/Core/Core/PowerPC/Gekko.h
+@@ -939,6 +939,9 @@ enum CPUEmuFeatureFlags : u32
+   FEATURE_FLAG_MSR_DR = 1 << 0,
+   FEATURE_FLAG_MSR_IR = 1 << 1,
+   FEATURE_FLAG_PERFMON = 1 << 2,
++  // MSR.FP is set and GQR0 is 0. This is almost always the case when a game is running, and lets a
++  // JIT leave out checks from the beginning of blocks.
++  FEATURE_FLAG_STANDARD_FP = 1 << 3,
+   FEATURE_FLAG_END_OF_ENUMERATION,
+ };
+ 
+diff --git a/Source/Core/Core/PowerPC/Interpreter/Interpreter_SystemRegisters.cpp b/Source/Core/Core/PowerPC/Interpreter/Interpreter_SystemRegisters.cpp
+index 8f30be84f4..16a538e6cd 100644
+--- a/Source/Core/Core/PowerPC/Interpreter/Interpreter_SystemRegisters.cpp
++++ b/Source/Core/Core/PowerPC/Interpreter/Interpreter_SystemRegisters.cpp
+@@ -399,6 +399,8 @@ void Interpreter::mtspr(Interpreter& interpreter, UGeckoInstruction inst)
+ 
+   // Graphics Quantization Registers
+   case SPR_GQR0:
++    GQR0Updated(ppc_state);
++    break;
+   case SPR_GQR0 + 1:
+   case SPR_GQR0 + 2:
+   case SPR_GQR0 + 3:
+diff --git a/Source/Core/Core/PowerPC/JitArm64/Jit.cpp b/Source/Core/Core/PowerPC/JitArm64/Jit.cpp
+index eb055393e4..221d7666f4 100644
+--- a/Source/Core/Core/PowerPC/JitArm64/Jit.cpp
++++ b/Source/Core/Core/PowerPC/JitArm64/Jit.cpp
+@@ -149,7 +149,11 @@ bool JitArm64::HandleFault(uintptr_t access_address, SContext* ctx)
+       const uintptr_t memory_base = reinterpret_cast<uintptr_t>(
+           m_ppc_state.msr.DR ? memory.GetLogicalBase() : memory.GetPhysicalBase());
+ 
+-      if (access_address < memory_base || access_address >= memory_base + 0x1'0000'0000)
++      // An access using HostMemoryOperand which wraps around ends up in the guard area next to the
++      // emulated address space. The slow access code wraps the address correctly.
++      constexpr uintptr_t MAX_OFFSET = 0x8000;
++      if (access_address < memory_base - MAX_OFFSET ||
++          access_address >= memory_base + 0x1'0000'0000 + MAX_OFFSET)
+       {
+         ERROR_LOG_FMT(DYNA_REC,
+                       "JitArm64 address calculation overflowed. This should never happen! "
+@@ -353,9 +357,21 @@ void JitArm64::Cleanup()
+     LDP(IndexType::Signed, ARM64Reg::X0, ARM64Reg::X1, PPC_REG, PPCSTATE_OFF(gather_pipe_ptr));
+     SUB(ARM64Reg::X0, ARM64Reg::X0, ARM64Reg::X1);
+     CMP(ARM64Reg::X0, GPFifo::GATHER_PIPE_SIZE);
+-    FixupBranch exit = B(CC_LT);
+-    ABI_CallFunction(&GPFifo::UpdateGatherPipe, &m_system.GetGPFifo());
+-    SetJumpTarget(exit);
++    if (IsInFarCode())
++    {
++      FixupBranch exit = B(CC_LT);
++      BL(m_update_gather_pipe);
++      SetJumpTarget(exit);
++    }
++    else
++    {
++      FixupBranch update = B(CC_GE);
++      const u8* const done = GetCodePtr();
++      SwitchToFarCodeWithBranch(update);
++      BL(m_update_gather_pipe);
++      B(done);
++      SwitchToNearCode();
++    }
+   }
+ 
+   if (m_ppc_state.feature_flags & FEATURE_FLAG_PERFMON)
+@@ -367,9 +383,25 @@ void JitArm64::Cleanup()
+ 
+ void JitArm64::DoDownCount()
+ {
+-  LDR(IndexType::Unsigned, ARM64Reg::W0, PPC_REG, PPCSTATE_OFF(downcount));
+-  SUBSI2R(ARM64Reg::W0, ARM64Reg::W0, js.downcountAmount, ARM64Reg::W1);
+-  STR(IndexType::Unsigned, ARM64Reg::W0, PPC_REG, PPCSTATE_OFF(downcount));
++  SUBSI2R(DOWNCOUNT_REG, DOWNCOUNT_REG, js.downcountAmount, ARM64Reg::W1);
++}
++
++void JitArm64::SwitchToFarCodeWithBranch(const FixupBranch& branch)
++{
++  DEBUG_ASSERT(!IsInFarCode());
++  SwitchToFarCode();
++  m_far_branches.push_back({branch, GetCodePtr()});
++}
++
++void JitArm64::WriteFarBranches()
++{
++  DEBUG_ASSERT(!IsInFarCode());
++  for (const FarBranch& far_branch : m_far_branches)
++  {
++    SetJumpTarget(far_branch.branch);
++    B(far_branch.target);
++  }
++  m_far_branches.clear();
+ }
+ 
+ void JitArm64::ResetStack()
+@@ -430,8 +462,20 @@ void JitArm64::EmitUpdateMembase()
+   LDR(IndexType::Unsigned, MEM_REG, PPC_REG, PPCSTATE_OFF(mem_ptr));
+ }
+ 
++// Sets the register to FEATURE_FLAG_STANDARD_FP if GQR0 is 0, otherwise to 0.
++void JitArm64::EmitStandardFPFeatureFlag(ARM64Reg reg)
++{
++  static_assert(FEATURE_FLAG_STANDARD_FP == 1 << 3);
++  LDR(IndexType::Unsigned, reg, PPC_REG, PPCSTATE_OFF_SPR(SPR_GQR0));
++  CLZ(reg, reg);
++  LSR(reg, reg, 5);
++  LSL(reg, reg, 3);
++}
++
+ void JitArm64::MSRUpdated(u32 msr)
+ {
++  gpr.DiscardHostAddresses(BitSet32::AllTrue());
++
+   // Update mem_ptr
+   auto& memory = m_system.GetMemory();
+   MOVP2R(MEM_REG,
+@@ -445,9 +489,23 @@ void JitArm64::MSRUpdated(u32 msr)
+   static_assert(UReg_MSR{}.IR.StartBit() == 5);
+   static_assert(FEATURE_FLAG_MSR_DR == 1 << 0);
+   static_assert(FEATURE_FLAG_MSR_IR == 1 << 1);
+-  const u32 other_feature_flags = m_ppc_state.feature_flags & ~0x3;
+-  const u32 feature_flags = other_feature_flags | ((msr >> 4) & 0x3);
+-  if (feature_flags == 0)
++  const u32 other_feature_flags = m_ppc_state.feature_flags & FEATURE_FLAG_PERFMON;
++  u32 feature_flags = other_feature_flags | ((msr >> 4) & 0x3);
++
++  // If the block was compiled for FEATURE_FLAG_STANDARD_FP, GQR0 is known to be 0.
++  const bool gqr0_is_zero = (m_ppc_state.feature_flags & FEATURE_FLAG_STANDARD_FP) != 0;
++  if (UReg_MSR(msr).FP && gqr0_is_zero)
++    feature_flags |= FEATURE_FLAG_STANDARD_FP;
++
++  if (UReg_MSR(msr).FP && !gqr0_is_zero)
++  {
++    auto WA = gpr.GetScopedReg();
++    EmitStandardFPFeatureFlag(WA);
++    if (feature_flags != 0)
++      ORR(WA, WA, LogicalImm(feature_flags, GPRSize::B32));
++    STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(feature_flags));
++  }
++  else if (feature_flags == 0)
+   {
+     STR(IndexType::Unsigned, ARM64Reg::WZR, PPC_REG, PPCSTATE_OFF(feature_flags));
+   }
+@@ -476,6 +534,8 @@ void JitArm64::MSRUpdated(u32 msr)
+ 
+ void JitArm64::MSRUpdated(ARM64Reg msr)
+ {
++  gpr.DiscardHostAddresses(BitSet32::AllTrue());
++
+   auto WA = gpr.GetScopedReg();
+   ARM64Reg XA = EncodeRegTo64(WA);
+ 
+@@ -492,8 +552,15 @@ void JitArm64::MSRUpdated(ARM64Reg msr)
+   static_assert(UReg_MSR{}.IR.StartBit() == 5);
+   static_assert(FEATURE_FLAG_MSR_DR == 1 << 0);
+   static_assert(FEATURE_FLAG_MSR_IR == 1 << 1);
+-  const u32 other_feature_flags = m_ppc_state.feature_flags & ~0x3;
+-  UBFX(WA, msr, 4, 2);
++  const u32 other_feature_flags = m_ppc_state.feature_flags & FEATURE_FLAG_PERFMON;
++  {
++    auto WB = gpr.GetScopedReg();
++    EmitStandardFPFeatureFlag(WB);
++    static_assert(UReg_MSR{}.FP.StartBit() == 13);
++    AND(WB, WB, msr, ArithOption(msr, ShiftType::LSR, 13 - 3));
++    UBFX(WA, msr, 4, 2);
++    ORR(WA, WA, WB);
++  }
+   if (other_feature_flags != 0)
+     ORR(WA, WA, LogicalImm(other_feature_flags, GPRSize::B32));
+   STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(feature_flags));
+@@ -549,7 +616,7 @@ void JitArm64::WriteExit(u32 destination, bool LK, u32 exit_address_after_return
+     STP(IndexType::Pre, ARM64Reg::X0, reg_to_push, ARM64Reg::SP, -16);
+   }
+ 
+-  constexpr size_t primary_farcode_size = 3 * sizeof(u32);
++  constexpr size_t farcode_size = 3 * sizeof(u32);
+   const bool switch_to_far_code = !IsInFarCode();
+   const u8* primary_farcode_addr;
+   if (switch_to_far_code)
+@@ -563,7 +630,7 @@ void JitArm64::WriteExit(u32 destination, bool LK, u32 exit_address_after_return
+     primary_farcode_addr = GetCodePtr() + JitArm64BlockCache::BLOCK_LINK_SIZE +
+                            (LK ? JitArm64BlockCache::BLOCK_LINK_SIZE : 0);
+   }
+-  const u8* return_farcode_addr = primary_farcode_addr + primary_farcode_size;
++  const u8* return_farcode_addr = primary_farcode_addr + farcode_size;
+ 
+   JitBlock* b = js.curBlock;
+   JitBlock::LinkData linkData;
+@@ -572,6 +639,7 @@ void JitArm64::WriteExit(u32 destination, bool LK, u32 exit_address_after_return
+   linkData.linkStatus = false;
+   linkData.call = LK;
+   linkData.exitFarcode = primary_farcode_addr;
++  linkData.exitStub = switch_to_far_code ? nullptr : primary_farcode_addr;
+   b->linkData.push_back(linkData);
+ 
+   blocks.WriteLinkBlock(*this, linkData);
+@@ -586,6 +654,7 @@ void JitArm64::WriteExit(u32 destination, bool LK, u32 exit_address_after_return
+     linkData.linkStatus = false;
+     linkData.call = false;
+     linkData.exitFarcode = return_farcode_addr;
++    linkData.exitStub = switch_to_far_code ? nullptr : return_farcode_addr;
+     b->linkData.push_back(linkData);
+ 
+     blocks.WriteLinkBlock(*this, linkData);
+@@ -595,18 +664,15 @@ void JitArm64::WriteExit(u32 destination, bool LK, u32 exit_address_after_return
+     SwitchToFarCode();
+   DEBUG_ASSERT(GetCodePtr() == primary_farcode_addr || HasWriteFailed());
+   MOVI2R(DISPATCHER_PC, destination);
+-  if (LK)
+-    BL(GetAsmRoutines()->do_timing);
+-  else
+-    B(GetAsmRoutines()->do_timing);
++  B(GetAsmRoutines()->dispatcher);
+ 
+   if (LK)
+   {
+-    if (GetCodePtr() == return_farcode_addr - sizeof(u32))
++    while (GetCodePtr() < return_farcode_addr && !HasWriteFailed())
+       BRK(101);
+     DEBUG_ASSERT(GetCodePtr() == return_farcode_addr || HasWriteFailed());
+     MOVI2R(DISPATCHER_PC, exit_address_after_return);
+-    B(GetAsmRoutines()->do_timing);
++    B(GetAsmRoutines()->dispatcher);
+   }
+ 
+   if (switch_to_far_code)
+@@ -677,6 +743,7 @@ void JitArm64::WriteExit(Arm64Gen::ARM64Reg dest, bool LK, u32 exit_address_afte
+     {
+       linkData.exitFarcode = GetCodePtr() + JitArm64BlockCache::BLOCK_LINK_SIZE;
+     }
++    linkData.exitStub = switch_to_far_code ? nullptr : linkData.exitFarcode;
+     b->linkData.push_back(linkData);
+ 
+     blocks.WriteLinkBlock(*this, linkData);
+@@ -684,7 +751,7 @@ void JitArm64::WriteExit(Arm64Gen::ARM64Reg dest, bool LK, u32 exit_address_afte
+     if (switch_to_far_code)
+       SwitchToFarCode();
+     MOVI2R(DISPATCHER_PC, exit_address_after_return);
+-    B(GetAsmRoutines()->do_timing);
++    B(GetAsmRoutines()->dispatcher);
+     if (switch_to_far_code)
+       SwitchToNearCode();
+   }
+@@ -763,6 +830,7 @@ void JitArm64::FakeLKExit(u32 exit_address_after_return, ARM64Reg exit_address_a
+   {
+     linkData.exitFarcode = GetCodePtr() + JitArm64BlockCache::BLOCK_LINK_SIZE;
+   }
++  linkData.exitStub = switch_to_far_code ? nullptr : linkData.exitFarcode;
+   b->linkData.push_back(linkData);
+ 
+   blocks.WriteLinkBlock(*this, linkData);
+@@ -770,7 +838,7 @@ void JitArm64::FakeLKExit(u32 exit_address_after_return, ARM64Reg exit_address_a
+   if (switch_to_far_code)
+     SwitchToFarCode();
+   MOVI2R(DISPATCHER_PC, exit_address_after_return);
+-  B(GetAsmRoutines()->do_timing);
++  B(GetAsmRoutines()->dispatcher);
+   if (switch_to_far_code)
+     SwitchToNearCode();
+ 
+@@ -809,17 +877,24 @@ void JitArm64::WriteBLRExit(Arm64Gen::ARM64Reg dest)
+   }
+   FixupBranch no_match = B(CC_NEQ);
+ 
+-  DoDownCount();  // overwrites X0 + X1
++  DoDownCount();  // overwrites X1
+ 
+   RET(ARM64Reg::X2);
+ 
+-  SetJumpTarget(no_match);
++  const bool switch_to_far_code = !IsInFarCode();
++  if (switch_to_far_code)
++    SwitchToFarCodeWithBranch(no_match);
++  else
++    SetJumpTarget(no_match);
+ 
+   ResetStack();
+ 
+   DoDownCount();
+ 
+   B(dispatcher);
++
++  if (switch_to_far_code)
++    SwitchToNearCode();
+ }
+ 
+ void JitArm64::WriteExceptionExit(u32 destination, bool only_external, bool always_exception)
+@@ -878,16 +953,13 @@ void JitArm64::WriteConditionalExceptionExit(int exception, ARM64Reg temp_gpr, A
+                                              u64 increment_sp_on_exit)
+ {
+   LDR(IndexType::Unsigned, temp_gpr, PPC_REG, PPCSTATE_OFF(Exceptions));
+-  FixupBranch no_exception = TBZ(temp_gpr, MathUtil::IntLog2(exception));
+ 
+   const bool switch_to_far_code = !IsInFarCode();
+-
++  FixupBranch no_exception;
+   if (switch_to_far_code)
+-  {
+-    FixupBranch handle_exception = B();
+-    SwitchToFarCode();
+-    SetJumpTarget(handle_exception);
+-  }
++    SwitchToFarCodeWithBranch(TBNZ(temp_gpr, MathUtil::IntLog2(exception)));
++  else
++    no_exception = TBZ(temp_gpr, MathUtil::IntLog2(exception));
+ 
+   if (increment_sp_on_exit != 0)
+     ADDI2R(ARM64Reg::SP, ARM64Reg::SP, increment_sp_on_exit, temp_gpr);
+@@ -899,8 +971,8 @@ void JitArm64::WriteConditionalExceptionExit(int exception, ARM64Reg temp_gpr, A
+ 
+   if (switch_to_far_code)
+     SwitchToNearCode();
+-
+-  SetJumpTarget(no_exception);
++  else
++    SetJumpTarget(no_exception);
+ }
+ 
+ bool JitArm64::HandleFunctionHooking(u32 address)
+@@ -1170,7 +1242,8 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+   auto& cpu = m_system.GetCPU();
+ 
+   js.isLastInstruction = false;
+-  js.firstFPInstructionFound = false;
++  const bool standard_fp = (m_ppc_state.feature_flags & FEATURE_FLAG_STANDARD_FP) != 0;
++  js.firstFPInstructionFound = standard_fp;
+   js.assumeNoPairedQuantize = false;
+   js.blockStart = em_address;
+   js.fifoBytesSinceCheck = 0;
+@@ -1182,6 +1255,7 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+   js.numLoadStoreInst = 0;
+   js.numFloatingPointInst = 0;
+   m_fault_to_handler_temp.clear();
++  m_far_branches.clear();
+ 
+   b->normalEntry = GetWritableCodePtr();
+ 
+@@ -1197,7 +1271,9 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+   js.constantGqrValid = BitSet8();
+   if (!js.pairedQuantizeAddresses.TestBit(js.blockStart / sizeof(UGeckoInstruction)))
+   {
+-    const BitSet8 gqr_static = code_block.m_gqr_used & ~code_block.m_gqr_modified;
++    BitSet8 gqr_static = code_block.m_gqr_used & ~code_block.m_gqr_modified;
++    if (standard_fp)
++      gqr_static[0] = false;
+     if (gqr_static)
+     {
+       std::vector<FixupBranch> fails;
+@@ -1206,24 +1282,21 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+         const u32 value = GQR(m_ppc_state, gqr);
+         js.constantGqr[gqr] = value;
+         LDR(IndexType::Unsigned, ARM64Reg::W0, PPC_REG, PPCSTATE_OFF_SPR(SPR_GQR0 + gqr));
+-        FixupBranch no_fail;
+         if (value == 0)
+         {
+-          no_fail = CBZ(ARM64Reg::W0);
++          fails.push_back(CBNZ(ARM64Reg::W0));
+         }
+         else
+         {
+           MOVI2R(ARM64Reg::W1, value);
+           CMP(ARM64Reg::W0, ARM64Reg::W1);
+-          no_fail = B(CC_EQ);
++          fails.push_back(B(CC_NEQ));
+         }
+-        fails.push_back(B());
+-        SetJumpTarget(no_fail);
+       }
+ 
+       SwitchToFarCode();
+-      for (FixupBranch& fail : fails)
+-        SetJumpTarget(fail);
++      for (const FixupBranch& fail : fails)
++        m_far_branches.push_back({fail, GetCodePtr()});
+       MOVI2R(DISPATCHER_PC, js.blockStart);
+       STR(IndexType::Unsigned, DISPATCHER_PC, PPC_REG, PPCSTATE_OFF(pc));
+       ABI_CallFunction(&JitInterface::CompileExceptionCheckFromJIT, &m_system.GetJitInterface(),
+@@ -1235,6 +1308,12 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+     }
+   }
+ 
++  if (standard_fp && !code_block.m_gqr_modified[0])
++  {
++    js.constantGqr[0] = 0;
++    js.constantGqrValid[0] = true;
++  }
++
+   gpr.Start(js.gpa);
+   fpr.Start(js.fpa);
+ 
+@@ -1254,6 +1333,15 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+     js.op = &op;
+     js.fpr_is_store_safe = op.fprIsStoreSafeBeforeInst;
+     js.instructionsLeft = (code_block.m_num_instructions - 1) - i;
++
++    // TBZ and TBNZ can only reach 32 KiB.
++    if (!m_far_branches.empty() && GetCodePtr() - m_far_branches.front().branch.ptr > 0x5000)
++    {
++      const FixupBranch skip = B();
++      WriteFarBranches();
++      SetJumpTarget(skip);
++    }
++
+     const GekkoOPInfo* opinfo = op.opinfo;
+     js.downcountAmount += opinfo->num_cycles;
+     js.isLastInstruction = i == (code_block.m_num_instructions - 1);
+@@ -1303,12 +1391,12 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+         ARM64Reg XA = EncodeRegTo64(WA);
+ 
+         LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(Exceptions));
+-        FixupBranch no_ext_exception = TBZ(WA, MathUtil::IntLog2(EXCEPTION_EXTERNAL_INT));
+-        FixupBranch exception = B();
++        FixupBranch exception = TBNZ(WA, MathUtil::IntLog2(EXCEPTION_EXTERNAL_INT));
++        const u8* const near_continue = GetCodePtr();
+         SwitchToFarCode();
+         const u8* done_here = GetCodePtr();
+-        FixupBranch exit = B();
+-        SetJumpTarget(exception);
++        B(near_continue);
++        m_far_branches.push_back({exception, GetCodePtr()});
+         LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(msr));
+         TBZ(WA, 15, done_here);  // MSR.EE
+         LDR(IndexType::Unsigned, WA, XA,
+@@ -1323,8 +1411,6 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+         fpr.Flush(FlushMode::MaintainState, ARM64Reg::INVALID_REG);
+         WriteExceptionExit(js.compilerPC, true, true);
+         SwitchToNearCode();
+-        SetJumpTarget(no_ext_exception);
+-        SetJumpTarget(exit);
+       }
+     }
+ 
+@@ -1377,16 +1463,11 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+ 
+       if ((opinfo->flags & FL_USE_FPU) && !js.firstFPInstructionFound)
+       {
+-        FixupBranch b1;
+         // This instruction uses FPU - needs to add FP exception bailout
+         {
+           auto WA = gpr.GetScopedReg();
+           LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(msr));
+-          b1 = TBNZ(WA, 13);  // Test FP enabled bit
+-
+-          FixupBranch far_addr = B();
+-          SwitchToFarCode();
+-          SetJumpTarget(far_addr);
++          SwitchToFarCodeWithBranch(TBZ(WA, 13));  // Test FP enabled bit
+ 
+           gpr.Flush(FlushMode::MaintainState, WA);
+           fpr.Flush(FlushMode::MaintainState, ARM64Reg::INVALID_REG);
+@@ -1400,8 +1481,6 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+ 
+         SwitchToNearCode();
+ 
+-        SetJumpTarget(b1);
+-
+         js.firstFPInstructionFound = true;
+       }
+ 
+@@ -1454,6 +1533,7 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+         gpr.DiscardRegisters(op.gprDiscardable);
+         fpr.DiscardRegisters(op.fprDiscardable);
+         gpr.DiscardCRRegisters(op.crDiscardable);
++        gpr.DiscardHostAddresses(~op.gprWillBeRead);
+       }
+       gpr.FlushRegisters(~(op.gprWillBeRead | op.gprWillBeWritten) & (op.regsIn | op.regsOut),
+                          FlushMode::Full);
+@@ -1484,6 +1564,17 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+     WriteExit(nextPC);
+   }
+ 
++  WriteFarBranches();
++  for (JitBlock::LinkData& link : b->linkData)
++  {
++    // Exits in far code already have their exitFarcode nearby.
++    if (link.exitStub)
++      continue;
++
++    link.exitStub = GetCodePtr();
++    B(link.exitFarcode);
++  }
++
+   if (HasWriteFailed() || m_far_code.HasWriteFailed())
+   {
+     if (HasWriteFailed())
+diff --git a/Source/Core/Core/PowerPC/JitArm64/Jit.h b/Source/Core/Core/PowerPC/JitArm64/Jit.h
+index ebbae0205d..59d86ec886 100644
+--- a/Source/Core/Core/PowerPC/JitArm64/Jit.h
++++ b/Source/Core/Core/PowerPC/JitArm64/Jit.h
+@@ -6,6 +6,7 @@
+ #include <cstddef>
+ #include <map>
+ #include <optional>
++#include <span>
+ #include <vector>
+ 
+ #include "Common/Arm64Emitter.h"
+@@ -184,6 +185,19 @@ public:
+                                  Arm64Gen::ARM64Reg src_reg,
+                                  Arm64Gen::ARM64Reg scratch_reg = Arm64Gen::ARM64Reg::INVALID_REG);
+ 
++  struct SingleToDouble
++  {
++    Arm64Gen::ARM64Reg dest_reg;  // must not be equal to src_reg
++    Arm64Gen::ARM64Reg src_reg;
++    Arm64Gen::ARM64Reg scratch_reg;
++    bool pair;  // if false, the upper half of dest_reg will contain garbage
++  };
++  // Bit-exact conversion of several registers at once. Must not be called while writing far code.
++  void ConvertSinglesToDoubles(std::span<const SingleToDouble> regs);
++
++  bool IsInFarCode() const { return m_in_far_code; }
++  bool CanAllocateGPR() const { return gpr.GetUnlockedRegisterCount() > 0; }
++
+   void FloatCompare(UGeckoInstruction inst, bool upper = false);
+ 
+   bool IsFPRStoreSafe(size_t guest_reg) const;
+@@ -224,8 +238,6 @@ protected:
+     m_in_far_code = false;
+   }
+ 
+-  bool IsInFarCode() const { return m_in_far_code; }
+-
+   // Dump a memory range of code
+   void DumpCode(const u8* start, const u8* end);
+ 
+@@ -276,9 +288,34 @@ protected:
+   //   clobbered if mode != AlwaysFastAccess.
+   // - If !emitting_routine && mode != AlwaysFastAccess && jo.memcheck, X30 must not
+   //   contain a guest register.
++  //
++  // If host_operand is specified, the fast access uses it instead of addr. The slow access code
++  // then calculates addr by itself, so the register doesn't have to be set by the caller.
++  struct HostMemoryOperand
++  {
++    Arm64Gen::ARM64Reg base;
++    Arm64Gen::ARM64Reg index;  // if not INVALID_REG, this 32-bit register is used, not the offset
++    s32 offset;
++    Arm64Gen::ARM64Reg guest_reg;
++    s32 guest_offset;
++  };
+   void EmitBackpatchRoutine(u32 flags, MemAccessMode mode, Arm64Gen::ARM64Reg RS,
+                             Arm64Gen::ARM64Reg addr, BitSet32 gprs_to_push = BitSet32(0),
+-                            BitSet32 fprs_to_push = BitSet32(0), bool emitting_routine = false);
++                            BitSet32 fprs_to_push = BitSet32(0), bool emitting_routine = false,
++                            const std::optional<HostMemoryOperand>& host_operand = std::nullopt);
++
++  // Tries to get an operand for accessing the memory at gpr[a] + offset which doesn't need an
++  // instruction for calculating the address, or where the calculation can be shared with other
++  // instructions. Set used_again to true if the caller knows that there will be more accesses
++  // using the same register, or to false if gpr[a] is going to be overwritten. Always succeeds if
++  // CanUseHostMemoryOperand returns true and the offset is 0.
++  std::optional<HostMemoryOperand> GetHostMemoryOperand(u32 a, s32 offset, u32 flags,
++                                                        std::optional<bool> used_again = {});
++  // The same, but for instructions which can write the address back to gpr[a]. If that is needed
++  // and this function returns an operand, gpr[a] has been written, and update has been set to false.
++  std::optional<HostMemoryOperand> GetHostMemoryOperandWithUpdate(u32 a, s32 offset, u32 flags,
++                                                                  bool* update);
++  bool CanUseHostMemoryOperand(u32 a) const;
+ 
+   // temp_gpr must be a valid register, but temp_fpr can be INVALID_REG.
+   void FlushPPCStateBeforeSlowAccess(Arm64Gen::ARM64Reg temp_gpr, Arm64Gen::ARM64Reg temp_fpr);
+@@ -302,6 +339,23 @@ protected:
+   // If either near code or far code is full, returns std::nullopt.
+   std::optional<size_t> SetEmitterStateToFreeCodeRegion();
+ 
++  // Calls a C++ function which may use ppcState.downcount. While JIT code is running, the current
++  // value is in DOWNCOUNT_REG.
++  template <typename Function, typename... Args>
++  void ABI_CallFunction(Function func, Args... args)
++  {
++    STR(Arm64Gen::IndexType::Unsigned, DOWNCOUNT_REG, PPC_REG, PPCSTATE_OFF(downcount));
++    ARM64CodeBlock::ABI_CallFunction(func, args...);
++    LDR(Arm64Gen::IndexType::Unsigned, DOWNCOUNT_REG, PPC_REG, PPCSTATE_OFF(downcount));
++  }
++
++  // For branches which are rarely taken: Starts writing far code, and makes the given branch end up
++  // there. Unlike a normal branch, a conditional branch can't reach far code, so it goes through an
++  // unconditional branch which is placed at the end of the block, away from the hot code.
++  // Must not be called while already writing far code.
++  void SwitchToFarCodeWithBranch(const Arm64Gen::FixupBranch& branch);
++  void WriteFarBranches();
++
+   void DoDownCount();
+   void Cleanup();
+   void ResetStack();
+@@ -316,6 +370,7 @@ protected:
+ 
+   // AsmRoutines
+   void GenerateAsm();
++  void GenerateUpdateGatherPipe();
+   void GenerateCommonAsm();
+   void GenerateFres();
+   void GenerateFrsqrte();
+@@ -328,6 +383,7 @@ protected:
+   void GenerateQuantizedStores();
+ 
+   void EmitUpdateMembase();
++  void EmitStandardFPFeatureFlag(Arm64Gen::ARM64Reg reg);
+   void MSRUpdated(u32 msr);
+   void MSRUpdated(Arm64Gen::ARM64Reg msr);
+ 
+@@ -436,6 +492,14 @@ protected:
+   Arm64Gen::ARM64CodeBlock m_far_code;
+   bool m_in_far_code = false;
+ 
++  struct FarBranch
++  {
++    Arm64Gen::FixupBranch branch;
++    const u8* target;
++  };
++  std::vector<FarBranch> m_far_branches;
++  const u8* m_update_gather_pipe = nullptr;
++
+   // Backed up when we switch to far code.
+   u8* m_near_code = nullptr;
+   u8* m_near_code_end = nullptr;
+diff --git a/Source/Core/Core/PowerPC/JitArm64/JitArm64Cache.cpp b/Source/Core/Core/PowerPC/JitArm64/JitArm64Cache.cpp
+index e1d0f46798..38a9f7a0d2 100644
+--- a/Source/Core/Core/PowerPC/JitArm64/JitArm64Cache.cpp
++++ b/Source/Core/Core/PowerPC/JitArm64/JitArm64Cache.cpp
+@@ -24,49 +24,41 @@ void JitArm64BlockCache::WriteLinkBlock(Arm64Gen::ARM64XEmitter& emit,
+ {
+   const u8* start = emit.GetCodePtr();
+ 
++  // The flags contain the result of subtracting from the downcount. The far code loads
++  // DISPATCHER_PC and jumps to the dispatcher, which checks the flags.
+   if (!dest)
+   {
+-    emit.MOVI2R(DISPATCHER_PC, source.exitAddress);
+     if (source.call)
+     {
+-      if (emit.GetCodePtr() == start + BLOCK_LINK_FAST_BL_OFFSET - sizeof(u32))
+-        emit.NOP();
++      emit.NOP();
+       DEBUG_ASSERT(emit.GetCodePtr() == start + BLOCK_LINK_FAST_BL_OFFSET || emit.HasWriteFailed());
+-      emit.BL(m_jit.GetAsmRoutines()->dispatcher);
++      emit.BL(source.exitFarcode);
+     }
+     else
+     {
+-      emit.B(m_jit.GetAsmRoutines()->dispatcher);
++      emit.B(source.exitFarcode);
+     }
+   }
+   else
+   {
++    const s64 block_distance = ((s64)dest->normalEntry - (s64)emit.GetCodePtr()) >> 2;
+     if (source.call)
+     {
+-      // The "fast" BL should be the last instruction, so that the return address matches the
++      // The BL should be the last instruction, so that the return address matches the
+       // address that was pushed onto the stack by the function that called WriteLinkBlock
+-      FixupBranch fast = emit.B(CC_GT);
+-      emit.B(source.exitFarcode);
++      emit.B(CC_LE, source.exitStub);
+       DEBUG_ASSERT(emit.GetCodePtr() == start + BLOCK_LINK_FAST_BL_OFFSET || emit.HasWriteFailed());
+-      emit.SetJumpTarget(fast);
+       emit.BL(dest->normalEntry);
+     }
++    else if (block_distance >= -0x40000 && block_distance <= 0x3FFFF)
++    {
++      emit.B(CC_GT, dest->normalEntry);
++      emit.B(source.exitFarcode);
++    }
+     else
+     {
+-      // Are we able to jump directly to the block?
+-      s64 block_distance = ((s64)dest->normalEntry - (s64)emit.GetCodePtr()) >> 2;
+-      if (block_distance >= -0x40000 && block_distance <= 0x3FFFF)
+-      {
+-        emit.B(CC_GT, dest->normalEntry);
+-        emit.B(source.exitFarcode);
+-      }
+-      else
+-      {
+-        FixupBranch slow = emit.B(CC_LE);
+-        emit.B(dest->normalEntry);
+-        emit.SetJumpTarget(slow);
+-        emit.B(source.exitFarcode);
+-      }
++      emit.B(CC_LE, source.exitStub);
++      emit.B(dest->normalEntry);
+     }
+   }
+ 
+diff --git a/Source/Core/Core/PowerPC/JitArm64/JitArm64Cache.h b/Source/Core/Core/PowerPC/JitArm64/JitArm64Cache.h
+index 9e9f25141a..8fefaa1188 100644
+--- a/Source/Core/Core/PowerPC/JitArm64/JitArm64Cache.h
++++ b/Source/Core/Core/PowerPC/JitArm64/JitArm64Cache.h
+@@ -29,7 +29,7 @@ public:
+   void WriteLinkBlock(Arm64Gen::ARM64XEmitter& emit, const JitBlock::LinkData& source,
+                       const JitBlock* dest = nullptr);
+ 
+-  static constexpr size_t BLOCK_LINK_SIZE = 3 * sizeof(u32);
++  static constexpr size_t BLOCK_LINK_SIZE = 2 * sizeof(u32);
+   static constexpr size_t BLOCK_LINK_FAST_BL_OFFSET = BLOCK_LINK_SIZE - sizeof(u32);
+ 
+ private:
+diff --git a/Source/Core/Core/PowerPC/JitArm64/JitArm64_BackPatch.cpp b/Source/Core/Core/PowerPC/JitArm64/JitArm64_BackPatch.cpp
+index 5d4c308879..5ec3049e72 100644
+--- a/Source/Core/Core/PowerPC/JitArm64/JitArm64_BackPatch.cpp
++++ b/Source/Core/Core/PowerPC/JitArm64/JitArm64_BackPatch.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "Core/PowerPC/JitArm64/Jit.h"
+ 
++#include <algorithm>
+ #include <cstddef>
+ #include <optional>
+ #include <string>
+@@ -56,7 +57,8 @@ void JitArm64::DoBacktrace(uintptr_t access_address, SContext* ctx)
+ 
+ void JitArm64::EmitBackpatchRoutine(u32 flags, MemAccessMode mode, ARM64Reg RS, ARM64Reg addr,
+                                     BitSet32 gprs_to_push, BitSet32 fprs_to_push,
+-                                    bool emitting_routine)
++                                    bool emitting_routine,
++                                    const std::optional<HostMemoryOperand>& host_operand)
+ {
+   const u32 access_size = BackPatchInfo::GetFlagSize(flags);
+ 
+@@ -102,7 +104,50 @@ void JitArm64::EmitBackpatchRoutine(u32 flags, MemAccessMode mode, ARM64Reg RS,
+       slow_access_fixup = CheckIfSafeAddress(addr, temp1, temp2);
+     }
+ 
+-    if ((flags & BackPatchInfo::FLAG_STORE) && (flags & BackPatchInfo::FLAG_FLOAT))
++    if (host_operand && host_operand->index != ARM64Reg::INVALID_REG)
++      memory_offset = host_operand->index;
++
++    if (host_operand && host_operand->index == ARM64Reg::INVALID_REG)
++    {
++      const ARM64Reg base = host_operand->base;
++      const s32 offset = host_operand->offset;
++      const s32 bytes = access_size / 8;
++      const bool scaled = offset >= 0 && offset % bytes == 0;
++      const bool is_float = (flags & BackPatchInfo::FLAG_FLOAT) != 0;
++
++      if (flags & BackPatchInfo::FLAG_STORE)
++      {
++        const ARM64Reg temp =
++            ByteswapBeforeStore(this, &m_float_emit, is_float ? ARM64Reg::D0 : ARM64Reg::W1,
++                                is_float ? EncodeRegToDouble(RS) : RS, flags, true);
++        if (is_float && scaled)
++          m_float_emit.STR(access_size, IndexType::Unsigned, temp, base, offset);
++        else if (is_float)
++          m_float_emit.STUR(access_size, temp, base, offset);
++        else if (access_size == 32)
++          scaled ? STR(IndexType::Unsigned, temp, base, offset) : STUR(temp, base, offset);
++        else if (access_size == 16)
++          scaled ? STRH(IndexType::Unsigned, temp, base, offset) : STURH(temp, base, offset);
++        else
++          scaled ? STRB(IndexType::Unsigned, temp, base, offset) : STURB(temp, base, offset);
++      }
++      else
++      {
++        const ARM64Reg reg = is_float ? EncodeRegToDouble(RS) : RS;
++        if (is_float && scaled)
++          m_float_emit.LDR(access_size, IndexType::Unsigned, reg, base, offset);
++        else if (is_float)
++          m_float_emit.LDUR(access_size, reg, base, offset);
++        else if (access_size == 32)
++          scaled ? LDR(IndexType::Unsigned, reg, base, offset) : LDUR(reg, base, offset);
++        else if (access_size == 16)
++          scaled ? LDRH(IndexType::Unsigned, reg, base, offset) : LDURH(reg, base, offset);
++        else
++          scaled ? LDRB(IndexType::Unsigned, reg, base, offset) : LDURB(reg, base, offset);
++        ByteswapAfterLoad(this, &m_float_emit, reg, reg, flags, true, false);
++      }
++    }
++    else if ((flags & BackPatchInfo::FLAG_STORE) && (flags & BackPatchInfo::FLAG_FLOAT))
+     {
+       ARM64Reg temp = ARM64Reg::D0;
+       temp = ByteswapBeforeStore(this, &m_float_emit, temp, EncodeRegToDouble(RS), flags, true);
+@@ -173,6 +218,12 @@ void JitArm64::EmitBackpatchRoutine(u32 flags, MemAccessMode mode, ARM64Reg RS,
+     if (slow_access_fixup)
+       SetJumpTarget(*slow_access_fixup);
+ 
++    if (host_operand)
++    {
++      ADDI2R(EncodeRegTo32(addr), host_operand->guest_reg, host_operand->guest_offset,
++             EncodeRegTo32(addr));
++    }
++
+     const ARM64Reg temp_gpr = ARM64Reg::W1;
+     const int temp_gpr_index = DecodeReg(temp_gpr);
+     const ARM64Reg temp_fpr = fprs_to_push[0] ? ARM64Reg::INVALID_REG : ARM64Reg::Q0;
+@@ -314,6 +365,70 @@ void JitArm64::EmitBackpatchRoutine(u32 flags, MemAccessMode mode, ARM64Reg RS,
+   }
+ }
+ 
++bool JitArm64::CanUseHostMemoryOperand(u32 a) const
++{
++  return jo.fastmem && !jo.memcheck && !m_accurate_cpu_cache_enabled && !gpr.IsImm(a);
++}
++
++std::optional<JitArm64::HostMemoryOperand>
++JitArm64::GetHostMemoryOperand(u32 a, s32 offset, u32 flags, std::optional<bool> used_again)
++{
++  if (!CanUseHostMemoryOperand(a))
++    return std::nullopt;
++
++  if (!gpr.HasHostAddress(a) && !used_again)
++  {
++    // Calculating the host address and then using it takes the same number of instructions as
++    // calculating the guest address and then using it, so it's only worth it if it can be reused.
++    used_again = false;
++    const int instructions_to_check = std::min(js.instructionsLeft, 32);
++    for (int i = 1; i <= instructions_to_check; ++i)
++    {
++      const PPCAnalyst::CodeOp& op = js.op[i];
++      const bool uses_d_form =
++          (op.inst.OPCD >= 32 && op.inst.OPCD <= 57) || op.inst.OPCD == 60 || op.inst.OPCD == 61;
++      if (uses_d_form && op.inst.RA == a)
++      {
++        used_again = true;
++        break;
++      }
++      if (op.regsOut[a])
++        break;
++    }
++  }
++
++  const s32 bytes = BackPatchInfo::GetFlagSize(flags) / 8;
++  const bool encodable =
++      (offset >= -256 && offset <= 255) || (offset >= 0 && offset % bytes == 0 && offset < 0x1000 * bytes);
++
++  if (encodable && (gpr.HasHostAddress(a) || *used_again))
++  {
++    const ARM64Reg base = gpr.HostAddress(a);
++    return HostMemoryOperand{base, ARM64Reg::INVALID_REG, offset, gpr.R(a), offset};
++  }
++
++  if (offset == 0)
++    return HostMemoryOperand{MEM_REG, gpr.R(a), 0, gpr.R(a), 0};
++
++  return std::nullopt;
++}
++
++std::optional<JitArm64::HostMemoryOperand>
++JitArm64::GetHostMemoryOperandWithUpdate(u32 a, s32 offset, u32 flags, bool* update)
++{
++  if ((a == 0 && !*update) || !CanUseHostMemoryOperand(a))
++    return std::nullopt;
++
++  if (!*update)
++    return GetHostMemoryOperand(a, offset, flags);
++
++  gpr.BindToRegister(a, true);
++  // X30 is locked by the callers.
++  ADDI2R(gpr.R(a), gpr.R(a), offset, ARM64Reg::W30);
++  *update = false;
++  return GetHostMemoryOperand(a, 0, flags);
++}
++
+ void JitArm64::FlushPPCStateBeforeSlowAccess(ARM64Reg temp_gpr, ARM64Reg temp_fpr)
+ {
+   // PC is used by memory watchpoints (if enabled), profiling where to insert gather pipe
+diff --git a/Source/Core/Core/PowerPC/JitArm64/JitArm64_Branch.cpp b/Source/Core/Core/PowerPC/JitArm64/JitArm64_Branch.cpp
+index d5406b2355..e205b97211 100644
+--- a/Source/Core/Core/PowerPC/JitArm64/JitArm64_Branch.cpp
++++ b/Source/Core/Core/PowerPC/JitArm64/JitArm64_Branch.cpp
+@@ -156,10 +156,7 @@ void JitArm64::bx(UGeckoInstruction inst)
+       WA = gpr.GetScopedReg();
+ 
+     // make idle loops go faster
+-    ARM64Reg XA = EncodeRegTo64(WA);
+-
+-    MOVP2R(XA, &CoreTiming::GlobalIdle);
+-    BLR(XA);
++    ABI_CallFunction(&CoreTiming::GlobalIdle);
+     WA.Unlock();
+ 
+     WriteExceptionExit(js.op->branchTo);
+@@ -256,10 +253,7 @@ void JitArm64::bcx(UGeckoInstruction inst)
+     if (js.op->branchAction == PPCAnalyst::BranchAction::IdleLoop)
+     {
+       // make idle loops go faster
+-      ARM64Reg XA = EncodeRegTo64(WA);
+-
+-      MOVP2R(XA, &CoreTiming::GlobalIdle);
+-      BLR(XA);
++      ABI_CallFunction(&CoreTiming::GlobalIdle);
+ 
+       WriteExceptionExit(js.op->branchTo);
+     }
+@@ -311,6 +305,9 @@ void JitArm64::bcctrx(UGeckoInstruction inst)
+   gpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
+   fpr.Flush(FlushMode::Full, ARM64Reg::INVALID_REG);
+ 
++  // Allocated first so that it becomes DISPATCHER_PC, which WriteExit wants the address in.
++  auto WA = gpr.GetScopedReg();
++
+   Arm64GPRCache::ScopedARM64Reg WB = ARM64Reg::INVALID_REG;
+   if (inst.LK_3)
+   {
+@@ -319,8 +316,6 @@ void JitArm64::bcctrx(UGeckoInstruction inst)
+     STR(IndexType::Unsigned, WB, PPC_REG, PPCSTATE_OFF_SPR(SPR_LR));
+   }
+ 
+-  auto WA = gpr.GetScopedReg();
+-
+   LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF_SPR(SPR_CTR));
+   AND(WA, WA, LogicalImm(~0x3, GPRSize::B32));
+ 
+@@ -404,10 +399,7 @@ void JitArm64::bclrx(UGeckoInstruction inst)
+     if (js.op->branchAction == PPCAnalyst::BranchAction::IdleLoop)
+     {
+       // make idle loops go faster
+-      ARM64Reg XA = EncodeRegTo64(WA);
+-
+-      MOVP2R(XA, &CoreTiming::GlobalIdle);
+-      BLR(XA);
++      ABI_CallFunction(&CoreTiming::GlobalIdle);
+ 
+       WriteExceptionExit(js.op->branchTo);
+     }
+diff --git a/Source/Core/Core/PowerPC/JitArm64/JitArm64_FloatingPoint.cpp b/Source/Core/Core/PowerPC/JitArm64/JitArm64_FloatingPoint.cpp
+index 6e8c7e31f1..417f85ea89 100644
+--- a/Source/Core/Core/PowerPC/JitArm64/JitArm64_FloatingPoint.cpp
++++ b/Source/Core/Core/PowerPC/JitArm64/JitArm64_FloatingPoint.cpp
+@@ -3,6 +3,9 @@
+ 
+ #include "Core/PowerPC/JitArm64/Jit.h"
+ 
++#include <span>
++#include <utility>
++
+ #include <optional>
+ 
+ #include "Common/Arm64Emitter.h"
+@@ -494,12 +497,12 @@ void JitArm64::FloatCompare(UGeckoInstruction inst, bool upper)
+   // outputs using bitwise operations) is to only set FPCR.FZ, which flushes both inputs and
+   // outputs. This may cause problems in some cases, and one such case is Pokémon Battle Revolution,
+   // which does not progress past the title screen if a denormal single compares equal to zero.
+-  // Workaround: Perform the comparison using a double operation instead. This ensures that denormal
++  // Workaround: If singles which might be denormal compare equal, compare them again using integer
++  // instructions. (Flushing inputs can't change any other result.) This ensures that denormal
+   // singles behave correctly in comparisons, but we still have a problem with denormal doubles.
+-  const bool input_ftz_workaround =
+-      !cpu_info.bAFP && (!js.fpr_is_store_safe[a] || !js.fpr_is_store_safe[b]);
+-
+-  const bool singles = fpr.IsSingle(a, !upper) && fpr.IsSingle(b, !upper) && !input_ftz_workaround;
++  const bool singles = fpr.IsSingle(a, !upper) && fpr.IsSingle(b, !upper);
++  const bool input_ftz_workaround = singles && a != b && !cpu_info.bAFP &&
++                                    (!js.fpr_is_store_safe[a] || !js.fpr_is_store_safe[b]);
+   const RegType lower_type = singles ? RegType::LowerPairSingle : RegType::LowerPair;
+   const RegType upper_type = singles ? RegType::Single : RegType::Register;
+   const auto reg_encoder = singles ? EncodeRegToSingle : EncodeRegToDouble;
+@@ -521,6 +524,10 @@ void JitArm64::FloatCompare(UGeckoInstruction inst, bool upper)
+     AND(fpscr_reg, fpscr_reg, LogicalImm(~FPCC_MASK, GPRSize::B32));
+   }
+ 
++  Arm64GPRCache::ScopedARM64Reg ftz_reg = ARM64Reg::INVALID_REG;
++  if (input_ftz_workaround)
++    ftz_reg = gpr.GetScopedReg();
++
+   {
+     Arm64FPRCache::ScopedARM64Reg V0Q;
+     Arm64FPRCache::ScopedARM64Reg V1Q;
+@@ -545,6 +552,45 @@ void JitArm64::FloatCompare(UGeckoInstruction inst, bool upper)
+     }
+ 
+     m_float_emit.FCMP(VA, VB);
++
++    if (input_ftz_workaround)
++    {
++      const FixupBranch equal = B(CC_EQ);
++      const u8* const compared = GetCodePtr();
++      SwitchToFarCodeWithBranch(equal);
++
++      // Convert from sign and magnitude to two's complement.
++      const ARM64Reg WA = EncodeRegTo32(XA);
++      for (const auto& [int_reg, float_reg] : {std::pair(WA, VA), std::pair(ftz_reg.GetReg(), VB)})
++      {
++        m_float_emit.FMOV(int_reg, float_reg);
++        CMP(int_reg, 0);
++        AND(int_reg, int_reg, LogicalImm(0x7FFFFFFF, GPRSize::B32));
++        CSNEG(int_reg, int_reg, int_reg, CC_PL);
++      }
++      CMP(WA, ftz_reg);
++      B(compared);
++      SwitchToNearCode();
++    }
++  }
++
++  if (!fprf && a != b)
++  {
++    // Less: Everything except SO is set. Greater: 1. Equal: 0.
++    MOVI2R(XA, ~(1ULL << PowerPC::CR_EMU_SO_BIT));
++    CSINC(XA, XA, ARM64Reg::ZR, CC_MI);
++    CSEL(XA, XA, ARM64Reg::ZR, CC_NEQ);
++
++    const FixupBranch nan = B(CC_VS);
++    const u8* const done = GetCodePtr();
++    SwitchToFarCodeWithBranch(nan);
++    MOVI2R(XA, ~(1ULL << PowerPC::CR_EMU_LT_BIT));
++    B(done);
++    SwitchToNearCode();
++
++    ASSERT_MSG(DYNA_REC, singles == (fpr.IsSingle(a, true) && fpr.IsSingle(b, true)),
++               "Register allocation turned singles into doubles in the middle of fcmpX");
++    return;
+   }
+ 
+   FixupBranch pNaN, pLesser, pGreater;
+@@ -929,6 +975,51 @@ void JitArm64::ConvertSingleToDoublePair(size_t guest_reg, ARM64Reg dest_reg, AR
+   }
+ }
+ 
++void JitArm64::ConvertSinglesToDoubles(std::span<const SingleToDouble> regs)
++{
++  DEBUG_ASSERT(!IsInFarCode());
++  FlushCarry();
++
++  // FCVTL gives the wrong result for SNaNs (which get quieted) and, if FPCR.FZ is set, for
++  // denormals. In both of these cases, converting the result back doesn't give the original value.
++  for (const SingleToDouble& reg : regs)
++    m_float_emit.FCVTL(64, EncodeRegToDouble(reg.dest_reg), EncodeRegToDouble(reg.src_reg));
++  for (const SingleToDouble& reg : regs)
++    m_float_emit.FCVTN(32, EncodeRegToDouble(reg.scratch_reg), EncodeRegToDouble(reg.dest_reg));
++  for (const SingleToDouble& reg : regs)
++  {
++    m_float_emit.EOR(EncodeRegToDouble(reg.scratch_reg), EncodeRegToDouble(reg.scratch_reg),
++                     EncodeRegToDouble(reg.src_reg));
++  }
++  const ARM64Reg difference = EncodeRegToDouble(regs[0].scratch_reg);
++  for (const SingleToDouble& reg : regs.subspan(1))
++    m_float_emit.ORR(difference, difference, EncodeRegToDouble(reg.scratch_reg));
++
++  const auto WA = gpr.GetScopedReg();
++  m_float_emit.FMOV(EncodeRegTo64(WA), difference);
++  const FixupBranch slow = CBNZ(EncodeRegTo64(WA));
++  const u8* const done = GetCodePtr();
++
++  SwitchToFarCodeWithBranch(slow);
++  const BitSet32 gpr_saved = gpr.GetCallerSavedUsed() & BitSet32{0, 1, 2, 3, 4, 30};
++  ABI_PushRegisters(gpr_saved);
++  for (const SingleToDouble& reg : regs)
++  {
++    m_float_emit.FMOV(ARM64Reg::W0, EncodeRegToSingle(reg.src_reg));
++    BL(cstd);
++    m_float_emit.FMOV(EncodeRegToDouble(reg.dest_reg), ARM64Reg::X1);
++    if (reg.pair)
++    {
++      m_float_emit.UMOV(32, ARM64Reg::W0, reg.src_reg, 1);
++      BL(cstd);
++      m_float_emit.INS(64, reg.dest_reg, 1, ARM64Reg::X1);
++    }
++  }
++  ABI_PopRegisters(gpr_saved);
++  B(done);
++  SwitchToNearCode();
++}
++
+ bool JitArm64::IsFPRStoreSafe(size_t guest_reg) const
+ {
+   return js.fpr_is_store_safe[guest_reg];
+diff --git a/Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStore.cpp b/Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStore.cpp
+index e2f6afa31b..c64af39949 100644
+--- a/Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStore.cpp
++++ b/Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStore.cpp
+@@ -48,8 +48,28 @@ void JitArm64::SafeLoadToReg(u32 dest, s32 addr, s32 offsetReg, u32 flags, s32 o
+   ARM64Reg addr_reg = ARM64Reg::W1;
+   u32 imm_addr = 0;
+   bool is_immediate = false;
++  const bool early_update = !jo.memcheck && dest != static_cast<u32>(addr);
+ 
+-  if (offsetReg == -1)
++  std::optional<HostMemoryOperand> host_operand;
++  if (offsetReg == -1 && addr != -1 && CanUseHostMemoryOperand(addr) && (!update || early_update))
++  {
++    if (update)
++    {
++      gpr.BindToRegister(addr, true);
++      ADDI2R(gpr.R(addr), gpr.R(addr), offset, addr_reg);
++      offset = 0;
++      update = false;
++    }
++    host_operand =
++        GetHostMemoryOperand(addr, offset, flags,
++                             dest == static_cast<u32>(addr) ? std::optional(false) : std::nullopt);
++  }
++
++  if (host_operand)
++  {
++    // No need to calculate the guest address
++  }
++  else if (offsetReg == -1)
+   {
+     if (addr != -1)
+     {
+@@ -115,7 +135,6 @@ void JitArm64::SafeLoadToReg(u32 dest, s32 addr, s32 offsetReg, u32 flags, s32 o
+       MOVI2R(XA, imm_addr);
+   };
+ 
+-  const bool early_update = !jo.memcheck && dest != static_cast<u32>(addr);
+   if (update && early_update)
+   {
+     gpr.BindToRegister(addr, false);
+@@ -155,7 +174,8 @@ void JitArm64::SafeLoadToReg(u32 dest, s32 addr, s32 offsetReg, u32 flags, s32 o
+   else
+   {
+     set_addr_reg_if_needed();
+-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, dest_reg, XA, regs_in_use, fprs_in_use);
++    EmitBackpatchRoutine(flags, MemAccessMode::Auto, dest_reg, XA, regs_in_use, fprs_in_use, false,
++                         host_operand);
+   }
+ 
+   gpr.BindToRegister(dest, false, true);
+@@ -196,8 +216,26 @@ void JitArm64::SafeStoreFromReg(s32 dest, u32 value, s32 regOffset, u32 flags, s
+ 
+   u32 imm_addr = 0;
+   bool is_immediate = false;
++  const bool early_update = !jo.memcheck && value != static_cast<u32>(dest);
++
++  std::optional<HostMemoryOperand> host_operand;
++  if (regOffset == -1 && dest != -1 && CanUseHostMemoryOperand(dest) && (!update || early_update))
++  {
++    if (update)
++    {
++      gpr.BindToRegister(dest, true);
++      ADDI2R(gpr.R(dest), gpr.R(dest), offset, addr_reg);
++      offset = 0;
++      update = false;
++    }
++    host_operand = GetHostMemoryOperand(dest, offset, flags);
++  }
+ 
+-  if (regOffset == -1)
++  if (host_operand)
++  {
++    // No need to calculate the guest address
++  }
++  else if (regOffset == -1)
+   {
+     if (dest != -1)
+     {
+@@ -263,7 +301,6 @@ void JitArm64::SafeStoreFromReg(s32 dest, u32 value, s32 regOffset, u32 flags, s
+       MOVI2R(XA, imm_addr);
+   };
+ 
+-  const bool early_update = !jo.memcheck && value != static_cast<u32>(dest);
+   if (update && early_update)
+   {
+     gpr.BindToRegister(dest, false);
+@@ -328,7 +365,8 @@ void JitArm64::SafeStoreFromReg(s32 dest, u32 value, s32 regOffset, u32 flags, s
+   else
+   {
+     set_addr_reg_if_needed();
+-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, RS, XA, regs_in_use, fprs_in_use);
++    EmitBackpatchRoutine(flags, MemAccessMode::Auto, RS, XA, regs_in_use, fprs_in_use, false,
++                         host_operand);
+   }
+ 
+   if (update && !early_update)
+@@ -572,10 +610,17 @@ void JitArm64::lmw(UGeckoInstruction inst)
+     gpr.BindToRegister(i, false, false);
+     ARM64Reg dest_reg = gpr.R(i);
+ 
++    std::optional<HostMemoryOperand> host_operand;
+     if (a_is_addr_base_reg)
+-      ADDI2R(addr_reg, gpr.R(a), offset + (i - d) * 4);
+-    else if (i != d)
+-      ADDI2R(addr_reg, addr_base_reg, (i - d) * 4);
++      host_operand = GetHostMemoryOperand(a, offset + (i - d) * 4, flags, i != 31);
++
++    if (!host_operand)
++    {
++      if (a_is_addr_base_reg)
++        ADDI2R(addr_reg, gpr.R(a), offset + (i - d) * 4);
++      else if (i != d)
++        ADDI2R(addr_reg, addr_base_reg, (i - d) * 4);
++    }
+ 
+     BitSet32 regs_in_use = gpr.GetCallerSavedUsed();
+     BitSet32 fprs_in_use = fpr.GetCallerSavedUsed();
+@@ -586,7 +631,7 @@ void JitArm64::lmw(UGeckoInstruction inst)
+       regs_in_use[DecodeReg(dest_reg)] = false;
+ 
+     EmitBackpatchRoutine(flags, MemAccessMode::Auto, dest_reg, EncodeRegTo64(addr_reg), regs_in_use,
+-                         fprs_in_use);
++                         fprs_in_use, false, host_operand);
+ 
+     gpr.BindToRegister(i, false, true);
+     ASSERT(dest_reg == gpr.R(i));
+@@ -672,10 +717,17 @@ void JitArm64::stmw(UGeckoInstruction inst)
+   {
+     ARM64Reg src_reg = gpr.R(i);
+ 
++    std::optional<HostMemoryOperand> host_operand;
+     if (a_is_addr_base_reg)
+-      ADDI2R(addr_reg, gpr.R(a), offset + (i - s) * 4);
+-    else if (i != s)
+-      ADDI2R(addr_reg, addr_base_reg, (i - s) * 4);
++      host_operand = GetHostMemoryOperand(a, offset + (i - s) * 4, flags, i != 31);
++
++    if (!host_operand)
++    {
++      if (a_is_addr_base_reg)
++        ADDI2R(addr_reg, gpr.R(a), offset + (i - s) * 4);
++      else if (i != s)
++        ADDI2R(addr_reg, addr_base_reg, (i - s) * 4);
++    }
+ 
+     BitSet32 regs_in_use = gpr.GetCallerSavedUsed();
+     BitSet32 fprs_in_use = fpr.GetCallerSavedUsed();
+@@ -685,7 +737,7 @@ void JitArm64::stmw(UGeckoInstruction inst)
+       regs_in_use[DecodeReg(ARM64Reg::W0)] = false;
+ 
+     EmitBackpatchRoutine(flags, MemAccessMode::Auto, src_reg, EncodeRegTo64(addr_reg), regs_in_use,
+-                         fprs_in_use);
++                         fprs_in_use, false, host_operand);
+ 
+     // To reduce register pressure, flush registers that would be flushed after this instruction
+     // anyway.
+@@ -736,19 +788,17 @@ void JitArm64::dcbx(UGeckoInstruction inst)
+     // all, if we invalidate 2 cachelines we adjust the registers by one step, and so on.
+ 
+     const auto reg_cycle_count = gpr.GetScopedReg();
+-    const auto reg_downcount = gpr.GetScopedReg();
+ 
+     // Figure out how many loops we want to do.
+     const u8 cycle_count_per_loop =
+         js.op[0].opinfo->num_cycles + js.op[1].opinfo->num_cycles + js.op[2].opinfo->num_cycles;
+ 
+-    LDR(IndexType::Unsigned, reg_downcount, PPC_REG, PPCSTATE_OFF(downcount));
+     MOVI2R(WA, 0);
+-    CMP(reg_downcount, 0);                                          // if (downcount <= 0)
++    CMP(DOWNCOUNT_REG, 0);                                          // if (downcount <= 0)
+     FixupBranch downcount_is_zero_or_negative = B(CCFlags::CC_LE);  // only do 1 invalidation; else:
+     LDR(IndexType::Unsigned, loop_counter, PPC_REG, PPCSTATE_OFF_SPR(SPR_CTR));
+     MOVI2R(reg_cycle_count, cycle_count_per_loop);
+-    SDIV(WB, reg_downcount, reg_cycle_count);  // WB = downcount / cycle_count
++    SDIV(WB, DOWNCOUNT_REG, reg_cycle_count);  // WB = downcount / cycle_count
+     SUB(WA, loop_counter, 1);                  // WA = CTR - 1
+     // ^ Note that this CTR-1 implicitly handles the CTR == 0 case correctly.
+     CMP(WB, WA);
+@@ -763,9 +813,8 @@ void JitArm64::dcbx(UGeckoInstruction inst)
+     STR(IndexType::Unsigned, loop_counter, PPC_REG, PPCSTATE_OFF_SPR(SPR_CTR));
+ 
+     // downcount -= (WA * reg_cycle_count)
+-    MSUB(reg_downcount, WA, reg_cycle_count, reg_downcount);
++    MSUB(DOWNCOUNT_REG, WA, reg_cycle_count, DOWNCOUNT_REG);
+     // ^ Note that this cannot overflow because it's limited by (downcount/cycle_count).
+-    STR(IndexType::Unsigned, reg_downcount, PPC_REG, PPCSTATE_OFF(downcount));
+ 
+     SetJumpTarget(downcount_is_zero_or_negative);
+ 
+@@ -776,7 +825,7 @@ void JitArm64::dcbx(UGeckoInstruction inst)
+     {
+       const BitSet32 gpr_caller_save =
+           gpr.GetCallerSavedUsed() &
+-          ~BitSet32{DecodeReg(WB), DecodeReg(reg_cycle_count), DecodeReg(reg_downcount)};
++          ~BitSet32{DecodeReg(WB), DecodeReg(reg_cycle_count)};
+       ABI_PushRegisters(gpr_caller_save);
+       const BitSet32 fpr_caller_save = fpr.GetCallerSavedUsed();
+       m_float_emit.ABI_PushRegisters(fpr_caller_save, ARM64Reg::X8);
+diff --git a/Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStoreFloating.cpp b/Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStoreFloating.cpp
+index e5ded0dde4..72308276ec 100644
+--- a/Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStoreFloating.cpp
++++ b/Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStoreFloating.cpp
+@@ -85,7 +85,14 @@ void JitArm64::lfXX(UGeckoInstruction inst)
+   const ARM64Reg VD = fpr.RW(inst.FD, type, false);
+   ARM64Reg addr_reg = ARM64Reg::W1;
+ 
+-  if (update)
++  const std::optional<HostMemoryOperand> host_operand =
++      offset_reg == -1 ? GetHostMemoryOperandWithUpdate(a, offset, flags, &update) : std::nullopt;
++
++  if (host_operand)
++  {
++    // No need to calculate the guest address
++  }
++  else if (update)
+   {
+     // Always uses RA
+     if (gpr.IsImm(a) && offset_reg == -1)
+@@ -180,7 +187,8 @@ void JitArm64::lfXX(UGeckoInstruction inst)
+   }
+   else
+   {
+-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, VD, XA, regs_in_use, fprs_in_use);
++    EmitBackpatchRoutine(flags, MemAccessMode::Auto, VD, XA, regs_in_use, fprs_in_use, false,
++                         host_operand);
+   }
+ 
+   const ARM64Reg VD_again = fpr.RW(inst.FD, type, true);
+@@ -284,7 +292,14 @@ void JitArm64::stfXX(UGeckoInstruction inst)
+ 
+   ARM64Reg addr_reg = ARM64Reg::W2;
+ 
+-  if (update)
++  const std::optional<HostMemoryOperand> host_operand =
++      offset_reg == -1 ? GetHostMemoryOperandWithUpdate(a, offset, flags, &update) : std::nullopt;
++
++  if (host_operand)
++  {
++    // No need to calculate the guest address
++  }
++  else if (update)
+   {
+     // Always uses RA
+     if (gpr.IsImm(a) && offset_reg == -1)
+@@ -415,7 +430,8 @@ void JitArm64::stfXX(UGeckoInstruction inst)
+   else
+   {
+     set_addr_reg_if_needed();
+-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, V0, XA, regs_in_use, fprs_in_use);
++    EmitBackpatchRoutine(flags, MemAccessMode::Auto, V0, XA, regs_in_use, fprs_in_use, false,
++                         host_operand);
+   }
+ 
+   if (update && !early_update)
+diff --git a/Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStorePaired.cpp b/Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStorePaired.cpp
+index 1a297a2cba..7f7c120c8d 100644
+--- a/Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStorePaired.cpp
++++ b/Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStorePaired.cpp
+@@ -25,7 +25,7 @@ void JitArm64::psq_lXX(UGeckoInstruction inst)
+ 
+   const s32 offset = inst.SIMM_12;
+   const bool indexed = inst.OPCD == 4;
+-  const bool update = inst.OPCD == 57 || (inst.OPCD == 4 && !!(inst.SUBOP6 & 32));
++  bool update = inst.OPCD == 57 || (inst.OPCD == 4 && !!(inst.SUBOP6 & 32));
+   const int i = indexed ? inst.Ix : inst.I;
+   const int w = indexed ? inst.Wx : inst.W;
+ 
+@@ -64,7 +64,25 @@ void JitArm64::psq_lXX(UGeckoInstruction inst)
+   constexpr ARM64Reg scale_reg = ARM64Reg::W2;
+   ARM64Reg VS = fpr.RW(inst.RS, RegType::Single, false);
+ 
+-  if (inst.RA || update)  // Always uses the register on update
++  u32 inline_flags = BackPatchInfo::FLAG_LOAD | BackPatchInfo::FLAG_FLOAT;
++  if (inline_float)
++    inline_flags |= BackPatchInfo::FLAG_SIZE_32;
++  else if (load_type == QUANTIZE_U8 || load_type == QUANTIZE_S8)
++    inline_flags |= BackPatchInfo::FLAG_SIZE_8;
++  else
++    inline_flags |= BackPatchInfo::FLAG_SIZE_16;
++  if (!w)
++    inline_flags |= BackPatchInfo::FLAG_PAIR;
++
++  std::optional<HostMemoryOperand> host_operand;
++  if (!use_routine && !indexed)
++    host_operand = GetHostMemoryOperandWithUpdate(inst.RA, offset, inline_flags, &update);
++
++  if (host_operand)
++  {
++    // No need to calculate the guest address
++  }
++  else if (inst.RA || update)  // Always uses the register on update
+   {
+     if (indexed)
+       ADD(addr_reg, gpr.R(inst.RA), gpr.R(inst.RB));
+@@ -100,12 +118,8 @@ void JitArm64::psq_lXX(UGeckoInstruction inst)
+     if (!jo.memcheck)
+       fprs_in_use[DecodeReg(VS)] = false;
+ 
+-    u32 flags = BackPatchInfo::FLAG_LOAD | BackPatchInfo::FLAG_FLOAT | BackPatchInfo::FLAG_SIZE_32;
+-    if (!w)
+-      flags |= BackPatchInfo::FLAG_PAIR;
+-
+-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, VS, EncodeRegTo64(addr_reg), gprs_in_use,
+-                         fprs_in_use);
++    EmitBackpatchRoutine(inline_flags, MemAccessMode::Auto, VS, EncodeRegTo64(addr_reg),
++                         gprs_in_use, fprs_in_use, false, host_operand);
+   }
+   else if (inline_int)
+   {
+@@ -123,13 +137,9 @@ void JitArm64::psq_lXX(UGeckoInstruction inst)
+ 
+     const bool is_8bit = load_type == QUANTIZE_U8 || load_type == QUANTIZE_S8;
+     const bool is_signed = load_type == QUANTIZE_S8 || load_type == QUANTIZE_S16;
+-    u32 flags = BackPatchInfo::FLAG_LOAD | BackPatchInfo::FLAG_FLOAT |
+-                (is_8bit ? BackPatchInfo::FLAG_SIZE_8 : BackPatchInfo::FLAG_SIZE_16);
+-    if (!w)
+-      flags |= BackPatchInfo::FLAG_PAIR;
+ 
+-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, EncodeRegTo64(addr_reg),
+-                         gprs_in_use, fprs_in_use);
++    EmitBackpatchRoutine(inline_flags, MemAccessMode::Auto, ARM64Reg::D0, EncodeRegTo64(addr_reg),
++                         gprs_in_use, fprs_in_use, false, host_operand);
+ 
+     // Scales 1-31 divide by 2^scale, which the fixed-point conversion does exactly (the
+     // integers are at most 16 bits wide). Scale 0 is a multiplication by 1.0, and scales 32-63
+@@ -218,7 +228,6 @@ void JitArm64::psq_stXX(UGeckoInstruction inst)
+   INSTRUCTION_START
+   JITDISABLE(bJITLoadStorePairedOff);
+ 
+-
+   // X30 is LR
+   // X0 is a temporary
+   // X1 is the scale
+@@ -227,7 +236,7 @@ void JitArm64::psq_stXX(UGeckoInstruction inst)
+ 
+   const s32 offset = inst.SIMM_12;
+   const bool indexed = inst.OPCD == 4;
+-  const bool update = inst.OPCD == 61 || (inst.OPCD == 4 && !!(inst.SUBOP6 & 32));
++  bool update = inst.OPCD == 61 || (inst.OPCD == 4 && !!(inst.SUBOP6 & 32));
+   const int i = indexed ? inst.Ix : inst.I;
+   const int w = indexed ? inst.Wx : inst.W;
+ 
+@@ -290,7 +299,44 @@ void JitArm64::psq_stXX(UGeckoInstruction inst)
+   constexpr ARM64Reg scale_reg = ARM64Reg::W1;
+   constexpr ARM64Reg addr_reg = ARM64Reg::W2;
+ 
+-  if (inst.RA || update)  // Always uses the register on update
++  u32 inline_flags = BackPatchInfo::FLAG_STORE | BackPatchInfo::FLAG_FLOAT;
++  if (inline_float)
++    inline_flags |= BackPatchInfo::FLAG_SIZE_32;
++  else if (store_type == QUANTIZE_U8 || store_type == QUANTIZE_S8)
++    inline_flags |= BackPatchInfo::FLAG_SIZE_8;
++  else
++    inline_flags |= BackPatchInfo::FLAG_SIZE_16;
++  if (!w)
++    inline_flags |= BackPatchInfo::FLAG_PAIR;
++
++  // Games use paired stores for sending matrices to the GPU.
++  const bool is_gather_pipe_write =
++      !use_routine && !indexed && !update && inst.RA && gpr.IsImm(inst.RA) &&
++      jo.optimizeGatherPipe && m_mmu.IsOptimizableGatherPipeWrite(gpr.GetImm(inst.RA) + offset);
++
++  const auto emit_gather_pipe_write = [&](ARM64Reg value) {
++    const u32 access_size = BackPatchInfo::GetFlagSize(inline_flags);
++    if (inline_float)
++      m_float_emit.REV32(8, ARM64Reg::D0, EncodeRegToDouble(value));
++    else if (inline_flags & BackPatchInfo::FLAG_SIZE_16)
++      m_float_emit.REV16(8, ARM64Reg::D0, EncodeRegToDouble(value));
++
++    LDR(IndexType::Unsigned, ARM64Reg::X2, PPC_REG, PPCSTATE_OFF(gather_pipe_ptr));
++    m_float_emit.STR(access_size, IndexType::Post, ARM64Reg::D0, ARM64Reg::X2, access_size >> 3);
++    STR(IndexType::Unsigned, ARM64Reg::X2, PPC_REG, PPCSTATE_OFF(gather_pipe_ptr));
++
++    js.fifoBytesSinceCheck += access_size >> 3;
++  };
++
++  std::optional<HostMemoryOperand> host_operand;
++  if (!use_routine && !indexed)
++    host_operand = GetHostMemoryOperandWithUpdate(inst.RA, offset, inline_flags, &update);
++
++  if (host_operand || is_gather_pipe_write)
++  {
++    // No need to calculate the guest address
++  }
++  else if (inst.RA || update)  // Always uses the register on update
+   {
+     if (indexed)
+       ADD(addr_reg, gpr.R(inst.RA), gpr.R(inst.RB));
+@@ -324,12 +370,15 @@ void JitArm64::psq_stXX(UGeckoInstruction inst)
+     if (!jo.fastmem)
+       gprs_in_use[DecodeReg(ARM64Reg::W0)] = false;
+ 
+-    u32 flags = BackPatchInfo::FLAG_STORE | BackPatchInfo::FLAG_FLOAT | BackPatchInfo::FLAG_SIZE_32;
+-    if (!w)
+-      flags |= BackPatchInfo::FLAG_PAIR;
+-
+-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, VS, EncodeRegTo64(addr_reg), gprs_in_use,
+-                         fprs_in_use);
++    if (is_gather_pipe_write)
++    {
++      emit_gather_pipe_write(VS);
++    }
++    else
++    {
++      EmitBackpatchRoutine(inline_flags, MemAccessMode::Auto, VS, EncodeRegTo64(addr_reg),
++                           gprs_in_use, fprs_in_use, false, host_operand);
++    }
+   }
+   else if (inline_int)
+   {
+@@ -391,13 +440,15 @@ void JitArm64::psq_stXX(UGeckoInstruction inst)
+         m_float_emit.UQXTN(8, ARM64Reg::D0, ARM64Reg::D0);
+     }
+ 
+-    u32 flags = BackPatchInfo::FLAG_STORE | BackPatchInfo::FLAG_FLOAT |
+-                (is_8bit ? BackPatchInfo::FLAG_SIZE_8 : BackPatchInfo::FLAG_SIZE_16);
+-    if (!w)
+-      flags |= BackPatchInfo::FLAG_PAIR;
+-
+-    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, EncodeRegTo64(addr_reg),
+-                         gprs_in_use, fprs_in_use);
++    if (is_gather_pipe_write)
++    {
++      emit_gather_pipe_write(ARM64Reg::D0);
++    }
++    else
++    {
++      EmitBackpatchRoutine(inline_flags, MemAccessMode::Auto, ARM64Reg::D0,
++                           EncodeRegTo64(addr_reg), gprs_in_use, fprs_in_use, false, host_operand);
++    }
+   }
+   else
+   {
+diff --git a/Source/Core/Core/PowerPC/JitArm64/JitArm64_RegCache.cpp b/Source/Core/Core/PowerPC/JitArm64/JitArm64_RegCache.cpp
+index c4d3c88736..378a880dd5 100644
+--- a/Source/Core/Core/PowerPC/JitArm64/JitArm64_RegCache.cpp
++++ b/Source/Core/Core/PowerPC/JitArm64/JitArm64_RegCache.cpp
+@@ -4,7 +4,11 @@
+ #include "Core/PowerPC/JitArm64/JitArm64_RegCache.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstddef>
++#include <optional>
++#include <span>
++#include <utility>
+ #include <vector>
+ 
+ #include "Common/Assert.h"
+@@ -136,7 +140,7 @@ void Arm64RegCache::DiscardRegister(size_t preg)
+     UnlockRegister(host_reg);
+ }
+ 
+-Arm64GPRCache::Arm64GPRCache() : Arm64RegCache(GUEST_GPR_COUNT + GUEST_CR_COUNT)
++Arm64GPRCache::Arm64GPRCache() : Arm64RegCache(GUEST_GPR_COUNT + GUEST_CR_COUNT + HOST_ADDRESS_COUNT)
+ {
+ }
+ 
+@@ -186,6 +190,9 @@ Arm64GPRCache::GuestRegInfo Arm64GPRCache::GetGuestByIndex(size_t index)
+     return GetGuestGPR(index - GUEST_GPR_OFFSET);
+   if (IsIndexCR(index))
+     return GetGuestCR(index - GUEST_CR_OFFSET);
++  // Host addresses are never dirty, so they have no offset in ppcState.
++  if (IsIndexHostAddress(index))
++    return {64, 0, m_guest_registers[index]};
+   ASSERT_MSG(DYNA_REC, false, "Invalid index for guest register");
+   return GetGuestGPR(0);
+ }
+@@ -350,6 +357,33 @@ void Arm64GPRCache::Flush(FlushMode mode, ARM64Reg tmp_reg,
+ {
+   FlushRegisters(BitSet32::AllTrue(), mode, tmp_reg, ignore_discarded_registers);
+   FlushCRRegisters(BitSet8::AllTrue(), mode, tmp_reg, ignore_discarded_registers);
++  if (mode == FlushMode::Full)
++    DiscardHostAddresses(BitSet32::AllTrue());
++}
++
++ARM64Reg Arm64GPRCache::HostAddress(size_t preg)
++{
++  OpArg& reg = m_guest_registers[HOST_ADDRESS_OFFSET + preg];
++
++  if (!reg.IsInHostRegister())
++  {
++    const ARM64Reg guest_reg = R(preg);
++    const ARM64Reg host_reg = EncodeRegTo64(GetReg());
++    m_emit->ADD(host_reg, MEM_REG, guest_reg, ArithOption(guest_reg, ExtendSpecifier::UXTW));
++    reg.Load(host_reg);
++    reg.SetDirty(false);
++    m_host_addresses[preg] = true;
++  }
++
++  reg.ResetLastUsed();
++  return reg.GetReg();
++}
++
++void Arm64GPRCache::DiscardHostAddresses(BitSet32 regs)
++{
++  for (int i : regs & m_host_addresses)
++    FlushRegister(HOST_ADDRESS_OFFSET + i, FlushMode::Full, ARM64Reg::INVALID_REG);
++  m_host_addresses &= ~regs;
+ }
+ 
+ ARM64Reg Arm64GPRCache::BindForRead(size_t index)
+@@ -392,6 +426,7 @@ void Arm64GPRCache::SetImmediateInternal(size_t index, u32 imm, bool dirty)
+     UnlockRegister(EncodeRegTo32(reg.GetReg()));
+   reg.Discard();
+   reg.SetDirty(dirty);
++  DiscardHostAddresses(BitSet32{int(index - GUEST_GPR_OFFSET)});
+   m_jit->GetConstantPropagation().SetGPR(index - GUEST_GPR_OFFSET, imm);
+ }
+ 
+@@ -402,6 +437,9 @@ void Arm64GPRCache::BindForWrite(size_t index, bool will_read, bool will_write)
+   const size_t bitsize = guest_reg.bitsize;
+   const bool is_gpr = IsIndexGPR(index);
+ 
++  if (is_gpr && will_write)
++    DiscardHostAddresses(BitSet32{int(index - GUEST_GPR_OFFSET)});
++
+   reg.ResetLastUsed();
+ 
+   if (!reg.IsInHostRegister())
+@@ -443,7 +481,6 @@ void Arm64GPRCache::GetAllocationOrder()
+   // Callee saved registers first in hopes that we will keep everything stored there first
+   static constexpr auto allocation_order = {
+       // Callee saved
+-      ARM64Reg::W27,
+       ARM64Reg::W26,
+       ARM64Reg::W25,
+       ARM64Reg::W24,
+@@ -524,8 +561,13 @@ Arm64FPRCache::Arm64FPRCache() : Arm64RegCache(GUEST_FPR_COUNT)
+ void Arm64FPRCache::Flush(FlushMode mode, ARM64Reg tmp_reg,
+                           IgnoreDiscardedRegisters ignore_discarded_registers)
+ {
++  const BitSet32 flushed = FlushDirtyRegisters(BitSet32::AllTrue(GUEST_FPR_COUNT), mode);
++
+   for (size_t i = 0; i < m_guest_registers.size(); ++i)
+   {
++    if (flushed[i])
++      continue;
++
+     if (m_guest_registers[i].IsInHostRegister())
+     {
+       FlushRegister(i, mode, tmp_reg);
+@@ -540,6 +582,147 @@ void Arm64FPRCache::Flush(FlushMode mode, ARM64Reg tmp_reg,
+   }
+ }
+ 
++BitSet32 Arm64FPRCache::FlushDirtyRegisters(BitSet32 regs, FlushMode mode)
++{
++  BitSet32 flushed{};
++
++  // FlushMode::Undirty doesn't flush singles.
++  if (mode == FlushMode::Undirty)
++    return flushed;
++
++  const auto is_dirty_single = [&](int i) {
++    const OpArg& reg = m_guest_registers[i];
++    return reg.IsInHostRegister() && !reg.IsInPPCState() &&
++           (reg.GetFPRType() == RegType::Single || reg.GetFPRType() == RegType::LowerPairSingle ||
++            reg.GetFPRType() == RegType::DuplicatedSingle);
++  };
++
++  constexpr size_t MAX_BATCH_SIZE = 4;
++  std::array<int, MAX_BATCH_SIZE> batch;
++  std::array<JitArm64::SingleToDouble, MAX_BATCH_SIZE> conversions;
++  size_t count = 0;
++
++  // Two registers next to each other can be stored using one instruction.
++  std::optional<std::pair<int, ARM64Reg>> pending_store;
++  const auto write_pending_store = [&] {
++    if (!pending_store)
++      return;
++    m_float_emit->STR(128, IndexType::Unsigned, pending_store->second, PPC_REG,
++                      static_cast<s32>(PPCSTATE_OFF_PS0(pending_store->first)));
++    pending_store.reset();
++  };
++  const auto store_pair = [&](int i, ARM64Reg host_reg) {
++    if (pending_store && pending_store->first == i - 1 && PPCSTATE_OFF_PS0(i - 1) <= 1008)
++    {
++      m_float_emit->STP(128, IndexType::Signed, EncodeRegToQuad(pending_store->second),
++                        EncodeRegToQuad(host_reg), PPC_REG,
++                        static_cast<s32>(PPCSTATE_OFF_PS0(i - 1)));
++      pending_store.reset();
++    }
++    else
++    {
++      write_pending_store();
++      pending_store = std::pair(i, host_reg);
++    }
++  };
++  const auto finish = [&](int i) {
++    if (mode == FlushMode::Full)
++    {
++      UnlockRegister(m_guest_registers[i].GetReg());
++      m_guest_registers[i].Flush();
++    }
++    flushed[i] = true;
++  };
++
++  const auto convert_batch = [&] {
++    if (count == 0)
++      return;
++    m_jit->ConvertSinglesToDoubles(std::span(conversions).first(count));
++    for (size_t j = 0; j < count; ++j)
++    {
++      const int i = batch[j];
++      const ARM64Reg host_reg = conversions[j].dest_reg;
++      switch (m_guest_registers[i].GetFPRType())
++      {
++      case RegType::Single:
++        store_pair(i, host_reg);
++        break;
++      case RegType::DuplicatedSingle:
++        if (PPCSTATE_OFF_PS0(i) <= 504)
++        {
++          m_float_emit->STP(64, IndexType::Signed, host_reg, host_reg, PPC_REG,
++                            static_cast<s32>(PPCSTATE_OFF_PS0(i)));
++        }
++        else
++        {
++          m_float_emit->INS(64, host_reg, 1, host_reg, 0);
++          store_pair(i, host_reg);
++        }
++        break;
++      default:
++        m_float_emit->STR(64, IndexType::Unsigned, host_reg, PPC_REG,
++                          static_cast<s32>(PPCSTATE_OFF_PS0(i)));
++        break;
++      }
++    }
++    write_pending_store();
++    for (size_t j = 0; j < count; ++j)
++    {
++      UnlockRegister(conversions[j].dest_reg);
++      UnlockRegister(conversions[j].scratch_reg);
++      finish(batch[j]);
++    }
++    count = 0;
++  };
++
++  if (!m_jit->IsInFarCode() && m_jit->CanAllocateGPR())
++  {
++    for (int i : regs)
++    {
++      if (!is_dirty_single(i) || m_jit->IsFPRStoreSafe(i))
++        continue;
++
++      if (GetUnlockedRegisterCount() < 2)
++      {
++        convert_batch();
++        if (GetUnlockedRegisterCount() < 2)
++          break;
++      }
++
++      const RegType type = m_guest_registers[i].GetFPRType();
++      batch[count] = i;
++      conversions[count] = {.dest_reg = GetReg(),
++                            .src_reg = m_guest_registers[i].GetReg(),
++                            .scratch_reg = GetReg(),
++                            .pair = type == RegType::Single};
++      if (++count == MAX_BATCH_SIZE)
++        convert_batch();
++    }
++    convert_batch();
++  }
++
++  // Registers where conversion is either not needed or needs just one instruction
++  for (int i : regs)
++  {
++    const OpArg& reg = m_guest_registers[i];
++    if (flushed[i] || !reg.IsInHostRegister() || reg.IsInPPCState())
++      continue;
++
++    if (reg.GetFPRType() == RegType::Single && m_jit->IsFPRStoreSafe(i))
++      m_jit->ConvertSingleToDoublePair(i, reg.GetReg(), reg.GetReg());
++    else if (reg.GetFPRType() != RegType::Register)
++      continue;
++
++    store_pair(i, reg.GetReg());
++    // The register must not be reused before the store has been written, but nothing in this loop
++    // allocates registers.
++    finish(i);
++  }
++  write_pending_store();
++
++  return flushed;
++}
++
+ ARM64Reg Arm64FPRCache::R(size_t preg, RegType type)
+ {
+   OpArg& reg = m_guest_registers[preg];
+@@ -579,9 +762,7 @@ ARM64Reg Arm64FPRCache::R(size_t preg, RegType type)
+       return host_reg;
+ 
+     // Else convert this register back to doubles.
+-    const ARM64Reg tmp_reg = GetReg();
+-    m_jit->ConvertSingleToDoublePair(preg, host_reg, host_reg, tmp_reg);
+-    UnlockRegister(tmp_reg);
++    host_reg = ConvertToDouble(preg, true);
+ 
+     reg.Load(host_reg, RegType::Register);
+     [[fallthrough]];
+@@ -597,9 +778,7 @@ ARM64Reg Arm64FPRCache::R(size_t preg, RegType type)
+       return host_reg;
+ 
+     // Else convert this register back to a double.
+-    const ARM64Reg tmp_reg = GetReg();
+-    m_jit->ConvertSingleToDoubleLower(preg, host_reg, host_reg, tmp_reg);
+-    UnlockRegister(tmp_reg);
++    host_reg = ConvertToDouble(preg, false);
+ 
+     reg.Load(host_reg, RegType::LowerPair);
+     [[fallthrough]];
+@@ -634,9 +813,7 @@ ARM64Reg Arm64FPRCache::R(size_t preg, RegType type)
+       return host_reg;
+     }
+ 
+-    const ARM64Reg tmp_reg = GetReg();
+-    m_jit->ConvertSingleToDoubleLower(preg, host_reg, host_reg, tmp_reg);
+-    UnlockRegister(tmp_reg);
++    host_reg = ConvertToDouble(preg, false);
+ 
+     reg.Load(host_reg, RegType::Duplicated);
+     [[fallthrough]];
+@@ -661,6 +838,31 @@ ARM64Reg Arm64FPRCache::R(size_t preg, RegType type)
+   return ARM64Reg::INVALID_REG;
+ }
+ 
++ARM64Reg Arm64FPRCache::ConvertToDouble(size_t preg, bool pair)
++{
++  const ARM64Reg host_reg = m_guest_registers[preg].GetReg();
++  const ARM64Reg tmp_reg = GetReg();
++
++  if (!m_jit->IsFPRStoreSafe(preg) && !m_jit->IsInFarCode() && m_jit->CanAllocateGPR() &&
++      GetUnlockedRegisterCount() > 0)
++  {
++    const ARM64Reg scratch_reg = GetReg();
++    const std::array<JitArm64::SingleToDouble, 1> conversion{
++        {{tmp_reg, host_reg, scratch_reg, pair}}};
++    m_jit->ConvertSinglesToDoubles(conversion);
++    UnlockRegister(scratch_reg);
++    UnlockRegister(host_reg);
++    return tmp_reg;
++  }
++
++  if (pair)
++    m_jit->ConvertSingleToDoublePair(preg, host_reg, host_reg, tmp_reg);
++  else
++    m_jit->ConvertSingleToDoubleLower(preg, host_reg, host_reg, tmp_reg);
++  UnlockRegister(tmp_reg);
++  return host_reg;
++}
++
+ ARM64Reg Arm64FPRCache::RW(size_t preg, RegType type, bool set_dirty)
+ {
+   OpArg& reg = m_guest_registers[preg];
+@@ -940,7 +1142,7 @@ void Arm64FPRCache::FlushRegister(size_t preg, FlushMode mode, ARM64Reg tmp_reg)
+ 
+ void Arm64FPRCache::FlushRegisters(BitSet32 regs, FlushMode mode, ARM64Reg tmp_reg)
+ {
+-  for (int j : regs)
++  for (int j : regs & ~FlushDirtyRegisters(regs, mode))
+     FlushRegister(j, mode, tmp_reg);
+ }
+ 
+diff --git a/Source/Core/Core/PowerPC/JitArm64/JitArm64_RegCache.h b/Source/Core/Core/PowerPC/JitArm64/JitArm64_RegCache.h
+index 7f16630acd..28b635681b 100644
+--- a/Source/Core/Core/PowerPC/JitArm64/JitArm64_RegCache.h
++++ b/Source/Core/Core/PowerPC/JitArm64/JitArm64_RegCache.h
+@@ -22,6 +22,10 @@ class JitArm64;
+ constexpr Arm64Gen::ARM64Reg MEM_REG = Arm64Gen::ARM64Reg::X28;
+ // ppcState pointer
+ constexpr Arm64Gen::ARM64Reg PPC_REG = Arm64Gen::ARM64Reg::X29;
++
++// Holds ppcState.downcount while JIT code is running
++constexpr Arm64Gen::ARM64Reg DOWNCOUNT_REG = Arm64Gen::ARM64Reg::W27;
++
+ // PC register when calling the dispatcher
+ constexpr Arm64Gen::ARM64Reg DISPATCHER_PC = Arm64Gen::ARM64Reg::W26;
+ 
+@@ -298,7 +302,7 @@ protected:
+   // Host side registers that hold the host registers in order of use
+   std::vector<HostReg> m_host_registers;
+ 
+-  // Our guest GPRs
++  // Our guest GPRs (and for the GPR cache, also CRs and host addresses calculated from GPRs)
+   // PowerPC has 32 GPRs and 8 CRs
+   // PowerPC also has 32 paired FPRs
+   std::vector<OpArg> m_guest_registers;
+@@ -372,6 +376,19 @@ public:
+     BindForWrite(GUEST_GPR_OFFSET + preg, will_read, will_write);
+   }
+ 
++  // Returns a host register which contains MEM_REG plus the value of a guest GPR, which lets memory
++  // accesses with an immediate offset be done using a single instruction. It stays valid until the
++  // guest GPR is written to, or until all registers are flushed. Not valid for immediates.
++  Arm64Gen::ARM64Reg HostAddress(size_t preg);
++
++  // Returns whether HostAddress would return an existing register instead of having to calculate it.
++  bool HasHostAddress(size_t preg) const
++  {
++    return m_guest_registers[HOST_ADDRESS_OFFSET + preg].IsInHostRegister();
++  }
++
++  void DiscardHostAddresses(BitSet32 regs);
++
+   // Binds a guest CR to a host register, optionally loading its value.
+   // The description of BindToRegister above applies to this function as well.
+   void BindCRToRegister(size_t preg, bool will_read, bool will_write = true)
+@@ -434,14 +451,21 @@ private:
+     return index >= GUEST_CR_OFFSET && index < GUEST_CR_OFFSET + GUEST_CR_COUNT;
+   }
+ 
++  constexpr bool IsIndexHostAddress(size_t index) { return index >= HOST_ADDRESS_OFFSET; }
++
+   Arm64Gen::ARM64Reg BindForRead(size_t index);
+   void SetImmediateInternal(size_t index, u32 imm, bool dirty);
+   void BindForWrite(size_t index, bool will_read, bool will_write = true);
+ 
+   static constexpr size_t GUEST_GPR_COUNT = 32;
+   static constexpr size_t GUEST_CR_COUNT = 8;
++  static constexpr size_t HOST_ADDRESS_COUNT = GUEST_GPR_COUNT;
+   static constexpr size_t GUEST_GPR_OFFSET = 0;
+   static constexpr size_t GUEST_CR_OFFSET = GUEST_GPR_COUNT;
++  static constexpr size_t HOST_ADDRESS_OFFSET = GUEST_CR_OFFSET + GUEST_CR_COUNT;
++
++  // Which host addresses might currently be in a host register
++  BitSet32 m_host_addresses;
+ };
+ 
+ class Arm64FPRCache : public Arm64RegCache
+@@ -481,6 +505,13 @@ protected:
+   void FlushRegister(size_t preg, FlushMode mode, Arm64Gen::ARM64Reg tmp_reg) override;
+ 
+ private:
++  // Writes back as many dirty registers as possible (with better code than what results from
++  // calling FlushRegister for each one) and returns which registers were flushed.
++  // Converts a register which contains singles, and returns which host register it is in afterwards.
++  Arm64Gen::ARM64Reg ConvertToDouble(size_t preg, bool pair);
++
++  BitSet32 FlushDirtyRegisters(BitSet32 regs, FlushMode mode);
++
+   bool IsCallerSaved(Arm64Gen::ARM64Reg reg) const;
+   bool IsTopHalfUsed(Arm64Gen::ARM64Reg reg) const;
+ };
+diff --git a/Source/Core/Core/PowerPC/JitArm64/JitArm64_SystemRegisters.cpp b/Source/Core/Core/PowerPC/JitArm64/JitArm64_SystemRegisters.cpp
+index e068566469..fb40f1d5d0 100644
+--- a/Source/Core/Core/PowerPC/JitArm64/JitArm64_SystemRegisters.cpp
++++ b/Source/Core/Core/PowerPC/JitArm64/JitArm64_SystemRegisters.cpp
+@@ -407,8 +407,7 @@ void JitArm64::mfspr(UGeckoInstruction inst)
+     auto& core_timing_globals = m_system.GetCoreTiming().GetGlobals();
+     MOVP2R(Xg, &core_timing_globals);
+ 
+-    LDR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(downcount));
+-    m_float_emit.SCVTF(SC, WA);
++    m_float_emit.SCVTF(SC, DOWNCOUNT_REG);
+     m_float_emit.LDR(32, IndexType::Unsigned, SD, Xg,
+                      offsetof(CoreTiming::Globals, last_OC_factor_inverted));
+     m_float_emit.FMUL(SC, SC, SD);
+@@ -531,9 +530,34 @@ void JitArm64::mtspr(UGeckoInstruction inst)
+     // These are safe to do the easy way, see the bottom of this function.
+     break;
+ 
++  case SPR_GQR0:
++  {
++    FlushCarry();
++    STR(IndexType::Unsigned, gpr.R(inst.RD), PPC_REG, PPCSTATE_OFF_SPR(iIndex));
++
++    auto WA = gpr.GetScopedReg();
++    {
++      auto WB = gpr.GetScopedReg();
++      EmitStandardFPFeatureFlag(WA);
++      LDR(IndexType::Unsigned, WB, PPC_REG, PPCSTATE_OFF(msr));
++      AND(WA, WA, WB, ArithOption(WB, ShiftType::LSR, 13 - 3));
++    }
++
++    // If the flag changes, the blocks which this block is linked to can no longer be used.
++    const bool standard_fp = (m_ppc_state.feature_flags & FEATURE_FLAG_STANDARD_FP) != 0;
++    SwitchToFarCodeWithBranch(standard_fp ? CBZ(WA) : CBNZ(WA));
++    MOVI2R(WA, m_ppc_state.feature_flags ^ FEATURE_FLAG_STANDARD_FP);
++    STR(IndexType::Unsigned, WA, PPC_REG, PPCSTATE_OFF(feature_flags));
++    gpr.Flush(FlushMode::MaintainState, WA);
++    fpr.Flush(FlushMode::MaintainState, ARM64Reg::INVALID_REG);
++    MOVI2R(WA, js.compilerPC + 4);
++    WriteExit(WA);
++    SwitchToNearCode();
++    return;
++  }
++
+   case SPR_LR:
+   case SPR_CTR:
+-  case SPR_GQR0:
+   case SPR_GQR0 + 1:
+   case SPR_GQR0 + 2:
+   case SPR_GQR0 + 3:
+diff --git a/Source/Core/Core/PowerPC/JitArm64/JitAsm.cpp b/Source/Core/Core/PowerPC/JitArm64/JitAsm.cpp
+index addf6969b0..52e7dcf327 100644
+--- a/Source/Core/Core/PowerPC/JitArm64/JitAsm.cpp
++++ b/Source/Core/Core/PowerPC/JitArm64/JitAsm.cpp
+@@ -18,6 +18,7 @@
+ #include "Core/Config/MainSettings.h"
+ #include "Core/CoreTiming.h"
+ #include "Core/HW/CPU.h"
++#include "Core/HW/GPFifo.h"
+ #include "Core/HW/Memmap.h"
+ #include "Core/PowerPC/Gekko.h"
+ #include "Core/PowerPC/JitCommon/JitAsmCommon.h"
+@@ -46,6 +47,7 @@ void JitArm64::GenerateAsm()
+   m_float_emit.ABI_PushRegisters(regs_to_save_fpr, ARM64Reg::X8);
+ 
+   MOVP2R(PPC_REG, &m_ppc_state);
++  LDR(IndexType::Unsigned, DOWNCOUNT_REG, PPC_REG, PPCSTATE_OFF(downcount));
+ 
+   // Store the stack pointer, so we can reset it if the BLR optimization fails.
+   ADD(ARM64Reg::X8, ARM64Reg::SP, 0);
+@@ -226,6 +228,8 @@ void JitArm64::GenerateAsm()
+   dispatcher_exit = GetCodePtr();
+   SetJumpTarget(exit);
+ 
++  STR(IndexType::Unsigned, DOWNCOUNT_REG, PPC_REG, PPCSTATE_OFF(downcount));
++
+   // Reset the stack pointer, since the BLR optimization may have pushed things onto the stack
+   // without popping them.
+   LDR(IndexType::Unsigned, ARM64Reg::X8, PPC_REG, PPCSTATE_OFF(stored_stack_pointer));
+@@ -277,6 +281,18 @@ void JitArm64::GenerateCommonAsm()
+ 
+   GenerateQuantizedLoads();
+   GenerateQuantizedStores();
++
++  m_update_gather_pipe = GetCodePtr();
++  GenerateUpdateGatherPipe();
++  Common::JitRegister::Register(m_update_gather_pipe, GetCodePtr(), "JIT_UpdateGatherPipe");
++}
++
++void JitArm64::GenerateUpdateGatherPipe()
++{
++  STR(IndexType::Pre, ARM64Reg::X30, ARM64Reg::SP, -16);
++  ABI_CallFunction(&GPFifo::UpdateGatherPipe, &m_system.GetGPFifo());
++  LDR(IndexType::Post, ARM64Reg::X30, ARM64Reg::SP, 16);
++  RET();
+ }
+ 
+ // Input: X1 contains input, and D0 contains result of running the input through AArch64 FRECPE.
+diff --git a/Source/Core/Core/PowerPC/JitArm64/Jit_Util.cpp b/Source/Core/Core/PowerPC/JitArm64/Jit_Util.cpp
+index 19274d2793..24c63c5792 100644
+--- a/Source/Core/Core/PowerPC/JitArm64/Jit_Util.cpp
++++ b/Source/Core/Core/PowerPC/JitArm64/Jit_Util.cpp
+@@ -79,7 +79,10 @@ private:
+     m_emit->ABI_PushRegisters(m_gprs_in_use);
+     float_emit.ABI_PushRegisters(m_fprs_in_use, ARM64Reg::X1);
+ 
++    // The handler may read or change ppcState.downcount.
++    m_emit->STR(IndexType::Unsigned, DOWNCOUNT_REG, PPC_REG, PPCSTATE_OFF(downcount));
+     m_emit->ABI_CallLambdaFunction(lambda, m_system, m_address, m_src_reg);
++    m_emit->LDR(IndexType::Unsigned, DOWNCOUNT_REG, PPC_REG, PPCSTATE_OFF(downcount));
+ 
+     float_emit.ABI_PopRegisters(m_fprs_in_use, ARM64Reg::X1);
+     m_emit->ABI_PopRegisters(m_gprs_in_use);
+@@ -175,7 +178,10 @@ private:
+     m_emit->ABI_PushRegisters(m_gprs_in_use);
+     float_emit.ABI_PushRegisters(m_fprs_in_use, ARM64Reg::X1);
+ 
++    // The handler may read or change ppcState.downcount.
++    m_emit->STR(IndexType::Unsigned, DOWNCOUNT_REG, PPC_REG, PPCSTATE_OFF(downcount));
+     m_emit->ABI_CallLambdaFunction(lambda, m_system, m_address);
++    m_emit->LDR(IndexType::Unsigned, DOWNCOUNT_REG, PPC_REG, PPCSTATE_OFF(downcount));
+ 
+     if (m_sign_extend)
+       m_emit->SBFM(m_dst_reg, ARM64Reg::W0, 0, sbits - 1);
+diff --git a/Source/Core/Core/PowerPC/JitCommon/JitCache.h b/Source/Core/Core/PowerPC/JitCommon/JitCache.h
+index 12977813a4..716568d257 100644
+--- a/Source/Core/Core/PowerPC/JitCommon/JitCache.h
++++ b/Source/Core/Core/PowerPC/JitCommon/JitCache.h
+@@ -94,6 +94,7 @@ struct JitBlock : public JitBlockData
+     u8* exitPtrs;  // to be able to rewrite the exit jump
+ #ifdef _M_ARM_64
+     const u8* exitFarcode;
++    const u8* exitStub;  // a branch to exitFarcode which is in reach of a conditional branch
+ #endif
+     u32 exitAddress;
+     bool linkStatus;  // is it already linked?
+@@ -117,8 +118,8 @@ class JitBaseBlockCache
+ {
+ public:
+   // The size of the fast map is determined like this:
+-  // ((4 GiB guest memory space) / (4-byte alignment) * sizeof(JitBlock*)) << (3 feature flag bits)
+-  static constexpr u64 FAST_BLOCK_MAP_SIZE = 0x10'0000'0000;
++  // ((4 GiB guest memory space) / (4-byte alignment) * sizeof(JitBlock*)) << (4 feature flag bits)
++  static constexpr u64 FAST_BLOCK_MAP_SIZE = 0x20'0000'0000;
+   static constexpr u32 FAST_BLOCK_MAP_FALLBACK_ELEMENTS = 0x10000;
+   static constexpr u32 FAST_BLOCK_MAP_FALLBACK_MASK = FAST_BLOCK_MAP_FALLBACK_ELEMENTS - 1;
+ 
+diff --git a/Source/Core/Core/PowerPC/JitInterface.cpp b/Source/Core/Core/PowerPC/JitInterface.cpp
+index 2054441684..ffaaf98288 100644
+--- a/Source/Core/Core/PowerPC/JitInterface.cpp
++++ b/Source/Core/Core/PowerPC/JitInterface.cpp
+@@ -119,6 +119,8 @@ static std::string_view GetDescription(const CPUEmuFeatureFlags flags)
+   static constexpr std::array<std::string_view, (FEATURE_FLAG_END_OF_ENUMERATION - 1) << 1>
+       descriptions = {
+           "", "DR", "IR", "DR|IR", "PERFMON", "DR|PERFMON", "IR|PERFMON", "DR|IR|PERFMON",
++          "FP", "DR|FP", "IR|FP", "DR|IR|FP", "PERFMON|FP", "DR|PERFMON|FP", "IR|PERFMON|FP",
++          "DR|IR|PERFMON|FP",
+       };
+   return descriptions[flags];
+ }
+diff --git a/Source/Core/Core/PowerPC/PowerPC.cpp b/Source/Core/Core/PowerPC/PowerPC.cpp
+index f6d09356f6..aa24416576 100644
+--- a/Source/Core/Core/PowerPC/PowerPC.cpp
++++ b/Source/Core/Core/PowerPC/PowerPC.cpp
+@@ -670,6 +670,11 @@ bool PowerPCManager::CheckAndHandleBreakPoints()
+   return false;
+ }
+ 
++static u32 GetStandardFPFeatureFlag(const PowerPCState& ppc_state)
++{
++  return ppc_state.msr.FP && GQR(ppc_state, 0) == 0 ? FEATURE_FLAG_STANDARD_FP : 0;
++}
++
+ void PowerPCManager::MSRUpdated()
+ {
+   static_assert(UReg_MSR{}.DR.StartBit() == 4);
+@@ -678,7 +683,8 @@ void PowerPCManager::MSRUpdated()
+   static_assert(FEATURE_FLAG_MSR_IR == 1 << 1);
+ 
+   m_ppc_state.feature_flags = static_cast<CPUEmuFeatureFlags>(
+-      (m_ppc_state.feature_flags & FEATURE_FLAG_PERFMON) | ((m_ppc_state.msr.Hex >> 4) & 0x3));
++      (m_ppc_state.feature_flags & FEATURE_FLAG_PERFMON) | ((m_ppc_state.msr.Hex >> 4) & 0x3) |
++      GetStandardFPFeatureFlag(m_ppc_state));
+ 
+   if (m_ppc_state.msr.DR && m_ppc_state.pagetable_update_pending)
+     m_system.GetMMU().PageTableUpdated();
+@@ -713,6 +719,12 @@ void MMCRUpdated(PowerPCState& ppc_state)
+       (ppc_state.feature_flags & ~FEATURE_FLAG_PERFMON) | (perfmon ? FEATURE_FLAG_PERFMON : 0));
+ }
+ 
++void GQR0Updated(PowerPCState& ppc_state)
++{
++  ppc_state.feature_flags = static_cast<CPUEmuFeatureFlags>(
++      (ppc_state.feature_flags & ~FEATURE_FLAG_STANDARD_FP) | GetStandardFPFeatureFlag(ppc_state));
++}
++
+ void RecalculateAllFeatureFlags(PowerPCState& ppc_state)
+ {
+   static_assert(UReg_MSR{}.DR.StartBit() == 4);
+@@ -721,8 +733,9 @@ void RecalculateAllFeatureFlags(PowerPCState& ppc_state)
+   static_assert(FEATURE_FLAG_MSR_IR == 1 << 1);
+ 
+   const bool perfmon = ppc_state.spr[SPR_MMCR0] || ppc_state.spr[SPR_MMCR1];
+-  ppc_state.feature_flags = static_cast<CPUEmuFeatureFlags>(((ppc_state.msr.Hex >> 4) & 0x3) |
+-                                                            (perfmon ? FEATURE_FLAG_PERFMON : 0));
++  ppc_state.feature_flags = static_cast<CPUEmuFeatureFlags>(
++      ((ppc_state.msr.Hex >> 4) & 0x3) | (perfmon ? FEATURE_FLAG_PERFMON : 0) |
++      GetStandardFPFeatureFlag(ppc_state));
+ }
+ 
+ void CheckExceptionsFromJIT(PowerPCManager& power_pc)
+diff --git a/Source/Core/Core/PowerPC/PowerPC.h b/Source/Core/Core/PowerPC/PowerPC.h
+index 8d84ed1a30..c48e3ade09 100644
+--- a/Source/Core/Core/PowerPC/PowerPC.h
++++ b/Source/Core/Core/PowerPC/PowerPC.h
+@@ -361,6 +361,7 @@ void CheckAndHandleBreakPointsFromJIT(PowerPCManager& power_pc);
+ 
+ void RoundingModeUpdated(PowerPCState& ppc_state);
+ void MMCRUpdated(PowerPCState& ppc_state);
++void GQR0Updated(PowerPCState& ppc_state);
+ void RecalculateAllFeatureFlags(PowerPCState& ppc_state);
+ 
+ }  // namespace PowerPC
+diff --git a/Source/Core/DolphinQt/Debugger/JitBlockTableModel.cpp b/Source/Core/DolphinQt/Debugger/JitBlockTableModel.cpp
+index 61f5851380..0144909cfd 100644
+--- a/Source/Core/DolphinQt/Debugger/JitBlockTableModel.cpp
++++ b/Source/Core/DolphinQt/Debugger/JitBlockTableModel.cpp
+@@ -209,6 +209,10 @@ static QString GetQStringDescription(const CPUEmuFeatureFlags flags)
+       QStringLiteral("IR"),         QStringLiteral("DR|IR"),
+       QStringLiteral("PERFMON"),    QStringLiteral("DR|PERFMON"),
+       QStringLiteral("IR|PERFMON"), QStringLiteral("DR|IR|PERFMON"),
++      QStringLiteral("FP"),         QStringLiteral("DR|FP"),
++      QStringLiteral("IR|FP"),      QStringLiteral("DR|IR|FP"),
++      QStringLiteral("PERFMON|FP"), QStringLiteral("DR|PERFMON|FP"),
++      QStringLiteral("IR|PERFMON|FP"), QStringLiteral("DR|IR|PERFMON|FP"),
+   };
+   return descriptions[flags];
+ }

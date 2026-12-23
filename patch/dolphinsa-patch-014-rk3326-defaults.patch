@@ -3,7 +3,7 @@ Cortex-A35, never done by older Dolphin versions), and expand lines and points i
 instead of Mali's emulated geometry shaders.
 
 diff --git a/Source/Core/Core/Config/GraphicsSettings.cpp b/Source/Core/Core/Config/GraphicsSettings.cpp
-index f91b87e..9075147 100644
+index 497adf004a..8a50e681ad 100644
 --- a/Source/Core/Core/Config/GraphicsSettings.cpp
 +++ b/Source/Core/Core/Config/GraphicsSettings.cpp
 @@ -114,8 +114,9 @@ const Info<int> GFX_SHADER_PRECOMPILER_THREADS{
@@ -18,10 +18,10 @@ index f91b87e..9075147 100644
  
  const Info<TriState> GFX_MTL_MANUALLY_UPLOAD_BUFFERS{
 diff --git a/Source/Core/Core/Config/MainSettings.cpp b/Source/Core/Core/Config/MainSettings.cpp
-index 06bb536..6d925c0 100644
+index b25f61440d..903e0b40c5 100644
 --- a/Source/Core/Core/Config/MainSettings.cpp
 +++ b/Source/Core/Core/Config/MainSettings.cpp
-@@ -228,7 +228,9 @@ const Info<bool> MAIN_DIVIDE_BY_ZERO_EXCEPTIONS{{System::Main, "Core", "DivByZer
+@@ -237,7 +237,9 @@ const Info<bool> MAIN_DIVIDE_BY_ZERO_EXCEPTIONS{{System::Main, "Core", "DivByZer
                                                  false};
  const Info<bool> MAIN_FPRF{{System::Main, "Core", "FPRF"}, false};
  const Info<bool> MAIN_ACCURATE_NANS{{System::Main, "Core", "AccurateNaNs"}, false};

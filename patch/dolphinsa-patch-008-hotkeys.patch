@@ -5,7 +5,7 @@ Start+Select quits directly from the binary, since a loader-launched process can
 stopped by name.
 
 diff --git a/Source/Core/Core/HW/GCPadEmu.cpp b/Source/Core/Core/HW/GCPadEmu.cpp
-index dff7965..81d7058 100644
+index dff79653c3..81d7058ca7 100644
 --- a/Source/Core/Core/HW/GCPadEmu.cpp
 +++ b/Source/Core/Core/HW/GCPadEmu.cpp
 @@ -24,6 +24,7 @@ static const u16 button_bitmasks[] = {
@@ -26,7 +26,7 @@ index dff7965..81d7058 100644
    // sticks
    groups.emplace_back(m_main_stick = new ControllerEmu::OctagonAnalogStick(
 diff --git a/Source/Core/Core/HW/GCPadEmu.h b/Source/Core/Core/HW/GCPadEmu.h
-index 906f775..f666709 100644
+index 906f7750f3..f666709451 100644
 --- a/Source/Core/Core/HW/GCPadEmu.h
 +++ b/Source/Core/Core/HW/GCPadEmu.h
 @@ -70,6 +70,7 @@ public:
@@ -38,7 +38,7 @@ index 906f775..f666709 100644
    // Special Triforce buttons
    static constexpr const char* TEST_BUTTON = _trans("Test");
 diff --git a/Source/Core/DolphinNoGUI/PlatformDRM.cpp b/Source/Core/DolphinNoGUI/PlatformDRM.cpp
-index 919fc7d..79b2c4b 100644
+index 919fc7d05f..6c3444b2b2 100644
 --- a/Source/Core/DolphinNoGUI/PlatformDRM.cpp
 +++ b/Source/Core/DolphinNoGUI/PlatformDRM.cpp
 @@ -7,17 +7,26 @@
@@ -191,7 +191,7 @@ index 919fc7d..79b2c4b 100644
      std::this_thread::sleep_for(std::chrono::milliseconds(1));
    }
 diff --git a/Source/Core/InputCommon/GCPadStatus.h b/Source/Core/InputCommon/GCPadStatus.h
-index e126654..91973e9 100644
+index e126654b31..91973e9db5 100644
 --- a/Source/Core/InputCommon/GCPadStatus.h
 +++ b/Source/Core/InputCommon/GCPadStatus.h
 @@ -26,6 +26,7 @@ enum PadButton

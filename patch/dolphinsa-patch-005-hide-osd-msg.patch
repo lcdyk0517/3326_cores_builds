@@ -1,12 +1,12 @@
 Don't show the OpenGL driver information message on start.
 
-diff --git a/Source/Core/VideoBackends/OGL/OGLConfig.cpp b/Source/Core/VideoBackends/OGL/OGLConfig.cpp
-index ce1b7a5..8c1c478 100644
---- a/Source/Core/VideoBackends/OGL/OGLConfig.cpp
-+++ b/Source/Core/VideoBackends/OGL/OGLConfig.cpp
-@@ -720,10 +720,6 @@ bool PopulateConfig(GLContext* m_main_gl_context)
-   g_Config.VerifyValidity();
-   UpdateActiveConfig();
+diff --git a/Source/Core/VideoBackends/OGL/OGLMain.cpp b/Source/Core/VideoBackends/OGL/OGLMain.cpp
+index 0595afee17..5980b42013 100644
+--- a/Source/Core/VideoBackends/OGL/OGLMain.cpp
++++ b/Source/Core/VideoBackends/OGL/OGLMain.cpp
+@@ -206,10 +206,6 @@ bool VideoBackend::Initialize(const WindowSystemInfo& wsi)
+   if (!FillBackendInfo(main_gl_context.get()))
+     return false;
  
 -  OSD::AddMessage(fmt::format("Video Info: {}, {}, {}", g_ogl_config.gl_vendor,
 -                              g_ogl_config.gl_renderer, g_ogl_config.gl_version),

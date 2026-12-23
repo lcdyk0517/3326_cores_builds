@@ -1,0 +1,28 @@
+SDL: read the controllers every 4 ms instead of every 1 ms. The thread used 6-8% of a CPU core.
+Buttons and sticks arrive up to 3 ms later than before, a fifth of a frame.
+
+diff --git a/Source/Core/InputCommon/ControllerInterface/SDL/SDL.cpp b/Source/Core/InputCommon/ControllerInterface/SDL/SDL.cpp
+index 895e07528a..57e639cda5 100644
+--- a/Source/Core/InputCommon/ControllerInterface/SDL/SDL.cpp
++++ b/Source/Core/InputCommon/ControllerInterface/SDL/SDL.cpp
+@@ -236,9 +236,18 @@ InputBackend::InputBackend(ControllerInterface* controller_interface)
+                               SDL_PushEvent(&kick_event);
+                             }};
+ 
++    // SDL_WaitEvent would read the controllers 1000 times per second, which takes a noticeable part
++    // of a slow CPU core. Games read them at most a few times per frame.
++    constexpr Uint32 POLL_INTERVAL_MS = 4;
++
+     SDL_Event e;
+-    while (!stoken.stop_requested() && SDL_WaitEvent(&e))
+-      HandleEventAndContinue(e);
++    while (!stoken.stop_requested())
++    {
++      if (SDL_PollEvent(&e))
++        HandleEventAndContinue(e);
++      else
++        SDL_Delay(POLL_INTERVAL_MS);
++    }
+   });
+ 
+   init_event.Wait();
