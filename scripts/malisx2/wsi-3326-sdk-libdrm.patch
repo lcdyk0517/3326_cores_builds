@@ -1,0 +1,31 @@
+diff --git a/src/vulkan/wsi/wsi_common_display.c b/src/vulkan/wsi/wsi_common_display.c
+index 3f7feb0..2fdcbc2 100644
+--- a/src/vulkan/wsi/wsi_common_display.c
++++ b/src/vulkan/wsi/wsi_common_display.c
+@@ -61,6 +61,8 @@
+ #include <poll.h>
+ #include <stdbool.h>
+ #include <math.h>
++/* Mesa's copy first: the SDK libdrm lacks struct hdr_output_metadata. */
++#include "drm-uapi/drm_mode.h"
+ #include <xf86drm.h>
+ #include <xf86drmMode.h>
+ #ifdef HAVE_LIBUDEV
+@@ -88,6 +90,8 @@
+ #include "wsi_common_entrypoints.h"
+ #include "wsi_common_private.h"
+ #include "wsi_common_display.h"
++
++static int local_drmIsMaster(int fd);
+ #include "wsi_common_queue.h"
+ 
+ #ifdef HAVE_LIBDISPLAY_INFO
+@@ -3317,7 +3321,7 @@ _wsi_display_queue_next(struct wsi_swapchain *drv_chain)
+          return VK_ERROR_SURFACE_LOST_KHR;
+       }
+ 
+-      if (!drmIsMaster(wsi->fd)) {
++      if (!local_drmIsMaster(wsi->fd)) {
+          wsi_display_debug("drm_atomic_commit without DRM master\n");
+          wsi_display_surface_error(chain, VK_ERROR_SURFACE_LOST_KHR);
+       }

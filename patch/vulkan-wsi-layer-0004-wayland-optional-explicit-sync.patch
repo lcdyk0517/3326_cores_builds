@@ -1,0 +1,109 @@
+Wayland backend: do not require zwp_linux_explicit_synchronization_v1. Weston
+has this protocol, but wlroots, KWin and Mutter do not, and without it
+vkCreateWaylandSurfaceKHR failed. When it is missing, wait for the image to be
+rendered before committing it. Images come back through wl_buffer.release in
+both cases.
+
+diff --git a/wsi/wayland/surface.cpp b/wsi/wayland/surface.cpp
+index e47d675..4593a18 100644
+--- a/wsi/wayland/surface.cpp
++++ b/wsi/wayland/surface.cpp
+@@ -262,22 +262,20 @@ bool surface::init()
+       return false;
+    }
+ 
+-   if (explicit_sync_interface.get() == nullptr)
++   /* Optional: without it the swapchain waits for each image to be rendered before committing it. */
++   if (explicit_sync_interface.get() != nullptr)
+    {
+-      WSI_LOG_ERROR("Failed to obtain zwp_linux_explicit_synchronization_v1 interface.");
+-      return false;
+-   }
++      auto surface_sync_obj =
++         zwp_linux_explicit_synchronization_v1_get_synchronization(explicit_sync_interface.get(), wayland_surface);
++      if (surface_sync_obj == nullptr)
++      {
++         WSI_LOG_ERROR("Failed to retrieve surface synchronization interface");
++         return false;
++      }
+ 
+-   auto surface_sync_obj =
+-      zwp_linux_explicit_synchronization_v1_get_synchronization(explicit_sync_interface.get(), wayland_surface);
+-   if (surface_sync_obj == nullptr)
+-   {
+-      WSI_LOG_ERROR("Failed to retrieve surface synchronization interface");
+-      return false;
++      surface_sync_interface.reset(surface_sync_obj);
+    }
+ 
+-   surface_sync_interface.reset(surface_sync_obj);
+-
+    VkResult vk_res = VK_SUCCESS;
+    if (presentation_time_interface.get() != nullptr)
+    {
+diff --git a/wsi/wayland/surface_properties.cpp b/wsi/wayland/surface_properties.cpp
+index 366e262..9ec4bd0 100644
+--- a/wsi/wayland/surface_properties.cpp
++++ b/wsi/wayland/surface_properties.cpp
+@@ -316,7 +316,6 @@ VkResult surface_properties::get_required_instance_extensions(util::extension_li
+ struct required_properties
+ {
+    bool dmabuf;
+-   bool explicit_sync;
+ };
+ 
+ VWL_CAPI_CALL(void)
+@@ -331,10 +330,6 @@ check_required_protocols(void *data, struct wl_registry *registry, uint32_t name
+    {
+       supported->dmabuf = true;
+    }
+-   else if (!strcmp(interface, zwp_linux_explicit_synchronization_v1_interface.name))
+-   {
+-      supported->explicit_sync = true;
+-   }
+ }
+ 
+ static const wl_registry_listener registry_listener = { check_required_protocols, nullptr };
+@@ -376,7 +371,7 @@ static bool check_wl_protocols(struct wl_display *display)
+       return false;
+    }
+ 
+-   return (supported.dmabuf && supported.explicit_sync);
++   return supported.dmabuf;
+ }
+ 
+ VWL_VKAPI_CALL(VkBool32)
+diff --git a/wsi/wayland/swapchain.cpp b/wsi/wayland/swapchain.cpp
+index 0e0e8ed..bd9242a 100644
+--- a/wsi/wayland/swapchain.cpp
++++ b/wsi/wayland/swapchain.cpp
+@@ -25,6 +25,7 @@
+ #define VK_USE_PLATFORM_WAYLAND_KHR 1
+ 
+ #include "surface_properties.hpp"
++#include <poll.h>
+ #include <cstdint>
+ #include <cstring>
+ #include <cassert>
+@@ -416,6 +417,21 @@ void swapchain::present_image(const pending_present_request &pending_present)
+       WSI_LOG_ERROR("Failed to export present fence.");
+       set_error_state(VK_ERROR_SURFACE_LOST_KHR);
+    }
++   else if (present_sync_fd->is_valid() && m_wsi_surface->get_surface_sync_interface() == nullptr)
++   {
++      /* The compositor cannot take a fence: hand over the image once it is rendered. */
++      struct pollfd rendered = { present_sync_fd->get(), POLLIN, 0 };
++      int poll_res;
++      do
++      {
++         poll_res = poll(&rendered, 1, -1);
++      } while (poll_res < 0 && errno == EINTR);
++      if (poll_res < 0)
++      {
++         WSI_LOG_ERROR("Failed to wait for the present fence.");
++         set_error_state(VK_ERROR_SURFACE_LOST_KHR);
++      }
++   }
+    else if (present_sync_fd->is_valid())
+    {
+       zwp_linux_surface_synchronization_v1_set_acquire_fence(m_wsi_surface->get_surface_sync_interface(),

@@ -1,0 +1,1092 @@
+diff --git a/yabause/CMake/Packages/external_libchdr.cmake b/yabause/CMake/Packages/external_libchdr.cmake
+index f6a8db6..581a02e 100644
+--- a/yabause/CMake/Packages/external_libchdr.cmake
++++ b/yabause/CMake/Packages/external_libchdr.cmake
+@@ -24,7 +24,12 @@ elseif(IOS)
+   )
+ 
+ else()
+-  set(ADDITIONAL_CMAKE_ARGS "")
++  set(ADDITIONAL_CMAKE_ARGS
++    -DCMAKE_POLICY_VERSION_MINIMUM=3.5
++    -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
++    -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
++    -DCMAKE_SYSROOT=${CMAKE_SYSROOT}
++  )
+ endif()
+ 
+ ExternalProject_Add(
+diff --git a/yabause/CMake/Packages/external_libpng.cmake b/yabause/CMake/Packages/external_libpng.cmake
+index eb73090..2b52980 100644
+--- a/yabause/CMake/Packages/external_libpng.cmake
++++ b/yabause/CMake/Packages/external_libpng.cmake
+@@ -47,7 +47,14 @@ set( ADDITIONAL_CMAKE_ARGS
+ )
+ 
+ else()
+-  set(ADDITIONAL_CMAKE_ARGS "")
++  set(ADDITIONAL_CMAKE_ARGS
++    -DCMAKE_POLICY_VERSION_MINIMUM=3.5
++    -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
++    -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
++    -DCMAKE_SYSROOT=${CMAKE_SYSROOT}
++    -DPNG_HARDWARE_OPTIMIZATIONS=OFF
++    -DPNG_ARM_NEON=off
++  )
+ endif()
+ 
+ 
+diff --git a/yabause/CMake/Packages/external_zlib.cmake b/yabause/CMake/Packages/external_zlib.cmake
+index a47b6d9..87dbb01 100644
+--- a/yabause/CMake/Packages/external_zlib.cmake
++++ b/yabause/CMake/Packages/external_zlib.cmake
+@@ -49,7 +49,12 @@ elseif(IOS)
+   )
+ 
+ else()
+-  set(ADDITIONAL_CMAKE_ARGS "")
++  set(ADDITIONAL_CMAKE_ARGS
++    -DCMAKE_POLICY_VERSION_MINIMUM=3.5
++    -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
++    -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
++    -DCMAKE_SYSROOT=${CMAKE_SYSROOT}
++  )
+ endif()
+ 
+ set(ZLIB_HEADERS
+diff --git a/yabause/CMakeLists.txt b/yabause/CMakeLists.txt
+index 4252e1c..8c7e99e 100644
+--- a/yabause/CMakeLists.txt
++++ b/yabause/CMakeLists.txt
+@@ -1,6 +1,6 @@
+ project(YabaSanshiro)
+ 
+-cmake_minimum_required(VERSION 2.8)
++cmake_minimum_required(VERSION 3.5)
+ 
+ #-------------------------------------------------------------------------------
+ #add local find scripts to CMAKE path
+diff --git a/yabause/src/CMakeLists.txt b/yabause/src/CMakeLists.txt
+index 0b0e624..9e62c2b 100644
+--- a/yabause/src/CMakeLists.txt
++++ b/yabause/src/CMakeLists.txt
+@@ -6,7 +6,7 @@ include (CheckCSourceCompiles)
+ include(CheckFunctionExists)
+ include(CheckIncludeFile)
+ 
+-cmake_minimum_required(VERSION 2.8)
++cmake_minimum_required(VERSION 3.5)
+ 
+ set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} ${CMAKE_SOURCE_DIR}/CMakeTests)
+ 
+@@ -452,7 +452,7 @@ find_library(MINI18N_LIBRARY mini18n)
+ if (NOT MINI18N_INCLUDE_DIR STREQUAL "MINI18N_INCLUDE_DIR-NOTFOUND" AND NOT MINI18N_LIBRARY STREQUAL "MINI18N_LIBRARY-NOTFOUND")
+ 	set(MINI18N_FOUND TRUE)
+ 	include_directories(${MINI18N_INCLUDE_DIR})
+-	add_definitions(-DHAVE_LIBMINI18N=1)
++	# add_definitions(-DHAVE_LIBMINI18N=1)
+ 	set(YABAUSE_LIBRARIES ${YABAUSE_LIBRARIES} ${MINI18N_LIBRARY})
+ endif (NOT MINI18N_INCLUDE_DIR STREQUAL "MINI18N_INCLUDE_DIR-NOTFOUND" AND NOT MINI18N_LIBRARY STREQUAL "MINI18N_LIBRARY-NOTFOUND")
+ 
+diff --git a/yabause/src/android/oboe b/yabause/src/android/oboe
+new file mode 160000
+index 0000000..56bfc8b
+--- /dev/null
++++ b/yabause/src/android/oboe
+@@ -0,0 +1 @@
++Subproject commit 56bfc8b301a1501b68c6e12c411985887ca655cd
+diff --git a/yabause/src/c68k/CMakeLists.txt b/yabause/src/c68k/CMakeLists.txt
+index 68b1e93..5d95150 100644
+--- a/yabause/src/c68k/CMakeLists.txt
++++ b/yabause/src/c68k/CMakeLists.txt
+@@ -6,7 +6,7 @@ endif()
+ 
+ project(gen68k)
+ 
+-cmake_minimum_required(VERSION 2.6)
++cmake_minimum_required(VERSION 3.5)
+ 
+ 
+ include(CheckCSourceCompiles)
+diff --git a/yabause/src/musashi/CMakeLists.txt b/yabause/src/musashi/CMakeLists.txt
+index d1df1b2..fc1f872 100644
+--- a/yabause/src/musashi/CMakeLists.txt
++++ b/yabause/src/musashi/CMakeLists.txt
+@@ -1,6 +1,6 @@
+ project(m68kmake)
+ 
+-cmake_minimum_required(VERSION 2.6)
++cmake_minimum_required(VERSION 3.5)
+ 
+ add_executable(m68kmake m68kmake.c)
+ 
+diff --git a/yabause/src/nanovg/nanovg_osdcore.c b/yabause/src/nanovg/nanovg_osdcore.c
+index 520c93e..78e7d0c 100644
+--- a/yabause/src/nanovg/nanovg_osdcore.c
++++ b/yabause/src/nanovg/nanovg_osdcore.c
+@@ -36,7 +36,6 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
+ 
+ #if defined(_OGLES3_)
+ #include <GLES3/gl3.h>
+-#include <GLES3/gl3ext.h>
+ #else
+ #include "ygl.h"
+ #endif
+diff --git a/yabause/src/nx/main.cpp b/yabause/src/nx/main.cpp
+index c19474f..62efa65 100644
+--- a/yabause/src/nx/main.cpp
++++ b/yabause/src/nx/main.cpp
+@@ -188,7 +188,7 @@ OSD_struct *OSDCoreList[] = {
+ static SDL_Window* wnd;
+ static SDL_GLContext glc;
+ int g_EnagleFPS = 1;
+-int g_resolution_mode = 0;
++int g_resolution_mode = 3;
+ int g_keep_aspect_rate = 0;
+ int g_scsp_sync = 1;
+ int g_frame_skip = 0;
+diff --git a/yabause/src/retro_arena/CMakeLists.txt b/yabause/src/retro_arena/CMakeLists.txt
+index d767aa8..1357b87 100644
+--- a/yabause/src/retro_arena/CMakeLists.txt
++++ b/yabause/src/retro_arena/CMakeLists.txt
+@@ -74,7 +74,7 @@ add_executable(yabause-retro-arena ${yabause_ra_SOURCES})
+ target_link_libraries(yabause-retro-arena yabause  ${Boost_LIBRARIES} pugixml ${YABAUSE_LIBRARIES} ${PORT_LIBRARIES} nanogui stdc++fs  ${LIBCHDR_LIBRARIES} )
+ target_link_libraries( yabause-retro-arena ${LIBCHDR_LIBRARIES} )
+ target_link_libraries( yabause-retro-arena ${zlib_STATIC_LIBRARIES} )
+-add_dependencies(yabause-retro-arena Json png zlib libchd )
++add_dependencies(yabause-retro-arena Json libchdr )
+ yab_port_success(yabause-retro-arena)
+ set_target_properties(yabause-retro-arena PROPERTIES OUTPUT_NAME yabasanshiro)
+ 
+diff --git a/yabause/src/retro_arena/InputManager.cpp b/yabause/src/retro_arena/InputManager.cpp
+index bd80673..20d672c 100644
+--- a/yabause/src/retro_arena/InputManager.cpp
++++ b/yabause/src/retro_arena/InputManager.cpp
+@@ -213,7 +213,7 @@ int mapKeys( const json & configs ){
+ 
+   if( SDL_NumJoysticks() == 0 ){
+ 
+-    PADLOG("No joy stic is found force to keyboard\n");
++    PADLOG("No joystick is found force to keyboard\n");
+     padbits = PerPadAdd(&PORTDATA1);
+     if( configs.find("player1") == configs.end() ){
+       return setDefalutSettings(padbits);
+@@ -460,22 +460,22 @@ int getPlayerJsonFromInputConfig( int joy, InputConfig * inputconfig, json & pla
+   }
+ 
+   Input result;
+-  inputconfig->getInputByName("a", &result);
++  inputconfig->getInputByName("y", &result);
+   player[guid]["a"] ={ { "type", input_types[result.type] },{ "id", result.id },{ "value", result.value } };
+ 
+   inputconfig->getInputByName("b", &result);
+   player[guid]["b"] = { { "type", input_types[result.type] },{ "id", result.id },{ "value", result.value } };
+ 
+-  inputconfig->getInputByName("rightshoulder", &result);
++  inputconfig->getInputByName("a", &result);
+   player[guid]["c"] = { { "type", input_types[result.type] },{ "id", result.id },{ "value", result.value } } ;
+ 
+   inputconfig->getInputByName("x", &result);
+   player[guid]["x"] = { { "type", input_types[result.type] },{ "id", result.id },{ "value", result.value } };
+ 
+-  inputconfig->getInputByName("y", &result);
++  inputconfig->getInputByName("leftshoulder", &result);
+   player[guid]["y"] = { { "type", input_types[result.type] },{ "id", result.id },{ "value", result.value } };
+ 
+-  inputconfig->getInputByName("leftshoulder", &result);
++  inputconfig->getInputByName("rightshoulder", &result);
+   player[guid]["z"] = { { "type", input_types[result.type] },{ "id", result.id },{ "value", result.value } };
+ 
+   inputconfig->getInputByName("lefttrigger", &result);
+@@ -1209,7 +1209,7 @@ void InputManager::writeDeviceConfig(InputConfig* config)
+ std::string InputManager::getConfigPath()
+ {
+   std::string path = getenv("HOME");
+-  path += "/.emulationstation/es_temporaryinput.cfg";
++  path = "/opt/yabasanshiro/input.cfg";
+   return path;
+ }
+ 
+diff --git a/yabause/src/retro_arena/MenuScreen.cpp b/yabause/src/retro_arena/MenuScreen.cpp
+index 33591a4..1e7328f 100644
+--- a/yabause/src/retro_arena/MenuScreen.cpp
++++ b/yabause/src/retro_arena/MenuScreen.cpp
+@@ -19,10 +19,17 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
+ */
+ 
+ #include "MenuScreen.h"
++#include "i18n.h"
++
++// Define global language variable
++Language g_current_lang = detect_language();
++
+ #include <nanogui/window.h>
+ #include <nanogui/layout.h>
+ #include <nanogui/label.h>
+ #include <nanogui/button.h>
++
++extern bool g_is_320p;
+ #include <nanogui/popupbutton.h>
+ #include <nanogui/messagedialog.h>
+ #include <nanogui/combobox.h>
+@@ -64,8 +71,8 @@ extern int g_emulated_bios;
+ 
+ 
+ int MenuScreen::onShow(){
+-  //setupPlayerPsuhButton( 0, player1, "Player1 Input Settings", &p1cb );
+-  //setupPlayerPsuhButton( 1, player2, "Player2 Input Settings", &p2cb );
++  //setupPlayerPsuhButton( 0, player1, I18N_PLAYER1_SETTINGS, &p1cb );
++  //setupPlayerPsuhButton( 1, player2, I18N_PLAYER2_SETTINGS, &p2cb );
+ }
+ 
+ MenuScreen::MenuScreen( SDL_Window* pwindow, int rwidth, int rheight, const std::string & fname, const std::string & game )
+@@ -77,7 +84,7 @@ MenuScreen::MenuScreen( SDL_Window* pwindow, int rwidth, int rheight, const std:
+   swindow = nullptr;
+   imageWindow = nullptr;
+ 
+-  int image_pix_size_w = this->width() / 2;
++  /*int image_pix_size_w = this->width() / 2;
+   int image_pix_size_h = this->height() / 2;
+   imageWindow = new Window(this, "About");                                                                                                         
+   imageWindow->setPosition(Vector2i(0, 0));                                                                                                                   
+@@ -92,7 +99,7 @@ MenuScreen::MenuScreen( SDL_Window* pwindow, int rwidth, int rheight, const std:
+   imageView->setFixedWidth(image_pix_size_w);
+   imageView->setFixedHeight(image_pix_size_h);
+   imageWindow->center();
+-  //imageWindow->setModal(true);
++  //imageWindow->setModal(true);*/
+ 
+   std::string title = "Yaba Sanshiro "+ std::string(YAB_VERSION) +" Menu";
+         window = new Window(this, title);
+@@ -102,26 +109,26 @@ MenuScreen::MenuScreen( SDL_Window* pwindow, int rwidth, int rheight, const std:
+         tools = new Widget(window);
+         pushActiveMenu(tools, nullptr );
+         tools->setLayout(new BoxLayout(Orientation::Vertical,Alignment::Middle, 0, 5));
+-        tools->setFixedWidth(256);
++        tools->setFixedWidth(g_is_320p ? 186 : 256);
+ 
+         PlayerConfig tmp;
+-        tmp.player = new PopupButton(tools, "Player1", ENTYPO_ICON_EXPORT);      
+-        setupPlayerPsuhButton( 0, tmp.player, "Player1 Input Settings", &tmp.cb );
++        tmp.player = new PopupButton(tools, I18N_PLAYER1, ENTYPO_ICON_EXPORT);      
++        setupPlayerPsuhButton( 0, tmp.player, I18N_PLAYER1_SETTINGS, &tmp.cb );
+         player_configs_.push_back(tmp);
+-        tmp.player = new PopupButton(tools, "Player2", ENTYPO_ICON_EXPORT);      
+-        setupPlayerPsuhButton( 1, tmp.player, "Player2 Input Settings", &tmp.cb );
++        tmp.player = new PopupButton(tools, I18N_PLAYER2, ENTYPO_ICON_EXPORT);      
++        setupPlayerPsuhButton( 1, tmp.player, I18N_PLAYER2_SETTINGS, &tmp.cb );
+         player_configs_.push_back(tmp);
+ 
+        
+-        PopupButton * ps_config = new PopupButton(tools, "Config");
+-        ps_config->setFixedWidth(248);
++        PopupButton * ps_config = new PopupButton(tools, I18N_CONFIG);
++        ps_config->setFixedWidth(g_is_320p ? 180 : 248);
+         showConfigDialog(ps_config);
+         ps_config->setCallback([this,ps_config]() {      
+           pushActiveMenu(ps_config->popup(),ps_config); 
+         });
+ 
+-        Button *b0 = new Button(tools, "Exit");
+-        b0->setFixedWidth(248);
++        Button *b0 = new Button(tools, I18N_EXIT);
++        b0->setFixedWidth(g_is_320p ? 180 : 248);
+         b0->setCallback([this]() { 
+           MENU_LOG("Exit\n"); 
+       		SDL_Event* quit = new SDL_Event();
+@@ -129,8 +136,8 @@ MenuScreen::MenuScreen( SDL_Window* pwindow, int rwidth, int rheight, const std:
+ 			    SDL_PushEvent(quit);  
+         });
+ 
+-        Button *b1 = new Button(tools, "Reset");
+-        b1->setFixedWidth(248);
++        Button *b1 = new Button(tools, I18N_RESET);
++        b1->setFixedWidth(g_is_320p ? 180 : 248);
+         b1->setCallback([this]() { 
+           MENU_LOG("Reset\n");  
+           SDL_Event event = {};
+@@ -141,15 +148,15 @@ MenuScreen::MenuScreen( SDL_Window* pwindow, int rwidth, int rheight, const std:
+           SDL_PushEvent(&event);          
+         });        
+ 
+-        PopupButton * ps = new PopupButton(tools, "Save State");
+-        ps->setFixedWidth(248);
++        PopupButton * ps = new PopupButton(tools, I18N_SAVE_STATE);
++        ps->setFixedWidth(g_is_320p ? 180 : 248);
+         ps->setCallback([this,ps]() {      
+           showSaveStateDialog( ps->popup());
+           pushActiveMenu(ps->popup(),ps); 
+         });
+ 
+-        ps = new PopupButton(tools, "Load State");
+-        ps->setFixedWidth(248);
++        ps = new PopupButton(tools, I18N_LOAD_STATE);
++        ps->setFixedWidth(g_is_320p ? 180 : 248);
+         ps->setCallback([this,ps]() {      
+           showLoadStateDialog( ps->popup());
+           pushActiveMenu(ps->popup(),ps); 
+@@ -157,12 +164,12 @@ MenuScreen::MenuScreen( SDL_Window* pwindow, int rwidth, int rheight, const std:
+ 
+ 
+ 
+-        bCdTray = new Button(tools, "Open CD Tray");
+-        bCdTray->setFixedWidth(248);
++        bCdTray = new Button(tools, I18N_OPEN_CD_TRAY);
++        bCdTray->setFixedWidth(g_is_320p ? 180 : 248);
+         bCdTray->setCallback([this]() { 
+           if( this->is_cdtray_open_ ){
+             MENU_LOG("Close CD Tray\n"); 
+-            bCdTray->setCaption("Open CD Tray");
++            bCdTray->setCaption(I18N_OPEN_CD_TRAY);
+             this->is_cdtray_open_ = false;
+ 
+             size_t pos = current_game_path_.find_last_of("/");
+@@ -181,7 +188,7 @@ MenuScreen::MenuScreen( SDL_Window* pwindow, int rwidth, int rheight, const std:
+ 
+           }else{
+             MENU_LOG("Open CD Tray\n"); 
+-            bCdTray->setCaption("Close CD Tray");
++            bCdTray->setCaption(I18N_CLOSE_CD_TRAY);
+             this->is_cdtray_open_ = true;
+             SDL_Event event = {};
+             event.type = open_tray_;
+@@ -193,8 +200,8 @@ MenuScreen::MenuScreen( SDL_Window* pwindow, int rwidth, int rheight, const std:
+         });
+ 
+ 
+-        Button *b2 = new Button(tools, "Show/Hide FPS");
+-        b2->setFixedWidth(248);
++        Button *b2 = new Button(tools, I18N_SHOW_FPS);
++        b2->setFixedWidth(g_is_320p ? 180 : 248);
+         b2->setCallback([this]() { 
+           MENU_LOG("Show/Hide FPS\n");  
+           SDL_Event event = {};
+@@ -205,8 +212,8 @@ MenuScreen::MenuScreen( SDL_Window* pwindow, int rwidth, int rheight, const std:
+           SDL_PushEvent(&event);          
+         });
+ 
+-        Button *b3 = new Button(tools, "Enable/Disable Frame Skip");
+-        b3->setFixedWidth(248);
++        Button *b3 = new Button(tools, I18N_ENABLE_FRAME_SKIP);
++        b3->setFixedWidth(g_is_320p ? 180 : 248);
+         b3->setCallback([this]() { 
+           MENU_LOG("Reset\n");  
+           SDL_Event event = {};
+@@ -218,7 +225,7 @@ MenuScreen::MenuScreen( SDL_Window* pwindow, int rwidth, int rheight, const std:
+         });        
+ #if 0
+         Button *b4 = new Button(tools, "About");
+-        b4->setFixedWidth(248);
++        b4->setFixedWidth(g_is_320p ? 180 : 248);
+         b4->setCallback([this,b4]() { 
+           int image_pix_size_w = this->width() / 2;
+           int image_pix_size_h = this->height() / 2;
+@@ -289,14 +296,14 @@ void MenuScreen::showConfigDialog( PopupButton *parent ){
+ 
+   Popup *popup = parent->popup();    
+   popup->setLayout(new GroupLayout(4,2,2,2)); 
+-  new Label(popup, "Resolution");
++  new Label(popup, I18N_RESOLUTION);
+   ComboBox * cb = new ComboBox(popup);  
+   vector<string> items;
+-  items.push_back("Native");
+-  items.push_back("4x");
+-  items.push_back("2x");
+-  items.push_back("Original");
+-  items.push_back("720p");
++  items.push_back(I18N_NATIVE);
++  items.push_back(I18N_4X);
++  items.push_back(I18N_2X);
++  items.push_back(I18N_ORIGINAL);
++  items.push_back(I18N_720P);
+   items.push_back("1080p");
+ 
+   cb->setItems(items);
+@@ -312,13 +319,13 @@ void MenuScreen::showConfigDialog( PopupButton *parent ){
+     VideoSetSetting(VDP_SETTING_RESOLUTION_MODE, idx);
+   });
+ 
+-  new Label(popup, "Aspect rate");
++  new Label(popup, I18N_ASPECT_RATE);
+   cb = new ComboBox(popup);  
+   items.clear();
+-  items.push_back("Original");
+-  items.push_back("4:3");
+-  items.push_back("16:9");
+-  items.push_back("Full Screen");
++  items.push_back(I18N_ORIGINAL);
++  items.push_back(I18N_4_3);
++  items.push_back(I18N_16_9);
++  items.push_back(I18N_FULL_SCREEN);
+   cb->setItems(items);
+   cbpopup = cb->popup(); 
+   cb->setCallback([this,cbpopup,cb]() {       
+@@ -331,14 +338,14 @@ void MenuScreen::showConfigDialog( PopupButton *parent ){
+     preference->setInt("Aspect rate",idx);
+   });
+ 
+-  new Label(popup, "Rotate screen resolution");
++  new Label(popup, I18N_ROTATE_RESOLUTION);
+   cb = new ComboBox(popup);  
+   items.clear();
+-  items.push_back("Original");
+-  items.push_back("2x");
+-  items.push_back("720p");
++  items.push_back(I18N_ORIGINAL);
++  items.push_back(I18N_2X);
++  items.push_back(I18N_720P);
+   items.push_back("1080p");
+-  items.push_back("Native");
++  items.push_back(I18N_NATIVE);
+   cb->setItems(items);
+   cbpopup = cb->popup(); 
+   cb->setCallback([this,cbpopup,cb]() {       
+@@ -353,7 +360,7 @@ void MenuScreen::showConfigDialog( PopupButton *parent ){
+   });
+ 
+ 
+-  Button * ba = new Button(popup,"Use compute shader");  
++  Button * ba = new Button(popup, I18N_COMPUTE_SHADER);  
+   ba->setFlags(Button::ToggleButton); 
+   ba->setPushed( preference->getBool("Use compute shader",false) );
+   ba->setChangeCallback([this,preference](bool state) { 
+@@ -362,7 +369,7 @@ void MenuScreen::showConfigDialog( PopupButton *parent ){
+   });
+ 
+ 
+-  ba = new Button(popup,"Rotate screen");  
++  ba = new Button(popup, I18N_ROTATE_SCREEN);  
+   ba->setFlags(Button::ToggleButton); 
+   ba->setPushed( preference->getBool("Rotate screen",false) );
+   ba->setChangeCallback([this,preference](bool state) { 
+@@ -498,7 +505,7 @@ void MenuScreen::showLoadStateDialog( Popup *popup ){
+ 
+ 
+ void MenuScreen::showFileSelectDialog( Widget * parent, Widget * toback, const std::string & base_path ){
+-  const int dialog_width = 512;
++  const int dialog_width = g_is_320p ? 320 : 512;
+   const int dialog_height = this->size()[1] - 20 ;
+     swindow = new Window(this, "Select File");
+     swindow->setPosition(Vector2i(  this->size()[0]/2 - (dialog_width/2) ,   this->size()[1]/2 - (dialog_height/2) ));
+@@ -600,7 +607,7 @@ void MenuScreen::getSelectedGUID( int user_index, std::string & selguid ){
+ 
+ 
+ void MenuScreen::setupPlayerPsuhButton( int user_index, PopupButton *player, const std::string & label, ComboBox **cbo ){
+-  player->setFixedWidth(248);
++  player->setFixedWidth(g_is_320p ? 180 : 248);
+   Popup *popup = player->popup();     
+   popup->setLayout(new GroupLayout(4,2,2,2)); 
+   new Label(popup, label);
+diff --git a/yabause/src/retro_arena/Preference.cpp b/yabause/src/retro_arena/Preference.cpp
+index 1108c84..4847e07 100644
+--- a/yabause/src/retro_arena/Preference.cpp
++++ b/yabause/src/retro_arena/Preference.cpp
+@@ -17,7 +17,7 @@ Preference::Preference( const std::string & filename ){
+   }
+ 
+   std::string home_dir = getenv("HOME");
+-  home_dir += "/.yabasanshiro/";
++  home_dir = "/opt/yabasanshiro/";
+ 
+   this->filename = home_dir + input_trace_filename + ".config";
+ 
+diff --git a/yabause/src/retro_arena/i18n.h b/yabause/src/retro_arena/i18n.h
+new file mode 100644
+index 0000000..46e8ec4
+--- /dev/null
++++ b/yabause/src/retro_arena/i18n.h
+@@ -0,0 +1,245 @@
++#ifndef I18N_H
++#define I18N_H
++
++#include <string>
++#include <cstring>
++
++enum Language {
++    LANG_EN = 0,
++    LANG_ZH = 1
++};
++
++// Language detection from LANG/LC_ALL environment variables
++static inline Language detect_language() {
++    const char* lc_all = getenv("LC_ALL");
++    const char* lang = getenv("LANG");
++    
++    // Check LC_ALL first, then LANG
++    if (lc_all && strstr(lc_all, "zh_CN")) {
++        return LANG_ZH;
++    }
++    if (lang && strstr(lang, "zh_CN")) {
++        return LANG_ZH;
++    }
++    return LANG_EN;
++}
++
++// Current language (auto-detected, can be overridden)
++extern Language g_current_lang;
++
++// Translation strings
++struct I18NStrings {
++    const char* menu_title;
++    const char* player1;
++    const char* player2;
++    const char* player1_settings;
++    const char* player2_settings;
++    const char* config;
++    const char* exit;
++    const char* reset;
++    const char* save_state;
++    const char* load_state;
++    const char* open_cd_tray;
++    const char* close_cd_tray;
++    const char* show_fps;
++    const char* enable_frame_skip;
++    const char* about;
++    const char* close;
++    
++    // Config items
++    const char* resolution;
++    const char* aspect_rate;
++    const char* rotate_resolution;
++    const char* rotate_screen;
++    const char* compute_shader;
++    const char* full_screen;
++    
++    // Resolution options
++    const char* native;
++    const char* x2;
++    const char* x4;
++    const char* p720;
++    
++    // Aspect ratio options
++    const char* original;
++    const char* ratio_4_3;
++    const char* ratio_16_9;
++    
++    // Button names
++    const char* up;
++    const char* down;
++    const char* left;
++    const char* right;
++    const char* start;
++    const char* select;
++    const char* cancel;
++    const char* analog_mode;
++    
++    // File browser
++    const char* select_file;
++    const char* load_slot;
++    const char* save_slot;
++    
++    // Messages
++    const char* push_key_for;
++    const char* finish;
++    const char* checking;
++};
++
++// English strings
++static const I18NStrings lang_en = {
++    "Yaba Sanshiro Menu",        // menu_title
++    "Player1",                   // player1
++    "Player2",                   // player2
++    "Player1 Input Settings",    // player1_settings
++    "Player2 Input Settings",    // player2_settings
++    "Config",                    // config
++    "Exit",                      // exit
++    "Reset",                     // reset
++    "Save State",                // save_state
++    "Load State",                // load_state
++    "Open CD Tray",              // open_cd_tray
++    "Close CD Tray",             // close_cd_tray
++    "Show/Hide FPS",             // show_fps
++    "Enable/Disable Frame Skip", // enable_frame_skip
++    "About",                     // about
++    "Close",                     // close
++    
++    "Resolution",                // resolution
++    "Aspect rate",               // aspect_rate
++    "Rotate screen resolution",  // rotate_resolution
++    "Rotate screen",             // rotate_screen
++    "Use compute shader",        // compute_shader
++    "Full Screen",               // full_screen
++    
++    "Native",                    // native
++    "2x",                        // x2
++    "4x",                        // x4
++    "720p",                      // p720
++    
++    "Original",                  // original
++    "4:3",                       // ratio_4_3
++    "16:9",                      // ratio_16_9
++    
++    "UP",                        // up
++    "DOWN",                      // down
++    "LEFT",                      // left
++    "RIGHT",                     // right
++    "START",                     // start
++    "SELECT",                    // select
++    "Cancel",                    // cancel
++    "Analog mode",               // analog_mode
++    
++    "Select File",               // select_file
++    "Load Slot ",                // load_slot
++    "Save Slot ",                // save_slot
++    
++    "Push key for ",             // push_key_for
++    "Finish",                    // finish
++    "Checking "                  // checking
++};
++
++// Chinese strings
++static const I18NStrings lang_zh = {
++    "Yaba Sanshiro 菜单",        // menu_title
++    "玩家1",                     // player1
++    "玩家2",                     // player2
++    "玩家1 输入设置",            // player1_settings
++    "玩家2 输入设置",            // player2_settings
++    "配置",                      // config
++    "退出",                      // exit
++    "重置",                      // reset
++    "保存存档",                  // save_state
++    "读取存档",                  // load_state
++    "打开光驱",                  // open_cd_tray
++    "关闭光驱",                  // close_cd_tray
++    "显示/隐藏 FPS",             // show_fps
++    "启用/禁用 跳帧",            // enable_frame_skip
++    "关于",                      // about
++    "关闭",                      // close
++    
++    "分辨率",                    // resolution
++    "宽高比",                    // aspect_rate
++    "旋转分辨率",                // rotate_resolution
++    "旋转屏幕",                  // rotate_screen
++    "计算着色器",                // compute_shader
++    "全屏",                      // full_screen
++    
++    "原始",                      // native
++    "2倍",                       // x2
++    "4倍",                       // x4
++    "720p",                      // p720
++    
++    "原始",                      // original
++    "4:3",                       // ratio_4_3
++    "16:9",                      // ratio_16_9
++    
++    "上",                        // up
++    "下",                        // down
++    "左",                        // left
++    "右",                        // right
++    "开始",                      // start
++    "选择",                      // select
++    "取消",                      // cancel
++    "摇杆模式",                  // analog_mode
++    
++    "选择文件",                  // select_file
++    "读取存档 ",                 // load_slot
++    "保存存档 ",                 // save_slot
++    
++    "请按键: ",                  // push_key_for
++    "完成",                      // finish
++    "检查中: "                   // checking
++};
++
++// Get current language strings
++static inline const I18NStrings* get_strings() {
++    return (g_current_lang == LANG_ZH) ? &lang_zh : &lang_en;
++}
++
++// Convenience macros
++#define I18N_MENU_TITLE          (get_strings()->menu_title)
++#define I18N_PLAYER1             (get_strings()->player1)
++#define I18N_PLAYER2             (get_strings()->player2)
++#define I18N_PLAYER1_SETTINGS    (get_strings()->player1_settings)
++#define I18N_PLAYER2_SETTINGS    (get_strings()->player2_settings)
++#define I18N_CONFIG              (get_strings()->config)
++#define I18N_EXIT                (get_strings()->exit)
++#define I18N_RESET               (get_strings()->reset)
++#define I18N_SAVE_STATE          (get_strings()->save_state)
++#define I18N_LOAD_STATE          (get_strings()->load_state)
++#define I18N_OPEN_CD_TRAY        (get_strings()->open_cd_tray)
++#define I18N_CLOSE_CD_TRAY       (get_strings()->close_cd_tray)
++#define I18N_SHOW_FPS            (get_strings()->show_fps)
++#define I18N_ENABLE_FRAME_SKIP   (get_strings()->enable_frame_skip)
++#define I18N_ABOUT               (get_strings()->about)
++#define I18N_CLOSE               (get_strings()->close)
++#define I18N_RESOLUTION          (get_strings()->resolution)
++#define I18N_ASPECT_RATE         (get_strings()->aspect_rate)
++#define I18N_ROTATE_RESOLUTION   (get_strings()->rotate_resolution)
++#define I18N_ROTATE_SCREEN       (get_strings()->rotate_screen)
++#define I18N_COMPUTE_SHADER      (get_strings()->compute_shader)
++#define I18N_FULL_SCREEN         (get_strings()->full_screen)
++#define I18N_NATIVE              (get_strings()->native)
++#define I18N_2X                  (get_strings()->x2)
++#define I18N_4X                  (get_strings()->x4)
++#define I18N_720P                (get_strings()->p720)
++#define I18N_ORIGINAL            (get_strings()->original)
++#define I18N_4_3                 (get_strings()->ratio_4_3)
++#define I18N_16_9                (get_strings()->ratio_16_9)
++#define I18N_UP                  (get_strings()->up)
++#define I18N_DOWN                (get_strings()->down)
++#define I18N_LEFT                (get_strings()->left)
++#define I18N_RIGHT               (get_strings()->right)
++#define I18N_START               (get_strings()->start)
++#define I18N_SELECT              (get_strings()->select)
++#define I18N_CANCEL              (get_strings()->cancel)
++#define I18N_ANALOG_MODE         (get_strings()->analog_mode)
++#define I18N_SELECT_FILE         (get_strings()->select_file)
++#define I18N_LOAD_SLOT           (get_strings()->load_slot)
++#define I18N_SAVE_SLOT           (get_strings()->save_slot)
++#define I18N_PUSH_KEY_FOR        (get_strings()->push_key_for)
++#define I18N_FINISH              (get_strings()->finish)
++#define I18N_CHECKING            (get_strings()->checking)
++
++#endif // I18N_H
+diff --git a/yabause/src/retro_arena/main.cpp b/yabause/src/retro_arena/main.cpp
+index a6b0c60..ad60bce 100644
+--- a/yabause/src/retro_arena/main.cpp
++++ b/yabause/src/retro_arena/main.cpp
+@@ -20,6 +20,9 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
+ 
+ #include <exception>
+ #include <functional>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
+ #include <string>
+ #include <vector>
+ 
+@@ -159,6 +162,7 @@ int g_keep_aspect_rate = 0;
+ int g_scsp_sync = 1;
+ int g_frame_skip = 1;
+ int g_emulated_bios = 1;
++bool g_is_320p = false;
+ InputManager* inputmng;
+ MenuScreen * menu;
+ 
+@@ -286,14 +290,19 @@ int main(int argc, char** argv)
+ 
+   // Inisialize home directory
+   std::string home_dir = getenv("HOME");
+-  home_dir += "/.yabasanshiro/";
++  std::string home_dir2 = getenv("HOME");
++  home_dir = "/opt/yabasanshiro/";
++  home_dir2 = "/roms2/saturn/yabasanshiro/";
+   struct stat st = {0};
+   if (stat(home_dir.c_str(), &st) == -1) {
+     mkdir(home_dir.c_str(), 0700);
+   }  
+-  std::string bckup_dir = home_dir + "backup.bin";
++  if (stat(home_dir2.c_str(), &st) == -1) {
++    home_dir2 = "/roms/saturn/yabasanshiro-pi4/";
++  }  
++  std::string bckup_dir = home_dir2 + "backup.bin";
+   strcpy( buppath, bckup_dir.c_str() );
+-  strcpy( s_savepath, home_dir.c_str() );
++  strcpy( s_savepath, home_dir2.c_str() );
+   g_keymap_filename = home_dir + "keymapv2.json";
+ 
+   std::string current_exec_name = argv[0]; // Name of the current exec program
+@@ -372,6 +381,15 @@ int main(int argc, char** argv)
+     return -1;
+   }
+ 
++  FILE *fp = popen("/usr/local/bin/console_detect -r", "r");
++  if (fp) {
++    char resbuf[32];
++    if (fgets(resbuf, sizeof(resbuf), fp)) {
++      if (strstr(resbuf, "480x320")) g_is_320p = true;
++    }
++    pclose(fp);
++  }
++  printf("Display: %dx%d, g_is_320p=%d\n", dsp.w, dsp.h, g_is_320p);
+   SDL_ShowCursor(SDL_DISABLE);
+   //SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+   //SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+@@ -597,7 +615,8 @@ int main(int argc, char** argv)
+         if( ret == 0 ){
+           char pngname[256];
+           snprintf(pngname,256,"%s/%s_%d.png", s_savepath, cdip->itemnum, e.user.code);
+-          fs::copy(tmpfilename, pngname, fs::copy_options::overwrite_existing );
++          //fs::copy(tmpfilename, pngname, fs::copy_options::overwrite_existing );
++          system((std::string("cp -f ") + tmpfilename + " " + pngname).c_str()); 
+         }
+         hideMenuScreen();
+       }
+diff --git a/yabause/src/retro_arena/nanogui-sdl/CMakeLists.txt b/yabause/src/retro_arena/nanogui-sdl/CMakeLists.txt
+index 33b8e25..d86c52f 100644
+--- a/yabause/src/retro_arena/nanogui-sdl/CMakeLists.txt
++++ b/yabause/src/retro_arena/nanogui-sdl/CMakeLists.txt
+@@ -117,8 +117,19 @@ endif()
+ include_directories(ext ext/eigen include ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
+ 
+ # Run simple C converter to put font files into the data segment
+-add_executable(bin2c resources/bin2c.c)
+-set(bin2c_cmdline nanogui_resources.cpp nanogui_resources.h)
++if(CMAKE_CROSSCOMPILING)
++  # When cross-compiling, use pre-built bin2c for host
++  set(bin2c_cmdline ${CMAKE_CURRENT_SOURCE_DIR}/bin2c)
++else()
++  if(CMAKE_CROSSCOMPILING)
++  set(bin2c_cmdline ${CMAKE_CURRENT_SOURCE_DIR}/bin2c)
++else()
++  add_executable(bin2c resources/bin2c.c)
++  set(bin2c_cmdline ./bin2c)
++endif()
++  set(bin2c_cmdline ./bin2c)
++endif()
++set(bin2c_cmdline ${bin2c_cmdline} nanogui_resources.cpp nanogui_resources.h)
+ file(GLOB resources "${CMAKE_CURRENT_SOURCE_DIR}/resources/*.ttf")
+ foreach(file ${resources})
+   list(APPEND bin2c_cmdline ${file})
+@@ -127,8 +138,8 @@ endforeach()
+ # Run bin2c on resource files
+ add_custom_command(
+   OUTPUT nanogui_resources.cpp nanogui_resources.h
+-  COMMAND ./bin2c ARGS ${bin2c_cmdline}
+-  DEPENDS bin2c ${resources}
++  COMMAND ${bin2c_cmdline}
++  DEPENDS ${resources}
+   COMMENT "Running bin2c"
+   PRE_BUILD VERBATIM)
+ 
+diff --git a/yabause/src/retro_arena/nanogui-sdl/src/theme.cpp b/yabause/src/retro_arena/nanogui-sdl/src/theme.cpp
+index 3d126ad..3946436 100644
+--- a/yabause/src/retro_arena/nanogui-sdl/src/theme.cpp
++++ b/yabause/src/retro_arena/nanogui-sdl/src/theme.cpp
+@@ -14,24 +14,28 @@
+ #include <nanogui/theme.h>
+ #include <nanogui/opengl.h>
+ #include <nanogui_resources.h>
++#include <cstring>
++#include <unistd.h>
++#include <libgen.h>
+ 
++extern bool g_is_320p;
+ NAMESPACE_BEGIN(nanogui)
+ 
+ Theme::Theme(NVGcontext *ctx) {
+-    mStandardFontSize                 = 16;
+-    mButtonFontSize                   = 20;
+-    mTextBoxFontSize                  = 20;
+-    mWindowCornerRadius               = 2;
+-    mWindowHeaderHeight               = 30;
+-    mWindowDropShadowSize             = 10;
+-    mButtonCornerRadius               = 2;
+-    mTabBorderWidth                   = 0.75f;
+-    mTabInnerMargin                   = 5;
+-    mTabMinButtonWidth                = 20;
+-    mTabMaxButtonWidth                = 160;
+-    mTabControlWidth                  = 20;
+-    mTabButtonHorizontalPadding       = 10;
+-    mTabButtonVerticalPadding         = 2;
++    mStandardFontSize                 = g_is_320p ? 11 : 16;
++    mButtonFontSize                   = g_is_320p ? 11 : 20;
++    mTextBoxFontSize                  = g_is_320p ? 11 : 20;
++    mWindowCornerRadius               = g_is_320p ? 0 : 2;
++    mWindowHeaderHeight               = g_is_320p ? 14 : 30;
++    mWindowDropShadowSize             = g_is_320p ? 0 : 10;
++    mButtonCornerRadius               = g_is_320p ? 0 : 2;
++    mTabBorderWidth                   = g_is_320p ? 0.15f : 0.75f;
++    mTabInnerMargin                   = g_is_320p ? 0 : 5;
++    mTabMinButtonWidth                = g_is_320p ? 14 : 20;
++    mTabMaxButtonWidth                = g_is_320p ? 120 : 160;
++    mTabControlWidth                  = g_is_320p ? 12 : 20;
++    mTabButtonHorizontalPadding       = g_is_320p ? 0 : 10;
++    mTabButtonVerticalPadding         = g_is_320p ? 0 : 2;
+ 
+     mDropShadow                       = Color(0, 128);
+     mTransparent                      = Color(0, 0);
+@@ -72,6 +76,26 @@ Theme::Theme(NVGcontext *ctx) {
+                                   entypo_ttf_size, 0);
+     if (mFontNormal == -1 || mFontBold == -1 || mFontIcons == -1)
+         throw std::runtime_error("Could not load fonts!");
++
++    // Load CJK font as fallback for Chinese/Japanese/Korean support
++    int cjkFont = -1;
++    char exe_path[1024] = {0};
++    char font_path[1024] = {0};
++    ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path)-1);
++    if (len != -1) {
++        exe_path[len] = '\0';
++        char *dir = dirname(exe_path);
++        snprintf(font_path, sizeof(font_path), "%s/wqy-microhei.ttf", dir);
++    }
++    
++    if (font_path[0] != '\0') {
++        cjkFont = nvgCreateFont(ctx, "cjk", font_path);
++    }
++    
++    if (cjkFont != -1) {
++        nvgAddFallbackFont(ctx, "sans", "cjk");
++        nvgAddFallbackFont(ctx, "sans-bold", "cjk");
++    }
+ }
+ 
+ NAMESPACE_END(nanogui)
+diff --git a/yabause/src/retro_arena/nanogui-sdl/src/window.cpp b/yabause/src/retro_arena/nanogui-sdl/src/window.cpp
+index cf3998c..a9a7981 100644
+--- a/yabause/src/retro_arena/nanogui-sdl/src/window.cpp
++++ b/yabause/src/retro_arena/nanogui-sdl/src/window.cpp
+@@ -17,6 +17,8 @@
+ #include <SDL2/SDL.h>
+ #include <nanogui/serializer/core.h>
+ 
++extern bool g_is_320p;
++
+ NAMESPACE_BEGIN(nanogui)
+ 
+ Window::Window(Widget *parent, const std::string &title)
+@@ -29,7 +31,7 @@ Vector2i Window::preferredSize(NVGcontext *ctx) const {
+     if (mButtonPanel)
+         mButtonPanel->setVisible(true);
+ 
+-    nvgFontSize(ctx, 18.0f);
++    nvgFontSize(ctx, g_is_320p ? 12.0f : 18.0f);
+     nvgFontFace(ctx, "sans-bold");
+     float bounds[4];
+     nvgTextBounds(ctx, 0, 0, mTitle.c_str(), nullptr, bounds);
+@@ -119,7 +121,7 @@ void Window::draw(NVGcontext *ctx) {
+         nvgStrokeColor(ctx, mTheme->mWindowHeaderSepBot);
+         nvgStroke(ctx);
+ 
+-        nvgFontSize(ctx, 18.0f);
++        nvgFontSize(ctx, g_is_320p ? 12.0f : 18.0f);
+         nvgFontFace(ctx, "sans-bold");
+         nvgTextAlign(ctx, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+ 
+diff --git a/yabause/src/runner/CMakeLists.txt b/yabause/src/runner/CMakeLists.txt
+index d534b81..316d1bc 100644
+--- a/yabause/src/runner/CMakeLists.txt
++++ b/yabause/src/runner/CMakeLists.txt
+@@ -1,6 +1,6 @@
+ project(yabause-runner)
+ 
+-cmake_minimum_required(VERSION 2.8)
++cmake_minimum_required(VERSION 3.5)
+ 
+ yab_port_start()
+ 
+diff --git a/yabause/src/sdl/main.c b/yabause/src/sdl/main.c
+index b9214bf..52f539d 100644
+--- a/yabause/src/sdl/main.c
++++ b/yabause/src/sdl/main.c
+@@ -141,7 +141,7 @@ NULL
+ #endif
+ 
+ static int fullscreen = 0;
+-static int lowres_mode = 0;
++static int lowres_mode = 1;
+ 
+ static char biospath[256] = "\0";
+ static char cdpath[256] = "\0";
+diff --git a/yabause/src/sh2_dynarec_devmiyax/CMakeLists.txt b/yabause/src/sh2_dynarec_devmiyax/CMakeLists.txt
+index 5c2bf81..cc68f65 100755
+--- a/yabause/src/sh2_dynarec_devmiyax/CMakeLists.txt
++++ b/yabause/src/sh2_dynarec_devmiyax/CMakeLists.txt
+@@ -40,7 +40,7 @@ target_link_libraries(dynalib_test ${LIBRARIES} pthread )
+ #--------------------------------------------------------------
+ # Google Unit Test Library
+ #--------------------------------------------------------------
+-cmake_minimum_required(VERSION 2.8.8)
++cmake_minimum_required(VERSION 3.5)
+ project(gtest_builder C CXX)
+ include(ExternalProject)
+ 
+diff --git a/yabause/src/threads.h b/yabause/src/threads.h
+index 45d3ef4..3c8af71 100644
+--- a/yabause/src/threads.h
++++ b/yabause/src/threads.h
+@@ -21,6 +21,9 @@
+ #ifndef THREADS_H
+ #define THREADS_H
+ 
++#include <stdint.h>
++typedef uint64_t u64;
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+@@ -115,6 +118,8 @@ void YabThreadUSleep( unsigned int stime );
+ 
+ int YabCopyFile(const char * src, const char * dst);
+ int YabMakeCleanDir( const char * dirname );
++
++#include <core.h>
+ int YabNanosleep(u64 ns);
+ 
+ ///////////////////////////////////////////////////////////////////////////
+diff --git a/yabause/src/vidogl.c b/yabause/src/vidogl.c
+index fe6bcc5..0669a9e 100644
+--- a/yabause/src/vidogl.c
++++ b/yabause/src/vidogl.c
+@@ -4352,6 +4352,8 @@ static void SetSaturnResolution(int width, int height)
+       _Ygl->originx = 0;
+       _Ygl->originy = 0;
+ 
++      float hrate = 1.0;
++        float wrate = 1.0;
+       if (_Ygl->aspect_rate_mode != FULL) {
+ 
+         float hrate;
+@@ -4373,13 +4375,19 @@ static void SetSaturnResolution(int width, int height)
+ 
+         if (_Ygl->rotate_screen) {
+           if (_Ygl->isFullScreen) {
+-            if (GlHeight > GlWidth) {
+-              _Ygl->originy = (GlHeight - GlWidth  * wrate);
+-              GlHeight = _Ygl->screen_width * wrate;
++            // Calculate both options and choose the one that fits
++            float newHeight = GlWidth * wrate;
++            float newWidth = GlHeight * hrate;
++            
++            if (newWidth <= GlWidth) {
++              // Width fits, use width-constrained scaling
++              GlWidth = newWidth;
++              _Ygl->originx = (_Ygl->screen_width - GlWidth) / 2.0f;
+             }
+             else {
+-              _Ygl->originx = (GlWidth - GlHeight * hrate) / 2.0f;
+-              GlWidth = GlHeight * hrate;
++              // Width doesn't fit, use height-constrained scaling
++              GlHeight = newHeight;
++              _Ygl->originy = (_Ygl->screen_height - GlHeight) / 2.0f;
+             }
+           }
+           else {
+@@ -4389,13 +4397,19 @@ static void SetSaturnResolution(int width, int height)
+         }
+         else {
+           if (_Ygl->isFullScreen) {
+-            if (GlHeight > GlWidth) {
+-              _Ygl->originy = (GlHeight - GlWidth  * hrate);
+-              GlHeight = _Ygl->screen_width * hrate;
++            // Calculate both options and choose the one that fits
++            float newHeight = GlWidth * hrate;
++            float newWidth = GlHeight * wrate;
++            
++            if (newWidth <= GlWidth) {
++              // Width fits, use width-constrained scaling
++              GlWidth = newWidth;
++              _Ygl->originx = (_Ygl->screen_width - GlWidth) / 2.0f;
+             }
+             else {
+-              _Ygl->originx = (GlWidth - GlHeight * wrate) / 2.0f;
+-              GlWidth = GlHeight * wrate;
++              // Width doesn't fit, use height-constrained scaling
++              GlHeight = newHeight;
++              _Ygl->originy = (_Ygl->screen_height - GlHeight) / 2.0f;
+             }
+           }
+           else {
+diff --git a/yabause/src/ygl.h b/yabause/src/ygl.h
+index f674228..bfa42b0 100644
+--- a/yabause/src/ygl.h
++++ b/yabause/src/ygl.h
+@@ -50,7 +50,6 @@ extern "C" {
+     #include <glsm/glsm.h>
+ #elif defined(__ANDROID__)
+     #include <GLES3/gl31.h>
+-    #include <GLES3/gl3ext.h>
+     #include <EGL/egl.h>
+ 
+ 

@@ -1,0 +1,165 @@
+diff --git a/port/launch.sh b/port/launch.sh
+index 5c9cd05..2a2c84a 100755
+--- a/port/launch.sh
++++ b/port/launch.sh
+@@ -8,6 +8,20 @@ case "${1-}" in
+ esac
+ appdir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
+ cd "$appdir" || exit 1
++# ArkOS: follow ES language and keep games on the ROM card.
++if [ -z "${PHONEME_LANGUAGE:-}" ] && [ -r /home/ark/.emulationstation/es_settings.cfg ]; then
++    if grep -q '<string name="Language" value="zh' /home/ark/.emulationstation/es_settings.cfg; then
++        PHONEME_LANGUAGE=zh_CN
++    else
++        PHONEME_LANGUAGE=en
++    fi
++    export PHONEME_LANGUAGE
++fi
++if [ -z "${PHONEME_GAMES_DIR:-}" ]; then
++    if [ -d /roms2 ]; then PHONEME_GAMES_DIR=/roms2/j2me; else PHONEME_GAMES_DIR=/roms/j2me; fi
++    export PHONEME_GAMES_DIR
++fi
++mkdir -p "$PHONEME_GAMES_DIR" 2>/dev/null || true
+ if "$mini"; then exec > "$appdir/launcher.log" 2>&1; fi
+ if [ -z "${PHONEME_FONT:-}" ]; then
+     if [ -f "$appdir/MiSans-Normal.ttf" ]; then PHONEME_FONT="$appdir/MiSans-Normal.ttf";
+diff --git a/port/launcher.c b/port/launcher.c
+index e01801d..d48559d 100644
+--- a/port/launcher.c
++++ b/port/launcher.c
+@@ -437,7 +437,7 @@ static void render(void) {
+         folder_icon(170,177,64);
+         text(font,T("游戏库还是空的","Your library is empty"),87,258,rgb(palette->normal),285);
+         text(small,T("请将 JAR 游戏放入 games/","Copy JAR games into games/"),45,292,rgb(palette->muted),330);
+-        text(tiny,T("支持子目录 · Select 刷新","Subfolders / Select to refresh"),40,326,rgb(palette->muted),335);
++        text(tiny,T("支持子目录 · X 刷新","Subfolders / X to refresh"),40,326,rgb(palette->muted),335);
+     }
+     for(int i=first;i<count&&i<first+PAGE_ROWS;i++){
+         int y=133+(i-first)*54;Thumbnail *thumb=thumbnail(i);
+@@ -476,14 +476,14 @@ static void render(void) {
+             text(small,T("A 打开文件夹","A Open folder"),418,207,rgb(palette->muted),192);
+             text(small,T("B 返回上级","B Parent folder"),418,247,rgb(palette->muted),192);
+             text(tiny,T("存档与配置独立保存","Separate game data"),418,317,rgb(palette->muted),192);
+-            text(tiny,T("MENU 查看帮助","MENU Help"),418,359,rgb(palette->accent),192);
++            text(tiny,T("SELECT 查看帮助","SELECT Help"),418,359,rgb(palette->accent),192);
+         }
+     }
+     int hint=20;
+     hint=key_hint(hint,426,"A",T("打开 / 开始","Open / Play"));
+-    hint=key_hint(hint,426,"B",T("返回","Back"));hint=key_hint(hint,426,"X",T("游戏配置","Game config"));
+-    key_hint(hint,426,"MENU",T("帮助","Help"));
+-    text(tiny,T("L/R 翻页 · Select 刷新 · 游戏内 Guide 退出","L/R Page · Select Refresh · Guide exits game"),20,455,rgb(palette->muted),508);
++    hint=key_hint(hint,426,"B",T("返回","Back"));hint=key_hint(hint,426,"Y",T("游戏配置","Game config"));
++    key_hint(hint,426,"SELECT",T("帮助","Help"));
++    text(tiny,T("L/R 翻页 · X 刷新 · 游戏内 Select+Start 退出","L/R Page · X Refresh · Select+Start exits game"),20,455,rgb(palette->muted),508);
+     snprintf(line,sizeof(line),T("%d / %d 页","%d / %d"),count?selected/PAGE_ROWS+1:1,count?(count+PAGE_ROWS-1)/PAGE_ROWS:1);
+     text(tiny,line,534,455,rgb(palette->muted),94);
+     if(message[0]&&!SDL_TICKS_PASSED(SDL_GetTicks(),message_until)){
+@@ -523,13 +523,13 @@ static void render(void) {
+         global_setting_row(GLOBAL_THEME,144,T("界面主题","Theme"),line);
+         text(font,T("操作说明","Controls and help"),48,200,rgb(palette->normal),544);
+         const char *help[]={
+-            T("A 打开或开始 · B 返回 · X 游戏配置","A Open/Play · B Back · X Game config"),
+-            T("L/R 翻页 · Select 刷新 · Menu/Guide 打开帮助","L/R Page · Select Refresh · Menu/Guide Help"),
+-            T("游戏内 Menu/Guide 正常退出，超时后强制返回。","In game: Menu/Guide requests exit; forces exit on timeout."),
++            T("A 打开或开始 · B 返回 · Y 游戏配置","A Open/Play · B Back · Y Game config"),
++            T("L/R 翻页 · X 刷新 · Select 打开帮助","L/R Page · X Refresh · Select Help"),
++            T("游戏内 Select+Start 正常退出，超时后强制返回。","In game: Select+Start requests exit; forces exit on timeout."),
+             T("将 JAR 放入 games/，有 JAD 时放在同一目录。","Put JAR files in games/ with any companion JAD."),
+             T("游戏的存档与配置分别保存在 userdata/ 下。","Game saves and controls are stored in userdata/."),
+ #ifdef PHONEME_MINI_INPUT
+-            T("Start 保存配置，游戏内按菜单键退出。","Start saves setup; Menu exits the game.")};
++            T("Start 保存配置，游戏内按 Select+Start 退出。","Start saves setup; Select+Start exits the game.")};
+ #else
+             T("键盘：F3 打开帮助，F10 退出游戏。","Keyboard: F3 Help, F10 Exit game.")};
+ #endif
+@@ -561,7 +561,7 @@ static int keyboard(SDL_Keycode key) {
+     switch(key){case SDLK_UP:return UP;case SDLK_DOWN:return DOWN;case SDLK_LEFT:return LEFT;case SDLK_RIGHT:return RIGHT;case SDLK_RETURN:case SDLK_SPACE:return ACCEPT;case SDLK_ESCAPE:case SDLK_BACKSPACE:return BACK;case SDLK_x:case SDLK_F2:return OPTIONS;case SDLK_TAB:return SAVE;case SDLK_PAGEUP:return PAGEUP;case SDLK_PAGEDOWN:return PAGEDOWN;case SDLK_F5:return REFRESH;case SDLK_F3:case SDLK_MENU:return menu_action();default:return NONE;}
+ }
+ static int pad_button(int b) {
+-    switch(pm_controller_button(b)){case SDL_CONTROLLER_BUTTON_GUIDE:return menu_action();case SDL_CONTROLLER_BUTTON_A:return ACCEPT;case SDL_CONTROLLER_BUTTON_B:return BACK;case SDL_CONTROLLER_BUTTON_X:return OPTIONS;case SDL_CONTROLLER_BUTTON_DPAD_UP:return UP;case SDL_CONTROLLER_BUTTON_DPAD_DOWN:return DOWN;case SDL_CONTROLLER_BUTTON_DPAD_LEFT:return LEFT;case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:return RIGHT;case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:return PAGEUP;case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:return PAGEDOWN;case SDL_CONTROLLER_BUTTON_BACK:return REFRESH;case SDL_CONTROLLER_BUTTON_START:return (mode==SETTINGS||mode==RESOLUTIONS)?SAVE:ACCEPT;default:return NONE;}
++    switch(pm_controller_button(b)){case SDL_CONTROLLER_BUTTON_GUIDE:return menu_action();case SDL_CONTROLLER_BUTTON_A:return ACCEPT;case SDL_CONTROLLER_BUTTON_B:return BACK;case SDL_CONTROLLER_BUTTON_X:return OPTIONS;case SDL_CONTROLLER_BUTTON_Y:return REFRESH;case SDL_CONTROLLER_BUTTON_DPAD_UP:return UP;case SDL_CONTROLLER_BUTTON_DPAD_DOWN:return DOWN;case SDL_CONTROLLER_BUTTON_DPAD_LEFT:return LEFT;case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:return RIGHT;case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:return PAGEUP;case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:return PAGEDOWN;case SDL_CONTROLLER_BUTTON_BACK:return menu_action();case SDL_CONTROLLER_BUTTON_START:return (mode==SETTINGS||mode==RESOLUTIONS)?SAVE:ACCEPT;default:return NONE;}
+ }
+ static int event_action(SDL_Event *e) {
+     switch(e->type){
+@@ -577,7 +577,8 @@ static int event_action(SDL_Event *e) {
+     case SDL_CONTROLLERBUTTONDOWN:return pad_button(e->cbutton.button);
+     case SDL_JOYBUTTONDOWN:
+         if(pm_menu_raw_button(e->jbutton.which,e->jbutton.button))return menu_action();
+-        if(!SDL_GameControllerFromInstanceID(e->jbutton.which)){static const int raw[]={ACCEPT,BACK,OPTIONS,NONE,PAGEUP,PAGEDOWN,NONE,NONE,REFRESH,ACCEPT};if(e->jbutton.button==9&&(mode==SETTINGS||mode==RESOLUTIONS))return SAVE;if(e->jbutton.button<10)return raw[e->jbutton.button];}break;
++        if(e->jbutton.button==12)return menu_action();
++        if(!SDL_GameControllerFromInstanceID(e->jbutton.which)){static const int raw[]={BACK,ACCEPT,REFRESH,OPTIONS,PAGEUP,PAGEDOWN,NONE,NONE,UP,DOWN};if(e->jbutton.button==10)return LEFT;if(e->jbutton.button==11)return RIGHT;if(e->jbutton.button==12)return menu_action();if(e->jbutton.button==13)return (mode==SETTINGS||mode==RESOLUTIONS)?SAVE:ACCEPT;if(e->jbutton.button<10)return raw[e->jbutton.button];}break;
+     case SDL_JOYHATMOTION:
+         if(!SDL_GameControllerFromInstanceID(e->jhat.which)){if(e->jhat.value&SDL_HAT_UP)return UP;if(e->jhat.value&SDL_HAT_DOWN)return DOWN;if(e->jhat.value&SDL_HAT_LEFT)return LEFT;if(e->jhat.value&SDL_HAT_RIGHT)return RIGHT;}break;
+     }
+@@ -666,6 +667,7 @@ static void switch_theme(int direction) {
+ }
+ static void action(int a) {
+     if(!a)return;
++    if(getenv("PHONEME_ACTION_LOG"))fprintf(stderr,"LAUNCHER_ACTION %d\n",a);
+     if(a==GLOBAL){open_global();return;}
+     if(mode==GLOBAL_SETTINGS){
+         if(a==UP||a==DOWN)globalrow=(globalrow+(a==UP?-1:1)+GLOBAL_ROWS)%GLOBAL_ROWS;
+@@ -734,15 +736,17 @@ int main(int argc,char **argv) {
+     palette=&palettes[preferences.theme];
+     fprintf(stderr,"LAUNCHER_THEME %s\n",pm_settings_theme_name(preferences.theme));
+     if(!pm_settings_save(root,&preferences))fprintf(stderr,"Cannot synchronize global launcher.ini properties\n");
++    int language_before=preferences.english;
+     const char *language=getenv("PHONEME_LANGUAGE");
+     if(language)preferences.english=!strcasecmp(language,"en")||!strcasecmp(language,"en_US");
++    if(language&&preferences.english!=language_before)pm_settings_save(root,&preferences);
+     if(preferences.menu_button>=0&&!getenv("PHONEME_MENU_BUTTON")){
+         char button[16];snprintf(button,sizeof(button),"%d",preferences.menu_button);setenv("PHONEME_MENU_BUTTON",button,1);
+     }
+     fprintf(stderr,"LAUNCHER_LANGUAGE %s\n",preferences.english?"en":"zh_CN");
+     signal(SIGTERM,signal_stop);signal(SIGINT,signal_stop);
+     if(!open_ui())return 1;
+-    path(base,sizeof(base),root,"games");snprintf(browse,sizeof(browse),"%s",base);rescan();
++    const char *games_env=getenv("PHONEME_GAMES_DIR");if(games_env&&*games_env)snprintf(base,sizeof(base),"%s",games_env);else path(base,sizeof(base),root,"games");snprintf(browse,sizeof(browse),"%s",base);rescan();
+     fprintf(stderr,"LAUNCHER_LIBRARY_READY entries=%d\n",count);
+     /* Optional explicit JAR entry uses the same isolation and first-run setup. */
+     if(argc==2||argc==3){if(pm_game_read(argv[1],&game,detail_error,sizeof(detail_error))&&pm_config_load(root,&game,&config)){if(argc==3&&strlen(argv[2])<sizeof(game.main_class))snprintf(game.main_class,sizeof(game.main_class),"%s",argv[2]);if(config.configured)play_game();else start_settings(1);}else notify(detail_error);}
+diff --git a/port/phoneme_sdl.c b/port/phoneme_sdl.c
+index 3762cd6..df5d6ca 100644
+--- a/port/phoneme_sdl.c
++++ b/port/phoneme_sdl.c
+@@ -322,13 +322,24 @@ int main(int argc,char **argv) {
+                     if(event.type==SDL_JOYBUTTONDOWN){fprintf(stderr,"SDL_EXIT joystick menu\n");stopping=1;}
+                     break;
+                 }
+-                /* Controller events above cover mapped devices. */
+-                if(SDL_GameControllerFromInstanceID(event.jbutton.which)) break;
+                 pressed=event.type==SDL_JOYBUTTONDOWN;
+-                { static const int raw[]={4,5,6,7,8,9,12,13,10,11};
+-                  if(event.jbutton.button<sizeof(raw)/sizeof(raw[0])) send_key(input[1],pm_keys[raw[event.jbutton.button]],pressed);
+-                  if(event.jbutton.button==8) back=pressed;
+-                  if(event.jbutton.button==9) start=pressed;
++                { SDL_GameController *gc=SDL_GameControllerFromInstanceID(event.jbutton.which);
++                  int mapped_back=0,mapped_start=0;
++                  if(gc){
++                      SDL_GameControllerButtonBind b=SDL_GameControllerGetBindForButton(gc,SDL_CONTROLLER_BUTTON_BACK);
++                      SDL_GameControllerButtonBind t=SDL_GameControllerGetBindForButton(gc,SDL_CONTROLLER_BUTTON_START);
++                      mapped_back=b.bindType==SDL_CONTROLLER_BINDTYPE_BUTTON&&(unsigned)b.value.button==event.jbutton.button;
++                      mapped_start=t.bindType==SDL_CONTROLLER_BINDTYPE_BUTTON&&(unsigned)t.value.button==event.jbutton.button;
++                  }
++                  /* GO-Super exposes Select/Start as raw 12/13 without SDL map. */
++                  if(event.jbutton.button==12&&!mapped_back){back=pressed;send_key(input[1],pm_keys[10],pressed);break;}
++                  if(event.jbutton.button==13&&!mapped_start){start=pressed;send_key(input[1],pm_keys[11],pressed);break;}
++                  if(gc) break;
++                  { static const int raw[]={4,5,6,7,8,9,12,13,10,11};
++                    if(event.jbutton.button<sizeof(raw)/sizeof(raw[0])) send_key(input[1],pm_keys[raw[event.jbutton.button]],pressed);
++                    if(event.jbutton.button==8) back=pressed;
++                    if(event.jbutton.button==9) start=pressed;
++                  }
+                 }
+                 break;
+             case SDL_JOYHATMOTION:
+@@ -368,7 +379,7 @@ int main(int argc,char **argv) {
+             }
+             exit_injected=1;fprintf(stderr,"SDL_TEST_EXIT %s\n",test_exit?test_exit:"combo");
+         }
+-        if(back&&start) stopping=1;
++        if(back&&start){fprintf(stderr,"SDL_EXIT controller select+start\n");stopping=1;}
+         if(!selftest && !injected && texture && getenv("PHONEME_TEST_INPUT") && SDL_GetTicks()-begin>1000) {
+             SDL_zero(event); event.type=SDL_KEYDOWN; event.key.keysym.sym=SDLK_UP; SDL_PushEvent(&event);
+             event.type=SDL_KEYUP; SDL_PushEvent(&event); injected=1;

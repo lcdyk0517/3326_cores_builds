@@ -1,0 +1,410 @@
+JitArm64: treat GQRs that a block reads but doesn't write as constants, checked at block entry like
+Jit64 does, and inline psq_l/psq_st for their exact quantization type and scale instead of calling
+the generic quantize routines. Previously only blocks using a single GQR that was zero (plain
+floats) were inlined. Scales of 1-31 are folded into fixed-point conversions
+(FCVTZS/FCVTZU/SCVTF/UCVTF #fbits), which give the same results as the multiplication by the power
+of two. On RK3326 this is +44% emulation speed in Mario Kart: Double Dash!! and +12% in Medal of
+Honor: Frontline.
+
+diff --git a/Source/Core/Common/Arm64Emitter.cpp b/Source/Core/Common/Arm64Emitter.cpp
+index 51c9823..906fc2e 100644
+--- a/Source/Core/Common/Arm64Emitter.cpp
++++ b/Source/Core/Common/Arm64Emitter.cpp
+@@ -3268,6 +3268,14 @@ void ARM64FloatEmitter::UCVTF(u8 size, ARM64Reg Rd, ARM64Reg Rn, int scale)
+ {
+   EmitShiftImm(IsQuad(Rd), 1, size * 2 - scale, 0x1C, Rd, Rn);
+ }
++void ARM64FloatEmitter::FCVTZS(u8 size, ARM64Reg Rd, ARM64Reg Rn, int scale)
++{
++  EmitShiftImm(IsQuad(Rd), 0, size * 2 - scale, 0x1F, Rd, Rn);
++}
++void ARM64FloatEmitter::FCVTZU(u8 size, ARM64Reg Rd, ARM64Reg Rn, int scale)
++{
++  EmitShiftImm(IsQuad(Rd), 1, size * 2 - scale, 0x1F, Rd, Rn);
++}
+ void ARM64FloatEmitter::SQXTN(u8 dest_size, ARM64Reg Rd, ARM64Reg Rn)
+ {
+   Emit2RegMisc(false, 0, MathUtil::IntLog2(dest_size) - 3, 0b10100, Rd, Rn);
+diff --git a/Source/Core/Common/Arm64Emitter.h b/Source/Core/Common/Arm64Emitter.h
+index d0c91ab..c0cdcc9 100644
+--- a/Source/Core/Common/Arm64Emitter.h
++++ b/Source/Core/Common/Arm64Emitter.h
+@@ -1295,6 +1295,9 @@ public:
+   void FCVTN2(u8 dest_size, ARM64Reg Rd, ARM64Reg Rn);
+   void FCVTZS(u8 size, ARM64Reg Rd, ARM64Reg Rn);
+   void FCVTZU(u8 size, ARM64Reg Rd, ARM64Reg Rn);
++  // Fixed-point variants: convert Rn * 2^scale, rounding toward zero (scale is 1..size)
++  void FCVTZS(u8 size, ARM64Reg Rd, ARM64Reg Rn, int scale);
++  void FCVTZU(u8 size, ARM64Reg Rd, ARM64Reg Rn, int scale);
+   void FDIV(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm);
+   void FMUL(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm);
+   void FNEG(u8 size, ARM64Reg Rd, ARM64Reg Rn);
+diff --git a/Source/Core/Core/PowerPC/JitArm64/Jit.cpp b/Source/Core/Core/PowerPC/JitArm64/Jit.cpp
+index aba9733..f891c53 100644
+--- a/Source/Core/Core/PowerPC/JitArm64/Jit.cpp
++++ b/Source/Core/Core/PowerPC/JitArm64/Jit.cpp
+@@ -4,6 +4,7 @@
+ #include "Core/PowerPC/JitArm64/Jit.h"
+ 
+ #include <cstdio>
++#include <vector>
+ #include <optional>
+ #include <span>
+ #include <sstream>
+@@ -1176,24 +1177,49 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+   if (IsProfilingEnabled())
+     ABI_CallFunction(&JitBlock::ProfileData::BeginProfiling, b->profile_data.get());
+ 
+-  if (code_block.m_gqr_used.Count() == 1 && !js.pairedQuantizeAddresses.contains(js.blockStart))
++  // Assume that GQR values don't change often at runtime, like Jit64 does: every GQR the block
++  // reads but doesn't write is treated as a constant, checked once at block entry, so that the
++  // paired loads and stores using it can be inlined for its exact type and scale instead of
++  // calling the generic quantize routines. If a check fails, the block is recompiled without
++  // the assumption.
++  js.constantGqrValid = BitSet8();
++  if (!js.pairedQuantizeAddresses.contains(js.blockStart))
+   {
+-    int gqr = *code_block.m_gqr_used.begin();
+-    if (!code_block.m_gqr_modified[gqr] && !GQR(m_ppc_state, gqr))
++    const BitSet8 gqr_static = code_block.m_gqr_used & ~code_block.m_gqr_modified;
++    if (gqr_static)
+     {
+-      LDR(IndexType::Unsigned, ARM64Reg::W0, PPC_REG, PPCSTATE_OFF_SPR(SPR_GQR0 + gqr));
+-      FixupBranch no_fail = CBZ(ARM64Reg::W0);
+-      FixupBranch fail = B();
++      std::vector<FixupBranch> fails;
++      for (int gqr : gqr_static)
++      {
++        const u32 value = GQR(m_ppc_state, gqr);
++        js.constantGqr[gqr] = value;
++        LDR(IndexType::Unsigned, ARM64Reg::W0, PPC_REG, PPCSTATE_OFF_SPR(SPR_GQR0 + gqr));
++        FixupBranch no_fail;
++        if (value == 0)
++        {
++          no_fail = CBZ(ARM64Reg::W0);
++        }
++        else
++        {
++          MOVI2R(ARM64Reg::W1, value);
++          CMP(ARM64Reg::W0, ARM64Reg::W1);
++          no_fail = B(CC_EQ);
++        }
++        fails.push_back(B());
++        SetJumpTarget(no_fail);
++      }
++
+       SwitchToFarCode();
+-      SetJumpTarget(fail);
++      for (FixupBranch& fail : fails)
++        SetJumpTarget(fail);
+       MOVI2R(DISPATCHER_PC, js.blockStart);
+       STR(IndexType::Unsigned, DISPATCHER_PC, PPC_REG, PPCSTATE_OFF(pc));
+       ABI_CallFunction(&JitInterface::CompileExceptionCheckFromJIT, &m_system.GetJitInterface(),
+                        static_cast<u32>(JitInterface::ExceptionType::PairedQuantize));
+       B(dispatcher_no_check);
+       SwitchToNearCode();
+-      SetJumpTarget(no_fail);
+-      js.assumeNoPairedQuantize = true;
++
++      js.constantGqrValid = gqr_static;
+     }
+   }
+ 
+diff --git a/Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStorePaired.cpp b/Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStorePaired.cpp
+index 31c1317..1a297a2 100644
+--- a/Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStorePaired.cpp
++++ b/Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStorePaired.cpp
+@@ -11,6 +11,7 @@
+ #include "Core/Core.h"
+ #include "Core/CoreTiming.h"
+ #include "Core/PowerPC/Gekko.h"
++#include "Core/PowerPC/JitCommon/JitAsmCommon.h"
+ #include "Core/PowerPC/JitArm64/JitArm64_RegCache.h"
+ #include "Core/PowerPC/PPCTables.h"
+ #include "Core/PowerPC/PowerPC.h"
+@@ -22,9 +23,22 @@ void JitArm64::psq_lXX(UGeckoInstruction inst)
+   INSTRUCTION_START
+   JITDISABLE(bJITLoadStorePairedOff);
+ 
++  const s32 offset = inst.SIMM_12;
++  const bool indexed = inst.OPCD == 4;
++  const bool update = inst.OPCD == 57 || (inst.OPCD == 4 && !!(inst.SUBOP6 & 32));
++  const int i = indexed ? inst.Ix : inst.I;
++  const int w = indexed ? inst.Wx : inst.W;
++
++  // If the GQR was constant at block entry (checked there), the load can be inlined for its type.
++  const bool gqr_constant = js.constantGqrValid[i];
++  const u32 load_type = gqr_constant ? (js.constantGqr[i] >> 16) & 7 : 0;
++  const u32 load_scale = gqr_constant ? (js.constantGqr[i] >> 24) & 0x3F : 0;
++  const bool inline_float = gqr_constant && load_type == QUANTIZE_FLOAT;
++  const bool inline_int = gqr_constant && load_type >= QUANTIZE_U8;
++  const bool use_routine = !inline_float && !inline_int;
++
+   // If fastmem is enabled, the asm routines assume address translation is on.
+-  FALLBACK_IF(!js.assumeNoPairedQuantize && jo.fastmem &&
+-              !(m_ppc_state.feature_flags & FEATURE_FLAG_MSR_DR));
++  FALLBACK_IF(use_routine && jo.fastmem && !(m_ppc_state.feature_flags & FEATURE_FLAG_MSR_DR));
+ 
+   // X30 is LR
+   // X0 is a temporary
+@@ -32,15 +46,10 @@ void JitArm64::psq_lXX(UGeckoInstruction inst)
+   // X2 is the scale
+   // Q0 is the return register
+   // Q1 is a temporary
+-  const s32 offset = inst.SIMM_12;
+-  const bool indexed = inst.OPCD == 4;
+-  const bool update = inst.OPCD == 57 || (inst.OPCD == 4 && !!(inst.SUBOP6 & 32));
+-  const int i = indexed ? inst.Ix : inst.I;
+-  const int w = indexed ? inst.Wx : inst.W;
+ 
+   gpr.Lock(ARM64Reg::W1, ARM64Reg::W30);
+   fpr.Lock(ARM64Reg::Q0);
+-  if (!js.assumeNoPairedQuantize)
++  if (!inline_float)
+   {
+     gpr.Lock(ARM64Reg::W0, ARM64Reg::W2, ARM64Reg::W3);
+     fpr.Lock(ARM64Reg::Q1);
+@@ -77,7 +86,7 @@ void JitArm64::psq_lXX(UGeckoInstruction inst)
+     MOV(gpr.R(inst.RA), addr_reg);
+   }
+ 
+-  if (js.assumeNoPairedQuantize)
++  if (inline_float)
+   {
+     BitSet32 gprs_in_use = gpr.GetCallerSavedUsed();
+     BitSet32 fprs_in_use = fpr.GetCallerSavedUsed();
+@@ -98,6 +107,66 @@ void JitArm64::psq_lXX(UGeckoInstruction inst)
+     EmitBackpatchRoutine(flags, MemAccessMode::Auto, VS, EncodeRegTo64(addr_reg), gprs_in_use,
+                          fprs_in_use);
+   }
++  else if (inline_int)
++  {
++    // The same sequence as the asm routine for this type, with the scale known.
++    BitSet32 gprs_in_use = gpr.GetCallerSavedUsed();
++    BitSet32 fprs_in_use = fpr.GetCallerSavedUsed();
++
++    if (!update || early_update)
++      gprs_in_use[DecodeReg(ARM64Reg::W1)] = false;
++    gprs_in_use[DecodeReg(ARM64Reg::W0)] = false;
++    gprs_in_use[DecodeReg(ARM64Reg::W2)] = false;
++    gprs_in_use[DecodeReg(ARM64Reg::W3)] = false;
++    fprs_in_use[DecodeReg(ARM64Reg::Q0)] = false;
++    fprs_in_use[DecodeReg(ARM64Reg::Q1)] = false;
++
++    const bool is_8bit = load_type == QUANTIZE_U8 || load_type == QUANTIZE_S8;
++    const bool is_signed = load_type == QUANTIZE_S8 || load_type == QUANTIZE_S16;
++    u32 flags = BackPatchInfo::FLAG_LOAD | BackPatchInfo::FLAG_FLOAT |
++                (is_8bit ? BackPatchInfo::FLAG_SIZE_8 : BackPatchInfo::FLAG_SIZE_16);
++    if (!w)
++      flags |= BackPatchInfo::FLAG_PAIR;
++
++    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, EncodeRegTo64(addr_reg),
++                         gprs_in_use, fprs_in_use);
++
++    // Scales 1-31 divide by 2^scale, which the fixed-point conversion does exactly (the
++    // integers are at most 16 bits wide). Scale 0 is a multiplication by 1.0, and scales 32-63
++    // (multiplications by 2^(64 - scale)) use the table like the asm routines.
++    const bool fixed_point = load_scale >= 1 && load_scale <= 31;
++    if (is_signed)
++    {
++      if (is_8bit)
++        m_float_emit.SXTL(8, ARM64Reg::D0, ARM64Reg::D0);
++      m_float_emit.SXTL(16, ARM64Reg::D0, ARM64Reg::D0);
++      if (fixed_point)
++        m_float_emit.SCVTF(32, ARM64Reg::D0, ARM64Reg::D0, load_scale);
++      else
++        m_float_emit.SCVTF(32, ARM64Reg::D0, ARM64Reg::D0);
++    }
++    else
++    {
++      if (is_8bit)
++        m_float_emit.UXTL(8, ARM64Reg::D0, ARM64Reg::D0);
++      m_float_emit.UXTL(16, ARM64Reg::D0, ARM64Reg::D0);
++      if (fixed_point)
++        m_float_emit.UCVTF(32, ARM64Reg::D0, ARM64Reg::D0, load_scale);
++      else
++        m_float_emit.UCVTF(32, ARM64Reg::D0, ARM64Reg::D0);
++    }
++
++    if (load_scale >= 32)
++    {
++      const s32 load_offset =
++          MOVPage2R(EncodeRegTo64(scale_reg), &m_dequantizeTableS[load_scale * 2]);
++      m_float_emit.LDR(32, IndexType::Unsigned, ARM64Reg::D1, EncodeRegTo64(scale_reg),
++                       load_offset);
++      m_float_emit.FMUL(32, ARM64Reg::D0, ARM64Reg::D0, ARM64Reg::D1, 0);
++    }
++
++    m_float_emit.ORR(EncodeRegToDouble(VS), ARM64Reg::D0, ARM64Reg::D0);
++  }
+   else
+   {
+     LDR(IndexType::Unsigned, scale_reg, PPC_REG, PPCSTATE_OFF_SPR(SPR_GQR0 + i));
+@@ -133,7 +202,7 @@ void JitArm64::psq_lXX(UGeckoInstruction inst)
+ 
+   gpr.Unlock(ARM64Reg::W1, ARM64Reg::W30);
+   fpr.Unlock(ARM64Reg::Q0);
+-  if (!js.assumeNoPairedQuantize)
++  if (!inline_float)
+   {
+     gpr.Unlock(ARM64Reg::W0, ARM64Reg::W2, ARM64Reg::W3);
+     fpr.Unlock(ARM64Reg::Q1);
+@@ -149,9 +218,6 @@ void JitArm64::psq_stXX(UGeckoInstruction inst)
+   INSTRUCTION_START
+   JITDISABLE(bJITLoadStorePairedOff);
+ 
+-  // If fastmem is enabled, the asm routines assume address translation is on.
+-  FALLBACK_IF(!js.assumeNoPairedQuantize && jo.fastmem &&
+-              !(m_ppc_state.feature_flags & FEATURE_FLAG_MSR_DR));
+ 
+   // X30 is LR
+   // X0 is a temporary
+@@ -165,8 +231,19 @@ void JitArm64::psq_stXX(UGeckoInstruction inst)
+   const int i = indexed ? inst.Ix : inst.I;
+   const int w = indexed ? inst.Wx : inst.W;
+ 
++  // If the GQR was constant at block entry (checked there), the store can be inlined for its type.
++  const bool gqr_constant = js.constantGqrValid[i];
++  const u32 store_type = gqr_constant ? js.constantGqr[i] & 7 : 0;
++  const u32 store_scale = gqr_constant ? (js.constantGqr[i] >> 8) & 0x3F : 0;
++  const bool inline_float = gqr_constant && store_type == QUANTIZE_FLOAT;
++  const bool inline_int = gqr_constant && store_type >= QUANTIZE_U8;
++  const bool use_routine = !inline_float && !inline_int;
++
++  // If fastmem is enabled, the asm routines assume address translation is on.
++  FALLBACK_IF(use_routine && jo.fastmem && !(m_ppc_state.feature_flags & FEATURE_FLAG_MSR_DR));
++
+   fpr.Lock(ARM64Reg::Q0);
+-  if (!js.assumeNoPairedQuantize)
++  if (!inline_float)
+     fpr.Lock(ARM64Reg::Q1);
+ 
+   const bool have_single = fpr.IsSingle(inst.RS);
+@@ -174,7 +251,7 @@ void JitArm64::psq_stXX(UGeckoInstruction inst)
+   Arm64FPRCache::ScopedARM64Reg VS =
+       fpr.R(inst.RS, have_single ? RegType::Single : RegType::Register);
+ 
+-  if (js.assumeNoPairedQuantize)
++  if (inline_float)
+   {
+     if (!have_single)
+     {
+@@ -188,7 +265,7 @@ void JitArm64::psq_stXX(UGeckoInstruction inst)
+       VS = std::move(single_reg);
+     }
+   }
+-  else
++  else if (!(inline_int && have_single))
+   {
+     if (have_single)
+     {
+@@ -204,9 +281,9 @@ void JitArm64::psq_stXX(UGeckoInstruction inst)
+   }
+ 
+   gpr.Lock(ARM64Reg::W1, ARM64Reg::W2, ARM64Reg::W30);
+-  if (!js.assumeNoPairedQuantize || !jo.fastmem)
++  if (!inline_float || !jo.fastmem)
+     gpr.Lock(ARM64Reg::W0);
+-  if (!js.assumeNoPairedQuantize && !jo.fastmem)
++  if (!inline_float && !jo.fastmem)
+     gpr.Lock(ARM64Reg::W3);
+ 
+   constexpr ARM64Reg type_reg = ARM64Reg::W0;
+@@ -235,7 +312,7 @@ void JitArm64::psq_stXX(UGeckoInstruction inst)
+     MOV(gpr.R(inst.RA), addr_reg);
+   }
+ 
+-  if (js.assumeNoPairedQuantize)
++  if (inline_float)
+   {
+     BitSet32 gprs_in_use = gpr.GetCallerSavedUsed();
+     BitSet32 fprs_in_use = fpr.GetCallerSavedUsed();
+@@ -254,6 +331,74 @@ void JitArm64::psq_stXX(UGeckoInstruction inst)
+     EmitBackpatchRoutine(flags, MemAccessMode::Auto, VS, EncodeRegTo64(addr_reg), gprs_in_use,
+                          fprs_in_use);
+   }
++  else if (inline_int)
++  {
++    // The same sequence as the asm routine for this type, with the scale known.
++    BitSet32 gprs_in_use = gpr.GetCallerSavedUsed();
++    BitSet32 fprs_in_use = fpr.GetCallerSavedUsed();
++
++    gprs_in_use[DecodeReg(ARM64Reg::W0)] = false;
++    gprs_in_use[DecodeReg(ARM64Reg::W1)] = false;
++    if (!update || early_update)
++      gprs_in_use[DecodeReg(ARM64Reg::W2)] = false;
++    if (!jo.fastmem)
++      gprs_in_use[DecodeReg(ARM64Reg::W3)] = false;
++    fprs_in_use[DecodeReg(ARM64Reg::Q0)] = false;
++    fprs_in_use[DecodeReg(ARM64Reg::Q1)] = false;
++
++    const bool is_8bit = store_type == QUANTIZE_U8 || store_type == QUANTIZE_S8;
++    const bool is_signed = store_type == QUANTIZE_S8 || store_type == QUANTIZE_S16;
++
++    // For a single, convert straight from its register; otherwise it was converted into D0.
++    const ARM64Reg src = have_single ? EncodeRegToDouble(VS) : ARM64Reg::D0;
++
++    // Scales 1-31 multiply by 2^scale, which the fixed-point conversion does exactly. Scale 0 needs
++    // no multiplication, and scales 32-63 (multiplications by 2^(scale - 64)) use the table like
++    // the asm routines.
++    const bool fixed_point = store_scale >= 1 && store_scale <= 31;
++    ARM64Reg conv_src = src;
++    if (store_scale >= 32)
++    {
++      const s32 load_offset =
++          MOVPage2R(EncodeRegTo64(scale_reg), &m_quantizeTableS[store_scale * 2]);
++      m_float_emit.LDR(32, IndexType::Unsigned, ARM64Reg::D1, EncodeRegTo64(scale_reg),
++                       load_offset);
++      if (w)
++        m_float_emit.FMUL(32, ARM64Reg::D0, src, ARM64Reg::D1);
++      else
++        m_float_emit.FMUL(32, ARM64Reg::D0, src, ARM64Reg::D1, 0);
++      conv_src = ARM64Reg::D0;
++    }
++
++    if (is_signed)
++    {
++      if (fixed_point)
++        m_float_emit.FCVTZS(32, ARM64Reg::D0, conv_src, store_scale);
++      else
++        m_float_emit.FCVTZS(32, ARM64Reg::D0, conv_src);
++      m_float_emit.SQXTN(16, ARM64Reg::D0, ARM64Reg::D0);
++      if (is_8bit)
++        m_float_emit.SQXTN(8, ARM64Reg::D0, ARM64Reg::D0);
++    }
++    else
++    {
++      if (fixed_point)
++        m_float_emit.FCVTZU(32, ARM64Reg::D0, conv_src, store_scale);
++      else
++        m_float_emit.FCVTZU(32, ARM64Reg::D0, conv_src);
++      m_float_emit.UQXTN(16, ARM64Reg::D0, ARM64Reg::D0);
++      if (is_8bit)
++        m_float_emit.UQXTN(8, ARM64Reg::D0, ARM64Reg::D0);
++    }
++
++    u32 flags = BackPatchInfo::FLAG_STORE | BackPatchInfo::FLAG_FLOAT |
++                (is_8bit ? BackPatchInfo::FLAG_SIZE_8 : BackPatchInfo::FLAG_SIZE_16);
++    if (!w)
++      flags |= BackPatchInfo::FLAG_PAIR;
++
++    EmitBackpatchRoutine(flags, MemAccessMode::Auto, ARM64Reg::D0, EncodeRegTo64(addr_reg),
++                         gprs_in_use, fprs_in_use);
++  }
+   else
+   {
+     LDR(IndexType::Unsigned, scale_reg, PPC_REG, PPCSTATE_OFF_SPR(SPR_GQR0 + i));
+@@ -278,10 +423,10 @@ void JitArm64::psq_stXX(UGeckoInstruction inst)
+ 
+   gpr.Unlock(ARM64Reg::W1, ARM64Reg::W2, ARM64Reg::W30);
+   fpr.Unlock(ARM64Reg::Q0);
+-  if (!js.assumeNoPairedQuantize || !jo.fastmem)
++  if (!inline_float || !jo.fastmem)
+     gpr.Unlock(ARM64Reg::W0);
+-  if (!js.assumeNoPairedQuantize && !jo.fastmem)
++  if (!inline_float && !jo.fastmem)
+     gpr.Unlock(ARM64Reg::W3);
+-  if (!js.assumeNoPairedQuantize)
++  if (!inline_float)
+     fpr.Unlock(ARM64Reg::Q1);
+ }

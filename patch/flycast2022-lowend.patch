@@ -1,0 +1,26 @@
+diff --git a/Makefile b/Makefile
+index 55ea872..dd19177 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1236,7 +1236,7 @@ endif
+ 	$(CC) $(INCFLAGS) $(CFLAGS) $(MFLAGS) $< -o $@
+ 
+ %.o: %.S
+-	$(CC_AS) $(ASFLAGS) $(INCFLAGS) $< -o $@
++	$(CC_AS) -c $(ASFLAGS) $(INCFLAGS) $< -o $@
+ 
+ %.o: %.cc
+ 	$(CXX) $(INCFLAGS) $(CFLAGS) $(MFLAGS) $(CXXFLAGS) $< -o $@
+diff --git a/core/build.h b/core/build.h
+index 88f5fd3..7837f5d 100644
+--- a/core/build.h
++++ b/core/build.h
+@@ -231,7 +231,7 @@
+ #endif
+ 
+ #ifndef FEAT_AREC
+-	#if HOST_CPU == CPU_ARM || HOST_CPU == CPU_ARM64
++	#if HOST_CPU == CPU_ARM64
+ 		#define FEAT_AREC DYNAREC_JIT
+ 	#else
+ 		#define FEAT_AREC DYNAREC_NONE

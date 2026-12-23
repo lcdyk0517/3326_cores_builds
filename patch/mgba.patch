@@ -1,0 +1,233 @@
+diff --git a/Makefile.libretro b/Makefile.libretro
+index 24e5dce..0357855 100644
+--- a/Makefile.libretro
++++ b/Makefile.libretro
+@@ -177,6 +177,49 @@ else ifeq ($(platform), classic_armv8_a35)
+ 	LDFLAGS += -static-libgcc -static-libstdc++
+ #######################################
+ 
++# RK3326 (Cortex-A35, aarch64)
++else ifeq ($(platform), rk3326)
++	TARGET := $(TARGET_NAME)_libretro.so
++	fpic := -fPIC
++	SHARED := -shared -Wl,--version-script=link.T -Wl,--no-undefined
++	CC ?= aarch64-linux-gnu-gcc
++	CXX ?= aarch64-linux-gnu-g++
++	AR ?= aarch64-linux-gnu-ar
++	CFLAGS += -O3 -fomit-frame-pointer -ffast-math
++	CFLAGS += -mcpu=cortex-a35 -mtune=cortex-a35
++	CFLAGS += -ftree-vectorize -ftree-loop-vectorize
++	CFLAGS += -fipa-pta -fno-signaling-nans -fno-math-errno
++	CFLAGS += -fmerge-all-constants
++	CXXFLAGS += $(CFLAGS)
++	CPPFLAGS += $(CFLAGS)
++	ASFLAGS += $(CFLAGS)
++	DEFINES += -std=c99 -D_GNU_SOURCE
++	DEFINES += -DHAVE_LOCALE
++
++# RK3326 (Cortex-A7, armhf, 32-bit, NEON)
++else ifeq ($(platform), rk3326-armhf)
++	TARGET := $(TARGET_NAME)_libretro.so
++	fpic := -fPIC
++	SHARED := -shared -Wl,--version-script=link.T -Wl,--no-undefined
++	CC ?= arm-linux-gnueabihf-gcc
++	CXX ?= arm-linux-gnueabihf-g++
++	AR ?= arm-linux-gnueabihf-ar
++	CFLAGS += -O3 -fomit-frame-pointer -ffast-math
++	CFLAGS += -mtune=cortex-a35
++	CFLAGS += -mfpu=neon-vfpv4 -mfloat-abi=hard
++	CFLAGS += -ftree-vectorize -ftree-loop-vectorize -ftree-loop-distribute-patterns
++	CFLAGS += -funsafe-math-optimizations -fno-trapping-math -ffinite-math-only -fno-signed-zeros -fassociative-math -freciprocal-math
++	CFLAGS += -fipa-pta -fno-signaling-nans -fno-math-errno
++	CFLAGS += -fmerge-all-constants
++	CXXFLAGS += $(CFLAGS)
++	CPPFLAGS += $(CFLAGS)
++	ASFLAGS += $(CFLAGS)
++	HAVE_NEON = 1
++	ARCH = arm
++	BUILTIN_GPU = neon
++	DEFINES += -std=c99 -D_GNU_SOURCE
++	DEFINES += -DHAVE_LOCALE
++
+ # OS X
+ else ifeq ($(platform), osx)
+    TARGET := $(TARGET_NAME)_libretro.dylib
+diff --git a/src/platform/libretro/libretro.c b/src/platform/libretro/libretro.c
+index 4b05a42..37c6b64 100644
+--- a/src/platform/libretro/libretro.c
++++ b/src/platform/libretro/libretro.c
+@@ -152,7 +152,7 @@ static const int keymap[] = {
+ #ifndef GIT_VERSION
+ #define GIT_VERSION ""
+ #endif
+-const char* const projectVersion = "0.11-dev" GIT_VERSION;
++const char* const projectVersion = "ArkOS4Clone" GIT_VERSION;
+ const char* const projectName = "mGBA";
+ 
+ /* Maximum number of consecutive frames that
+diff --git a/src/platform/libretro/libretro_core_options_intl.h b/src/platform/libretro/libretro_core_options_intl.h
+index 01ea7ba..65e1c4a 100644
+--- a/src/platform/libretro/libretro_core_options_intl.h
++++ b/src/platform/libretro/libretro_core_options_intl.h
+@@ -1339,92 +1339,92 @@ struct retro_core_options_v2 options_ca = {
+ /* RETRO_LANGUAGE_CHS */
+ 
+ #define CATEGORY_SYSTEM_LABEL_CHS "系统"
+-#define CATEGORY_SYSTEM_INFO_0_CHS NULL
++#define CATEGORY_SYSTEM_INFO_0_CHS "配置基础硬件选择/BIOS参数。"
+ #define CATEGORY_VIDEO_LABEL_CHS "视频"
+-#define CATEGORY_VIDEO_INFO_0_CHS NULL
+-#define CATEGORY_VIDEO_INFO_1_CHS NULL
++#define CATEGORY_VIDEO_INFO_0_CHS "配置DMG调色板、SGB边框、色彩校正和LCD残影效果。"
++#define CATEGORY_VIDEO_INFO_1_CHS "配置DMG调色板和SGB边框。"
+ #define CATEGORY_AUDIO_LABEL_CHS "音频"
+-#define CATEGORY_AUDIO_INFO_0_CHS NULL
+-#define CATEGORY_INPUT_LABEL_CHS NULL
+-#define CATEGORY_INPUT_INFO_0_CHS NULL
++#define CATEGORY_AUDIO_INFO_0_CHS "配置音频过滤。"
++#define CATEGORY_INPUT_LABEL_CHS "输入和辅助设备"
++#define CATEGORY_INPUT_INFO_0_CHS "配置控制器/传感器输入和控制器振动设置。"
+ #define CATEGORY_PERFORMANCE_LABEL_CHS "性能"
+-#define CATEGORY_PERFORMANCE_INFO_0_CHS NULL
+-#define MGBA_GB_MODEL_LABEL_CHS NULL
+-#define MGBA_GB_MODEL_INFO_0_CHS NULL
++#define CATEGORY_PERFORMANCE_INFO_0_CHS "配置空闲循环移除和跳帧参数。"
++#define MGBA_GB_MODEL_LABEL_CHS "Game Boy 型号（重启）"
++#define MGBA_GB_MODEL_INFO_0_CHS "使用特定的Game Boy型号运行加载的内容。「自动检测」将为当前游戏选择最合适的型号。"
+ #define OPTION_VAL_AUTODETECT_CHS "自动检测"
+-#define OPTION_VAL_GAME_BOY_CHS NULL
+-#define OPTION_VAL_SUPER_GAME_BOY_CHS NULL
+-#define OPTION_VAL_GAME_BOY_COLOR_CHS NULL
+-#define OPTION_VAL_GAME_BOY_ADVANCE_CHS NULL
+-#define MGBA_USE_BIOS_LABEL_CHS NULL
+-#define MGBA_USE_BIOS_INFO_0_CHS NULL
+-#define MGBA_SKIP_BIOS_LABEL_CHS NULL
+-#define MGBA_SKIP_BIOS_INFO_0_CHS NULL
+-#define MGBA_GB_COLORS_LABEL_CHS NULL
+-#define MGBA_GB_COLORS_INFO_0_CHS NULL
++#define OPTION_VAL_GAME_BOY_CHS "Game Boy"
++#define OPTION_VAL_SUPER_GAME_BOY_CHS "Super Game Boy"
++#define OPTION_VAL_GAME_BOY_COLOR_CHS "Game Boy Color"
++#define OPTION_VAL_GAME_BOY_ADVANCE_CHS "Game Boy Advance"
++#define MGBA_USE_BIOS_LABEL_CHS "如果找到则使用BIOS文件（重启）"
++#define MGBA_USE_BIOS_INFO_0_CHS "如果RetroArch的系统目录中存在官方BIOS/引导加载程序，则使用它来模拟硬件。"
++#define MGBA_SKIP_BIOS_LABEL_CHS "跳过BIOS启动画面（重启）"
++#define MGBA_SKIP_BIOS_INFO_0_CHS "使用官方BIOS/引导加载程序时，跳过启动标志动画。当「如果找到则使用BIOS文件」被禁用时，此设置将被忽略。"
++#define MGBA_GB_COLORS_LABEL_CHS "默认Game Boy调色板"
++#define MGBA_GB_COLORS_INFO_0_CHS "为不兼容Game Boy Color或Super Game Boy的Game Boy游戏选择使用的调色板，或者当型号被强制设为Game Boy时使用。"
+ #define OPTION_VAL_GRAYSCALE_CHS "灰阶"
+-#define MGBA_GB_COLORS_PRESET_LABEL_CHS NULL
+-#define MGBA_GB_COLORS_PRESET_INFO_0_CHS NULL
+-#define OPTION_VAL_0_CHS NULL
+-#define OPTION_VAL_1_CHS NULL
+-#define OPTION_VAL_2_CHS NULL
+-#define OPTION_VAL_3_CHS NULL
+-#define MGBA_SGB_BORDERS_LABEL_CHS NULL
+-#define MGBA_SGB_BORDERS_INFO_0_CHS NULL
++#define MGBA_GB_COLORS_PRESET_LABEL_CHS "硬件预设Game Boy调色板（重启）"
++#define MGBA_GB_COLORS_PRESET_INFO_0_CHS "使用Game Boy Color或Super Game Boy上具有预设的Game Boy游戏调色板。"
++#define OPTION_VAL_0_CHS "默认Game Boy预设"
++#define OPTION_VAL_1_CHS "仅Game Boy Color预设"
++#define OPTION_VAL_2_CHS "仅Super Game Boy预设"
++#define OPTION_VAL_3_CHS "所有可用预设"
++#define MGBA_SGB_BORDERS_LABEL_CHS "使用Super Game Boy边框（重启）"
++#define MGBA_SGB_BORDERS_INFO_0_CHS "运行Super Game Boy增强游戏时显示Super Game Boy边框。"
+ #define MGBA_COLOR_CORRECTION_LABEL_CHS "色彩校正"
+-#define MGBA_COLOR_CORRECTION_INFO_0_CHS NULL
++#define MGBA_COLOR_CORRECTION_INFO_0_CHS "调整输出颜色以匹配真实GBA/GBC硬件的显示效果。"
+ #define OPTION_VAL_AUTO_CHS "自动"
+-#define MGBA_INTERFRAME_BLENDING_LABEL_CHS NULL
+-#define MGBA_INTERFRAME_BLENDING_INFO_0_CHS NULL
++#define MGBA_INTERFRAME_BLENDING_LABEL_CHS "帧间混合"
++#define MGBA_INTERFRAME_BLENDING_INFO_0_CHS "模拟LCD残影效果。「简单」将当前帧和前一帧以50:50的比例混合。「智能」尝试检测屏幕闪烁，并仅对受影响的像素执行50:50混合。「LCD残影」通过组合多个缓冲帧来模拟自然LCD响应时间。在玩积极利用LCD残影实现透明效果的游戏（Wave Race、Chikyuu Kaihou Gun ZAS、F-Zero、Boktai系列等）时，需要使用「简单」或「智能」混合。"
+ #define OPTION_VAL_MIX_CHS "简单"
+ #define OPTION_VAL_MIX_SMART_CHS "智能"
+-#define OPTION_VAL_LCD_GHOSTING_CHS NULL
+-#define OPTION_VAL_LCD_GHOSTING_FAST_CHS NULL
++#define OPTION_VAL_LCD_GHOSTING_CHS "LCD残影（精确）"
++#define OPTION_VAL_LCD_GHOSTING_FAST_CHS "LCD残影（快速）"
+ #define MGBA_AUDIO_LOW_PASS_FILTER_LABEL_CHS "音频过滤器"
+ #define MGBA_AUDIO_LOW_PASS_FILTER_LABEL_CAT_CHS "低通滤波器"
+-#define MGBA_AUDIO_LOW_PASS_FILTER_INFO_0_CHS NULL
+-#define MGBA_AUDIO_LOW_PASS_RANGE_LABEL_CHS NULL
+-#define MGBA_AUDIO_LOW_PASS_RANGE_LABEL_CAT_CHS NULL
+-#define MGBA_AUDIO_LOW_PASS_RANGE_INFO_0_CHS NULL
+-#define OPTION_VAL_5_CHS NULL
+-#define OPTION_VAL_10_CHS NULL
+-#define OPTION_VAL_15_CHS NULL
+-#define OPTION_VAL_20_CHS NULL
+-#define OPTION_VAL_25_CHS NULL
+-#define OPTION_VAL_30_CHS NULL
+-#define OPTION_VAL_35_CHS NULL
+-#define OPTION_VAL_40_CHS NULL
+-#define OPTION_VAL_45_CHS NULL
+-#define OPTION_VAL_50_CHS NULL
+-#define OPTION_VAL_55_CHS NULL
+-#define OPTION_VAL_60_CHS NULL
+-#define OPTION_VAL_65_CHS NULL
+-#define OPTION_VAL_70_CHS NULL
+-#define OPTION_VAL_75_CHS NULL
+-#define OPTION_VAL_80_CHS NULL
+-#define OPTION_VAL_85_CHS NULL
+-#define OPTION_VAL_90_CHS NULL
+-#define OPTION_VAL_95_CHS NULL
+-#define MGBA_ALLOW_OPPOSING_DIRECTIONS_LABEL_CHS NULL
+-#define MGBA_ALLOW_OPPOSING_DIRECTIONS_INFO_0_CHS NULL
++#define MGBA_AUDIO_LOW_PASS_FILTER_INFO_0_CHS "启用低通音频过滤器以降低生成音频的「刺耳感」。"
++#define MGBA_AUDIO_LOW_PASS_RANGE_LABEL_CHS "音频过滤器等级"
++#define MGBA_AUDIO_LOW_PASS_RANGE_LABEL_CAT_CHS "过滤器等级"
++#define MGBA_AUDIO_LOW_PASS_RANGE_INFO_0_CHS "指定低通音频过滤器的截止频率。较高的值会增加过滤器的感知「强度」，因为更宽范围的高频信号会被衰减。"
++#define OPTION_VAL_5_CHS "5%"
++#define OPTION_VAL_10_CHS "10%"
++#define OPTION_VAL_15_CHS "15%"
++#define OPTION_VAL_20_CHS "20%"
++#define OPTION_VAL_25_CHS "25%"
++#define OPTION_VAL_30_CHS "30%"
++#define OPTION_VAL_35_CHS "35%"
++#define OPTION_VAL_40_CHS "40%"
++#define OPTION_VAL_45_CHS "45%"
++#define OPTION_VAL_50_CHS "50%"
++#define OPTION_VAL_55_CHS "55%"
++#define OPTION_VAL_60_CHS "60%"
++#define OPTION_VAL_65_CHS "65%"
++#define OPTION_VAL_70_CHS "70%"
++#define OPTION_VAL_75_CHS "75%"
++#define OPTION_VAL_80_CHS "80%"
++#define OPTION_VAL_85_CHS "85%"
++#define OPTION_VAL_90_CHS "90%"
++#define OPTION_VAL_95_CHS "95%"
++#define MGBA_ALLOW_OPPOSING_DIRECTIONS_LABEL_CHS "允许同时按下相反方向"
++#define MGBA_ALLOW_OPPOSING_DIRECTIONS_INFO_0_CHS "启用此选项将允许同时按下/快速交替/按住左右（或上下）方向。这可能会导致移动相关的故障。"
+ #define MGBA_SOLAR_SENSOR_LEVEL_LABEL_CHS "太阳光传感器等级"
+-#define MGBA_SOLAR_SENSOR_LEVEL_INFO_0_CHS NULL
++#define MGBA_SOLAR_SENSOR_LEVEL_INFO_0_CHS "设置环境阳光强度。可用于卡带中包含太阳光传感器的游戏，例如Boktai系列。"
+ #define OPTION_VAL_SENSOR_CHS "如果可用则使用设备传感器"
+-#define MGBA_FORCE_GBP_LABEL_CHS NULL
+-#define MGBA_FORCE_GBP_INFO_0_CHS NULL
+-#define MGBA_IDLE_OPTIMIZATION_LABEL_CHS NULL
+-#define MGBA_IDLE_OPTIMIZATION_INFO_0_CHS NULL
++#define MGBA_FORCE_GBP_LABEL_CHS "Game Boy Player振动（重启）"
++#define MGBA_FORCE_GBP_INFO_0_CHS "启用此选项将允许兼容Game Boy Player启动标志的游戏使控制器振动。由于任天堂决定此功能的工作方式，它可能会导致某些游戏出现闪烁或延迟等故障。"
++#define MGBA_IDLE_OPTIMIZATION_LABEL_CHS "空闲循环移除"
++#define MGBA_IDLE_OPTIMIZATION_INFO_0_CHS "通过优化所谓的「空闲循环」来降低系统负载——即代码中什么都没发生但CPU全速运行的部分（就像汽车挂空挡踩油门）。提高性能，应在低端硬件上启用。"
+ #define OPTION_VAL_REMOVE_KNOWN_CHS "移除已知信息"
+-#define OPTION_VAL_DETECT_AND_REMOVE_CHS NULL
+-#define OPTION_VAL_DON_T_REMOVE_CHS NULL
++#define OPTION_VAL_DETECT_AND_REMOVE_CHS "检测并移除"
++#define OPTION_VAL_DON_T_REMOVE_CHS "不移除"
+ #define MGBA_FRAMESKIP_LABEL_CHS "跳帧"
+-#define MGBA_FRAMESKIP_INFO_0_CHS NULL
+-#define OPTION_VAL_AUTO_THRESHOLD_CHS NULL
++#define MGBA_FRAMESKIP_INFO_0_CHS "跳帧以避免音频缓冲区欠载（噼啪声）。以视觉流畅度为代价提高性能。「自动」在前端建议时跳帧。「自动（阈值）」使用「跳帧阈值(%)」设置。「固定间隔」使用「跳帧间隔」设置。"
++#define OPTION_VAL_AUTO_THRESHOLD_CHS "自动（阈值）"
+ #define OPTION_VAL_FIXED_INTERVAL_CHS "固定间隔"
+ #define MGBA_FRAMESKIP_THRESHOLD_LABEL_CHS "跳帧阈值(%)"
+-#define MGBA_FRAMESKIP_THRESHOLD_INFO_0_CHS NULL
+-#define MGBA_FRAMESKIP_INTERVAL_LABEL_CHS NULL
+-#define MGBA_FRAMESKIP_INTERVAL_INFO_0_CHS NULL
++#define MGBA_FRAMESKIP_THRESHOLD_INFO_0_CHS "当「跳帧」设置为「自动（阈值）」时，指定音频缓冲区占用率阈值（百分比），低于该值时将跳帧。较高的值通过更频繁地丢帧来降低噼啪声的风险。"
++#define MGBA_FRAMESKIP_INTERVAL_LABEL_CHS "跳帧间隔"
++#define MGBA_FRAMESKIP_INTERVAL_INFO_0_CHS "当「跳帧」设置为「固定间隔」时，此处设置的值是在渲染一帧后省略的帧数——即「0」= 60fps、「1」= 30fps、「2」= 15fps，依此类推。"
+ 
+ struct retro_core_option_v2_category option_cats_chs[] = {
+    {

@@ -1,0 +1,766 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index eb648e9..047b8de 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -166,6 +166,12 @@ set(THREADS_PREFER_PTHREAD_FLAG ON)
+ find_package(Threads REQUIRED QUIET)
+ list(APPEND DEPLIBS ${CMAKE_THREAD_LIBS_INIT})
+ 
++# dArkOS3562: RGA blit rotation in the GBM backend (c_RkRgaBlit)
++list(APPEND DEPLIBS rga)
++
++# dArkOS3562: Rockchip MPP hardware video decoding (ffmpeg --enable-rkmpp)
++list(APPEND DEPLIBS rockchip_mpp)
++
+ # Clean any existing generated build dir cmake files
+ file(REMOVE ${CMAKE_BINARY_DIR}/${CORE_BUILD_DIR}/ExportFiles.cmake)
+ file(REMOVE ${CMAKE_BINARY_DIR}/${CORE_BUILD_DIR}/GeneratedPackSkins.cmake)
+diff --git a/tools/depends/native/TexturePacker/Makefile b/tools/depends/native/TexturePacker/Makefile
+index 4d24d60..61c3929 100644
+--- a/tools/depends/native/TexturePacker/Makefile
++++ b/tools/depends/native/TexturePacker/Makefile
+@@ -5,7 +5,7 @@ DEPS =../../Makefile.include Makefile
+ 
+ APP=$(PLATFORM)/build/TexturePacker
+ 
+-CMAKE_OPTIONS := -DNATIVEPREFIX=${NATIVEPREFIX} \
++CMAKE_OPTIONS := -DCMAKE_PREFIX_PATH=${NATIVEPREFIX} -DNATIVEPREFIX=${NATIVEPREFIX} \
+                  -DKODI_SOURCE_DIR=$(CMAKE_SOURCE_DIR) \
+                  -DENABLE_STATIC=1 \
+                  -DARCH_DEFINES="$(NATIVE_ARCH_DEFINES)"
+diff --git a/tools/depends/native/TexturePacker/src/CMakeLists.txt b/tools/depends/native/TexturePacker/src/CMakeLists.txt
+index c8b0f76..4af2fea 100644
+--- a/tools/depends/native/TexturePacker/src/CMakeLists.txt
++++ b/tools/depends/native/TexturePacker/src/CMakeLists.txt
+@@ -4,7 +4,7 @@ project(TexturePacker)
+ list(APPEND CMAKE_MODULE_PATH ${KODI_SOURCE_DIR}/cmake/modules)
+ 
+ if(NATIVEPREFIX)
+-  set(CMAKE_FIND_ROOT_PATH ${NATIVEPREFIX})
++  list(APPEND CMAKE_FIND_ROOT_PATH ${NATIVEPREFIX} /usr)
+ endif()
+ 
+ if(ENABLE_STATIC)
+diff --git a/tools/depends/target/ffmpeg/CMakeLists.txt b/tools/depends/target/ffmpeg/CMakeLists.txt
+index 0bbc235..55908bc 100644
+--- a/tools/depends/target/ffmpeg/CMakeLists.txt
++++ b/tools/depends/target/ffmpeg/CMakeLists.txt
+@@ -34,6 +34,7 @@ list(APPEND ffmpeg_conf --disable-doc
+                         --disable-sdl2
+                         --disable-vulkan
+                         --enable-gpl
++                        --enable-version3
+                         --enable-postproc
+                         --enable-runtime-cpudetect
+                         --enable-pthreads
+@@ -63,6 +64,10 @@ endif()
+ if(CORE_SYSTEM_NAME STREQUAL linux OR CORE_SYSTEM_NAME STREQUAL freebsd)
+   list(APPEND ffmpeg_conf --enable-pic
+                           --target-os=linux
++                          # dArkOS3562: Rockchip MPP decoding; libdrm provides
++                          # the AV_HWDEVICE_TYPE_DRM context used by rkmpp.
++                          --enable-libdrm
++                          --enable-rkmpp
+               )
+   if(ENABLE_VAAPI)
+     list(APPEND ffmpeg_conf --enable-vaapi)
+@@ -150,6 +155,11 @@ endif()
+ include(ExternalProject)
+ externalproject_add(ffmpeg
+                     SOURCE_DIR ${CMAKE_SOURCE_DIR}
++                    # dArkOS3562: add rkmpp decoders for MPEG-1/2/4 (the stock
++                    # rkmppdec.c only registers h264/hevc/vp8/vp9).
++                    PATCH_COMMAND patch -p1 --forward --batch
++                      -d ${CMAKE_SOURCE_DIR}
++                      -i ${PROJECTSOURCE}/tools/depends/target/ffmpeg/rkmpp-mpeg.patch
+                     CONFIGURE_COMMAND ${pkgconf} ${pkgconf_path} <SOURCE_DIR>/configure
+                       --prefix=${CMAKE_INSTALL_PREFIX}
+                       --extra-version="kodi-${FFMPEG_VER}"
+diff --git a/tools/depends/target/ffmpeg/rkmpp-mpeg.patch b/tools/depends/target/ffmpeg/rkmpp-mpeg.patch
+new file mode 100644
+index 0000000..5395fe0
+--- /dev/null
++++ b/tools/depends/target/ffmpeg/rkmpp-mpeg.patch
+@@ -0,0 +1,297 @@
++diff -ruN a/configure b/configure
++--- a/configure
+++++ b/configure
++@@ -3249,6 +3249,9 @@
++ vp9_mediacodec_decoder_deps="mediacodec"
++ vp9_qsv_decoder_select="qsvdec"
++ vp9_rkmpp_decoder_deps="rkmpp"
+++mpeg1_rkmpp_decoder_deps="rkmpp"
+++mpeg2_rkmpp_decoder_deps="rkmpp"
+++mpeg4_rkmpp_decoder_deps="rkmpp"
++ vp9_vaapi_encoder_deps="VAEncPictureParameterBufferVP9"
++ vp9_vaapi_encoder_select="vaapi_encode"
++ vp9_qsv_encoder_deps="libmfx MFX_CODEC_VP9"
++diff -ruN a/libavcodec/Makefile b/libavcodec/Makefile
++--- a/libavcodec/Makefile
+++++ b/libavcodec/Makefile
++@@ -775,6 +775,9 @@
++ OBJS-$(CONFIG_VP9_CUVID_DECODER)       += cuviddec.o
++ OBJS-$(CONFIG_VP9_MEDIACODEC_DECODER)  += mediacodecdec.o
++ OBJS-$(CONFIG_VP9_RKMPP_DECODER)       += rkmppdec.o
+++OBJS-$(CONFIG_MPEG1_RKMPP_DECODER)     += rkmppdec.o
+++OBJS-$(CONFIG_MPEG2_RKMPP_DECODER)     += rkmppdec.o
+++OBJS-$(CONFIG_MPEG4_RKMPP_DECODER)     += rkmppdec.o
++ OBJS-$(CONFIG_VP9_VAAPI_ENCODER)       += vaapi_encode_vp9.o
++ OBJS-$(CONFIG_VP9_QSV_ENCODER)         += qsvenc_vp9.o
++ OBJS-$(CONFIG_VPLAYER_DECODER)         += textdec.o ass.o
++diff -ruN a/libavcodec/allcodecs.c b/libavcodec/allcodecs.c
++--- a/libavcodec/allcodecs.c
+++++ b/libavcodec/allcodecs.c
++@@ -205,10 +205,13 @@
++ extern const FFCodec ff_motionpixels_decoder;
++ extern const FFCodec ff_mpeg1video_encoder;
++ extern const FFCodec ff_mpeg1video_decoder;
+++extern const FFCodec ff_mpeg1_rkmpp_decoder;
++ extern const FFCodec ff_mpeg2video_encoder;
++ extern const FFCodec ff_mpeg2video_decoder;
+++extern const FFCodec ff_mpeg2_rkmpp_decoder;
++ extern const FFCodec ff_mpeg4_encoder;
++ extern const FFCodec ff_mpeg4_decoder;
+++extern const FFCodec ff_mpeg4_rkmpp_decoder;
++ extern const FFCodec ff_mpeg4_crystalhd_decoder;
++ extern const FFCodec ff_mpeg4_v4l2m2m_decoder;
++ extern const FFCodec ff_mpeg4_mmal_decoder;
++diff -ruN a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
++--- a/libavcodec/rkmppdec.c
+++++ b/libavcodec/rkmppdec.c
++@@ -26,6 +26,10 @@
++ #include <time.h>
++ #include <unistd.h>
++ 
+++#if defined(__ARM_NEON)
+++#include <arm_neon.h>
+++#endif
+++
++ #include "avcodec.h"
++ #include "codec_internal.h"
++ #include "decode.h"
++@@ -49,6 +53,8 @@
++ 
++     char first_packet;
++     char eos_reached;
+++    int use_drm_prime;
+++    AVPacket *pending;
++ 
++     AVBufferRef *frames_ref;
++     AVBufferRef *device_ref;
++@@ -71,6 +77,9 @@
++     case AV_CODEC_ID_HEVC:          return MPP_VIDEO_CodingHEVC;
++     case AV_CODEC_ID_VP8:           return MPP_VIDEO_CodingVP8;
++     case AV_CODEC_ID_VP9:           return MPP_VIDEO_CodingVP9;
+++    case AV_CODEC_ID_MPEG1VIDEO:    return MPP_VIDEO_CodingMPEG2; /* m2v handles MPEG-1 too */
+++    case AV_CODEC_ID_MPEG2VIDEO:    return MPP_VIDEO_CodingMPEG2;
+++    case AV_CODEC_ID_MPEG4:         return MPP_VIDEO_CodingMPEG4;
++     default:                        return MPP_VIDEO_CodingUnused;
++     }
++ }
++@@ -145,6 +154,7 @@
++ 
++     av_buffer_unref(&decoder->frames_ref);
++     av_buffer_unref(&decoder->device_ref);
+++    av_packet_free(&decoder->pending);
++ 
++     av_free(decoder);
++ }
++@@ -158,8 +168,6 @@
++     RK_S64 paramS64;
++     RK_S32 paramS32;
++ 
++-    avctx->pix_fmt = AV_PIX_FMT_DRM_PRIME;
++-
++     // create a decoder and a ref to it
++     decoder = av_mallocz(sizeof(RKMPPDecoder));
++     if (!decoder) {
++@@ -167,6 +175,11 @@
++         goto fail;
++     }
++ 
+++    // dArkOS3562: emit dma-buf descriptors only when the caller asked for
+++    // DRM_PRIME; otherwise copy into CPU-mappable NV12 frames for GL renderers.
+++    decoder->use_drm_prime = (avctx->pix_fmt == AV_PIX_FMT_DRM_PRIME);
+++    avctx->pix_fmt = decoder->use_drm_prime ? AV_PIX_FMT_DRM_PRIME : AV_PIX_FMT_NV12;
+++
++     rk_context->decoder_ref = av_buffer_create((uint8_t *)decoder, sizeof(*decoder), rkmpp_release_decoder,
++                                                NULL, AV_BUFFER_FLAG_READONLY);
++     if (!rk_context->decoder_ref) {
++@@ -305,8 +318,7 @@
++ }
++ 
++ static void rkmpp_release_frame(void *opaque, uint8_t *data)
++-{
++-    AVDRMFrameDescriptor *desc = (AVDRMFrameDescriptor *)data;
+++{    AVDRMFrameDescriptor *desc = (AVDRMFrameDescriptor *)data;
++     AVBufferRef *framecontextref = (AVBufferRef *)opaque;
++     RKMPPFrameContext *framecontext = (RKMPPFrameContext *)framecontextref->data;
++ 
++@@ -317,6 +329,19 @@
++     av_free(desc);
++ }
++ 
+++static void rkmpp_10_to_8_row(uint8_t *dst, const uint16_t *src, int n)
+++{
+++    int i = 0;
+++#if defined(__ARM_NEON)
+++    for (; i + 8 <= n; i += 8) {
+++        uint16x8_t v = vld1q_u16(src + i);
+++        vst1_u8(dst + i, vmovn_u16(vshrq_n_u16(v, 2)));
+++    }
+++#endif
+++    for (; i < n; i++)
+++        dst[i] = src[i] >> 2;
+++}
+++
++ static int rkmpp_retrieve_frame(AVCodecContext *avctx, AVFrame *frame)
++ {
++     RKMPPDecodeContext *rk_context = avctx->priv_data;
++@@ -354,24 +379,28 @@
++ 
++             av_buffer_unref(&decoder->frames_ref);
++ 
++-            decoder->frames_ref = av_hwframe_ctx_alloc(decoder->device_ref);
++-            if (!decoder->frames_ref) {
++-                ret = AVERROR(ENOMEM);
++-                goto fail;
+++            // Only the DRM_PRIME output path needs a hw frame context; the
+++            // software NV12 copy allocates its own frames.
+++            if (decoder->use_drm_prime) {
+++                decoder->frames_ref = av_hwframe_ctx_alloc(decoder->device_ref);
+++                if (!decoder->frames_ref) {
+++                    ret = AVERROR(ENOMEM);
+++                    goto fail;
+++                }
+++
+++                mppformat = mpp_frame_get_fmt(mppframe);
+++                drmformat = rkmpp_get_frameformat(mppformat);
+++
+++                hwframes = (AVHWFramesContext*)decoder->frames_ref->data;
+++                hwframes->format    = AV_PIX_FMT_DRM_PRIME;
+++                hwframes->sw_format = drmformat == DRM_FORMAT_NV12 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_NONE;
+++                hwframes->width     = avctx->width;
+++                hwframes->height    = avctx->height;
+++                ret = av_hwframe_ctx_init(decoder->frames_ref);
+++                if (ret < 0)
+++                    goto fail;
++             }
++ 
++-            mppformat = mpp_frame_get_fmt(mppframe);
++-            drmformat = rkmpp_get_frameformat(mppformat);
++-
++-            hwframes = (AVHWFramesContext*)decoder->frames_ref->data;
++-            hwframes->format    = AV_PIX_FMT_DRM_PRIME;
++-            hwframes->sw_format = drmformat == DRM_FORMAT_NV12 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_NONE;
++-            hwframes->width     = avctx->width;
++-            hwframes->height    = avctx->height;
++-            ret = av_hwframe_ctx_init(decoder->frames_ref);
++-            if (ret < 0)
++-                goto fail;
++-
++             // here decoder is fully initialized, we need to feed it again with data
++             ret = AVERROR(EAGAIN);
++             goto fail;
++@@ -413,6 +442,54 @@
++         // now setup the frame buffer info
++         buffer = mpp_frame_get_buffer(mppframe);
++         if (buffer) {
+++            if (!decoder->use_drm_prime) {
+++                uint8_t *src = mpp_buffer_get_ptr(buffer);
+++                int hstride = mpp_frame_get_hor_stride(mppframe);
+++                int vstride = mpp_frame_get_ver_stride(mppframe);
+++                int ten_bit = (mppformat == MPP_FMT_YUV420SP_10BIT);
+++                int i;
+++
+++                if (!src || (drmformat != DRM_FORMAT_NV12 && !ten_bit)) {
+++                    av_log(avctx, AV_LOG_ERROR,
+++                           "RKMPP: cannot copy frame, fmt=%u ptr=%p\n",
+++                           drmformat, src);
+++                    ret = AVERROR(ENOSYS);
+++                    goto fail;
+++                }
+++
+++                frame->format = AV_PIX_FMT_NV12;
+++                ret = ff_get_buffer(avctx, frame, 0);
+++                if (ret < 0)
+++                    goto fail;
+++
+++                if (ten_bit) {
+++                    // 10-bit samples sit in 16-bit words; drop to 8-bit NV12
+++                    // so the GLES renderer can consume the frame.
+++                    int hs = hstride / 2;
+++                    const uint16_t *y = (const uint16_t *)src;
+++                    const uint16_t *uv =
+++                        (const uint16_t *)(src + (size_t)hstride * vstride);
+++
+++                    for (i = 0; i < frame->height; i++)
+++                        rkmpp_10_to_8_row(frame->data[0] + i * frame->linesize[0],
+++                                          y + (size_t)i * hs, frame->width);
+++                    for (i = 0; i < frame->height / 2; i++)
+++                        rkmpp_10_to_8_row(frame->data[1] + i * frame->linesize[1],
+++                                          uv + (size_t)i * hs, frame->width);
+++                } else {
+++                    for (i = 0; i < frame->height; i++)
+++                        memcpy(frame->data[0] + i * frame->linesize[0],
+++                               src + i * hstride, frame->width);
+++                    for (i = 0; i < frame->height / 2; i++)
+++                        memcpy(frame->data[1] + i * frame->linesize[1],
+++                               src + vstride * hstride + i * hstride,
+++                               frame->width);
+++                }
+++
+++                mpp_frame_deinit(&mppframe);
+++                return 0;
+++            }
+++
++             desc = av_mallocz(sizeof(AVDRMFrameDescriptor));
++             if (!desc) {
++                 ret = AVERROR(ENOMEM);
++@@ -510,15 +587,32 @@
++         }
++ 
++         freeslots = INPUT_MAX_PACKETS - usedslots;
++-        if (freeslots > 0) {
++-            ret = ff_decode_get_packet(avctx, &pkt);
++-            if (ret < 0 && ret != AVERROR_EOF) {
++-                return ret;
+++        if (decoder->pending || freeslots > 0) {
+++            if (decoder->pending && decoder->pending->size) {
+++                av_packet_move_ref(&pkt, decoder->pending);
+++            } else {
+++                ret = ff_decode_get_packet(avctx, &pkt);
+++                if (ret < 0 && ret != AVERROR_EOF)
+++                    return ret;
++             }
++ 
++             ret = rkmpp_send_packet(avctx, &pkt);
++-            av_packet_unref(&pkt);
++ 
+++            if (ret == AVERROR(EAGAIN)) {
+++                /* MPP input is full (typically paused at info change). Retain the
+++                 * packet and drain output so the decoder can ack the info change;
+++                 * returning EAGAIN here without retrieving deadlocks the stream. */
+++                if (!decoder->pending)
+++                    decoder->pending = av_packet_alloc();
+++                if (!decoder->pending) {
+++                    av_packet_unref(&pkt);
+++                    return AVERROR(ENOMEM);
+++                }
+++                av_packet_move_ref(decoder->pending, &pkt);
+++                return rkmpp_retrieve_frame(avctx, frame);
+++            }
+++
+++            av_packet_unref(&pkt);
++             if (ret < 0) {
++                 av_log(avctx, AV_LOG_ERROR, "Failed to send packet to decoder (code = %d)\n", ret);
++                 return ret;
++@@ -526,7 +620,7 @@
++         }
++ 
++         // make sure we keep decoder full
++-        if (freeslots > 1)
+++        if (freeslots > 1 && !decoder->pending)
++             return AVERROR(EAGAIN);
++     }
++ 
++@@ -574,6 +668,7 @@
++         .p.priv_class   = &rkmpp_##NAME##_dec_class, \
++         .p.capabilities = AV_CODEC_CAP_DELAY | AV_CODEC_CAP_AVOID_PROBING | AV_CODEC_CAP_HARDWARE, \
++         .p.pix_fmts     = (const enum AVPixelFormat[]) { AV_PIX_FMT_DRM_PRIME, \
+++                                                         AV_PIX_FMT_NV12, \
++                                                          AV_PIX_FMT_NONE}, \
++         .hw_configs     = rkmpp_hw_configs, \
++         .bsfs           = BSFS, \
++@@ -585,3 +680,6 @@
++ RKMPP_DEC(hevc,  AV_CODEC_ID_HEVC,          "hevc_mp4toannexb")
++ RKMPP_DEC(vp8,   AV_CODEC_ID_VP8,           NULL)
++ RKMPP_DEC(vp9,   AV_CODEC_ID_VP9,           NULL)
+++RKMPP_DEC(mpeg1, AV_CODEC_ID_MPEG1VIDEO,    NULL)
+++RKMPP_DEC(mpeg2, AV_CODEC_ID_MPEG2VIDEO,    NULL)
+++RKMPP_DEC(mpeg4, AV_CODEC_ID_MPEG4,         NULL)
+diff --git a/tools/depends/target/freetype2/Makefile b/tools/depends/target/freetype2/Makefile
+index 7ff4d1f..8200799 100644
+--- a/tools/depends/target/freetype2/Makefile
++++ b/tools/depends/target/freetype2/Makefile
+@@ -6,7 +6,7 @@ DEPS = ../../Makefile.include Makefile FREETYPE2-VERSION ../../download-files.in
+ # with pkg-config not finding zlib due to no .pc when using system zlib
+ # this effects fontconfig, libbluray
+ CMAKE_OPTIONS=-DBUILD_SHARED_LIBS=OFF \
+-              -DFT_REQUIRE_BZIP2=ON \
++              -DFT_DISABLE_BZIP2=ON \
+               -DFT_REQUIRE_HARFBUZZ=ON \
+               -DFT_DISABLE_BROTLI=ON \
+               -DFT_DISABLE_PNG=ON \
+diff --git a/tools/depends/target/gmp/Makefile b/tools/depends/target/gmp/Makefile
+index 9c3e857..11b92b9 100644
+--- a/tools/depends/target/gmp/Makefile
++++ b/tools/depends/target/gmp/Makefile
+@@ -65,3 +65,4 @@ clean:
+ 
+ distclean::
+ 	rm -rf $(PLATFORM) .installed-$(PLATFORM)
++export LDFLAGS
+diff --git a/tools/depends/target/libdisplay-info/Makefile b/tools/depends/target/libdisplay-info/Makefile
+index ee900ce..f56afbf 100644
+--- a/tools/depends/target/libdisplay-info/Makefile
++++ b/tools/depends/target/libdisplay-info/Makefile
+@@ -29,7 +29,7 @@ export CXXFLAGS=$(CXXFLAGS_FOR_BUILD)
+ else
+ export CC CXX CFLAGS CXXFLAGS
+ endif
+-export PKG_CONFIG_LIBDIR=$(PREFIX)/share/pkgconfig
++export PKG_CONFIG_LIBDIR=$(PREFIX)/share/pkgconfig:$(PREFIX)/lib/pkgconfig:/home/lcdyk/libretro/kodi-deps-sysroot/usr/lib/pkgconfig-union:/home/lcdyk/libretro/kodi-deps-sysroot/usr/lib/pkgconfig
+ 
+ all: .installed-$(PLATFORM)
+ 
+diff --git a/tools/depends/target/liblzo2/Makefile b/tools/depends/target/liblzo2/Makefile
+index 65b56f9..8dce5ec 100644
+--- a/tools/depends/target/liblzo2/Makefile
++++ b/tools/depends/target/liblzo2/Makefile
+@@ -2,7 +2,7 @@ include ../../Makefile.include LIBLZO2-VERSION ../../download-files.include
+ DEPS = ../../Makefile.include Makefile LIBLZO2-VERSION ../../download-files.include
+ 
+ # configuration options
+-CMAKE_OPTIONS=-DCMAKE_BUILD_TYPE=Release \
++CMAKE_OPTIONS=-DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+               -DENABLE_STATIC=ON \
+               -DENABLE_SHARED=OFF \
+               -DCMAKE_INSTALL_PREFIX=$(PREFIX)
+diff --git a/tools/depends/target/libmicrohttpd/Makefile b/tools/depends/target/libmicrohttpd/Makefile
+index f62096f..4b70b34 100644
+--- a/tools/depends/target/libmicrohttpd/Makefile
++++ b/tools/depends/target/libmicrohttpd/Makefile
+@@ -5,10 +5,10 @@ DEPS = ../../Makefile.include Makefile LIBMICROHTTPD-VERSION ../../download-file
+ CONFIGURE=cp -f $(CONFIG_SUB) $(CONFIG_GUESS) .; \
+           ./configure --prefix=$(PREFIX) \
+                       --disable-shared \
++			      --disable-https \
+                       --disable-doc \
+                       --disable-examples \
+                       --disable-curl \
+-                      --enable-https
+ 
+ ifeq ($(DEBUG_BUILD), yes)
+   CONFIGURE+= --enable-asserts
+diff --git a/tools/depends/target/python3/Makefile b/tools/depends/target/python3/Makefile
+index 5394225..ff210b6 100644
+--- a/tools/depends/target/python3/Makefile
++++ b/tools/depends/target/python3/Makefile
+@@ -77,7 +77,7 @@ ifeq ($(OS),osx)
+ 	cd $(PLATFORM); patch -p1 -i ../10-osx-modules.patch
+ endif
+ 
+-	cd $(PLATFORM); $(AUTORECONF)
++	cd $(PLATFORM); true
+ 	cd $(PLATFORM); $(CONFIGURE)
+ 
+ $(LIBDYLIB): $(PLATFORM)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+index d66378f..21cae24 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecFFmpeg.cpp
+@@ -348,6 +348,27 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+       !(hints.codecOptions & CODEC_FORCE_SOFTWARE))
+     pCodec = avcodec_find_decoder_by_name("av1");
+ 
++  // dArkOS3562: use the Rockchip MPP decoder when available. It decodes into
++  // NV12 frames that the GL/GLES renderer (and the RGA rotation blit) can use.
++  if (!pCodec && m_decoderState != STATE_HW_FAILED &&
++      !(hints.codecOptions & CODEC_FORCE_SOFTWARE))
++  {
++    const char* rkmppName = nullptr;
++    switch (hints.codec)
++    {
++      case AV_CODEC_ID_H264: rkmppName = "h264_rkmpp"; break;
++      case AV_CODEC_ID_HEVC: rkmppName = "hevc_rkmpp"; break;
++      case AV_CODEC_ID_VP8:  rkmppName = "vp8_rkmpp";  break;
++      case AV_CODEC_ID_VP9:  rkmppName = "vp9_rkmpp";  break;
++      case AV_CODEC_ID_MPEG1VIDEO: rkmppName = "mpeg1_rkmpp"; break;
++      case AV_CODEC_ID_MPEG2VIDEO: rkmppName = "mpeg2_rkmpp"; break;
++      case AV_CODEC_ID_MPEG4: rkmppName = "mpeg4_rkmpp"; break;
++      default: break;
++    }
++    if (rkmppName)
++      pCodec = avcodec_find_decoder_by_name(rkmppName);
++  }
++
+   if (!pCodec)
+     pCodec = avcodec_find_decoder(hints.codec);
+ 
+@@ -429,6 +450,17 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
+   {
+     CLog::Log(LOGDEBUG,"CDVDVideoCodecFFmpeg::Open() Unable to open codec");
+     avcodec_free_context(&m_pCodecContext);
++
++    // dArkOS3562: fall back to the software decoder if MPP cannot open
++    // (e.g. /dev/mpp_service missing or unsupported profile).
++    if (pCodec->wrapper_name && !strcmp(pCodec->wrapper_name, "rkmpp") &&
++        !(hints.codecOptions & CODEC_FORCE_SOFTWARE))
++    {
++      hints.codecOptions |= CODEC_FORCE_SOFTWARE;
++      m_decoderState = STATE_HW_FAILED;
++      return Open(hints, options);
++    }
++
+     return false;
+   }
+ 
+diff --git a/xbmc/cores/VideoPlayer/Process/ProcessInfo.cpp b/xbmc/cores/VideoPlayer/Process/ProcessInfo.cpp
+index 02e882e..8a561eb 100644
+--- a/xbmc/cores/VideoPlayer/Process/ProcessInfo.cpp
++++ b/xbmc/cores/VideoPlayer/Process/ProcessInfo.cpp
+@@ -463,6 +463,8 @@ std::vector<AVPixelFormat> CProcessInfo::GetRenderFormats()
+ {
+   std::vector<AVPixelFormat> formats;
+   formats.push_back(AV_PIX_FMT_YUV420P);
++  // dArkOS3562: the RKMPP decoder outputs NV12 straight to the GLES renderer.
++  formats.push_back(AV_PIX_FMT_NV12);
+   return formats;
+ }
+ 
+diff --git a/xbmc/utils/EGLUtils.cpp b/xbmc/utils/EGLUtils.cpp
+index 85f889d..e2d41ec 100644
+--- a/xbmc/utils/EGLUtils.cpp
++++ b/xbmc/utils/EGLUtils.cpp
+@@ -243,7 +243,15 @@ bool CEGLContextUtils::CreatePlatformDisplay(void* nativeDisplay, EGLNativeDispl
+ 
+   if (m_eglDisplay == EGL_NO_DISPLAY)
+   {
+-    return CreateDisplay(nativeDisplayLegacy);
++    // dArkOS3562: Mali/Rockchip EGL rejects GBM device pointers as native
++    // displays; EGL_DEFAULT_DISPLAY lets the driver pick the DRM device.
++    if (!CreateDisplay(nativeDisplayLegacy))
++      m_eglDisplay = eglGetDisplay(EGL_DEFAULT_DISPLAY);
++    if (m_eglDisplay == EGL_NO_DISPLAY)
++    {
++      CEGLUtils::Log(LOGERROR, "failed to get EGL display");
++      return false;
++    }
+   }
+ 
+   return true;
+diff --git a/xbmc/windowing/gbm/CMakeLists.txt b/xbmc/windowing/gbm/CMakeLists.txt
+index 91085f8..d45f722 100644
+--- a/xbmc/windowing/gbm/CMakeLists.txt
++++ b/xbmc/windowing/gbm/CMakeLists.txt
+@@ -4,6 +4,7 @@ set(SOURCES OptionalsReg.cpp
+             WinSystemGbm.cpp
+             VideoSyncGbm.cpp
+             GBMUtils.cpp
++            RotationBlit.cpp
+             WinSystemGbmEGLContext.cpp
+             GBMDPMSSupport.cpp)
+ 
+@@ -11,9 +12,11 @@ set(HEADERS OptionalsReg.h
+             WinSystemGbm.h
+             VideoSyncGbm.h
+             GBMUtils.h
++            RotationBlit.h
+             WinSystemGbmEGLContext.h
+             GBMDPMSSupport.h)
+ 
++
+ if(TARGET OpenGL::GL)
+   list(APPEND SOURCES WinSystemGbmGLContext.cpp)
+   list(APPEND HEADERS WinSystemGbmGLContext.h)
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 72497a2..954410d 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -28,6 +28,8 @@
+ #include "utils/log.h"
+ #include "windowing/GraphicContext.h"
+ 
++#include <cstdio>
++#include <cstdlib>
+ #include <mutex>
+ #include <string.h>
+ 
+@@ -90,6 +92,27 @@ CWinSystemGbm::CWinSystemGbm() :
+   m_GBM(new CGBMUtils),
+   m_libinput(new CLibInputHandler)
+ {
++  // dArkOS3562: ask console_detect for the panel rotation, the same source the
++  // SDL rotation libraries and the emulators use. The GBM/EGL surface is
++  // created landscape and every frame is rotated through RGA into a portrait
++  // scanout buffer. KODI_VIDEO_ROTATION still overrides it for debugging.
++  int requested = 0;
++  if (const char* env = getenv("KODI_VIDEO_ROTATION"))
++  {
++    requested = atoi(env);
++  }
++  else if (FILE* pipe = popen("/usr/local/bin/console_detect -o", "r"))
++  {
++    char buf[16] = {};
++    if (fgets(buf, sizeof(buf), pipe))
++      requested = atoi(buf);
++    pclose(pipe);
++  }
++  m_rotation = (requested == 90 || requested == 180 || requested == 270) ? requested : 0;
++  if (m_rotation)
++    CLog::Log(LOGINFO, "CWinSystemGbm: display rotation {} degrees (KODI_VIDEO_ROTATION)",
++              m_rotation);
++
+   m_dpms = std::make_shared<CGBMDPMSSupport>();
+   m_libinput->Start();
+ }
+@@ -172,6 +195,7 @@ bool CWinSystemGbm::DestroyWindowSystem()
+ {
+   CLog::Log(LOGDEBUG, "CWinSystemGbm::{} - deinitialized DRM", __FUNCTION__);
+ 
++  m_rotBlit.Deinit();
+   m_libinput.reset();
+ 
+   return true;
+@@ -181,6 +205,17 @@ void CWinSystemGbm::UpdateResolutions()
+ {
+   RESOLUTION_INFO current = m_DRM->GetCurrentMode();
+ 
++  // dArkOS3562: with display rotation the GUI is rendered landscape
++  // (iWidth/iHeight swapped), while the DRM mode (iScreenWidth/iScreenHeight)
++  // stays the panel's native portrait mode.
++  auto applyRotation = [this](RESOLUTION_INFO& res)
++  {
++    if (m_rotation == 90 || m_rotation == 270)
++      std::swap(res.iWidth, res.iHeight);
++  };
++
++  applyRotation(current);
++
+   auto resolutions = m_DRM->GetModes();
+   if (resolutions.empty())
+   {
+@@ -200,6 +235,7 @@ void CWinSystemGbm::UpdateResolutions()
+ 
+     for (auto &res : resolutions)
+     {
++      applyRotation(res);
+       CServiceBroker::GetWinSystem()->GetGfxContext().ResetOverscan(res);
+       CDisplaySettings::GetInstance().AddResolutionInfo(res);
+ 
+@@ -290,7 +326,16 @@ void CWinSystemGbm::FlipPage(bool rendered, bool videoLayer, bool async)
+ 
+   if (rendered)
+   {
+-    bo = m_GBM->GetDevice().GetSurface().LockFrontBuffer().Get();
++    // dArkOS3562: with display rotation the EGL surface is landscape;
++    // rotate it through RGA into the portrait scanout buffer and flip that.
++    if (m_rotation)
++    {
++      bo = m_rotBlit.Rotate(m_GBM->GetDevice().GetSurface().LockFrontBuffer().Get(), m_rotation);
++    }
++    else
++    {
++      bo = m_GBM->GetDevice().GetSurface().LockFrontBuffer().Get();
++    }
+   }
+ 
+   m_DRM->FlipPage(bo, rendered, videoLayer, async);
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 9609675..ccaa63a 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -8,8 +8,11 @@
+ 
+ #pragma once
+ 
++#include "RotationBlit.h"
+ #include "VideoLayerBridge.h"
+ #include "drm/DRMUtils.h"
++
++#include "utils/log.h"
+ #include "threads/CriticalSection.h"
+ #include "threads/SystemClock.h"
+ #include "windowing/WinSystem.h"
+@@ -66,11 +69,20 @@ public:
+   CHDRCapabilities GetDisplayHDRCapabilities() const override;
+ 
+   std::shared_ptr<CVideoLayerBridge> GetVideoLayerBridge() const { return m_videoLayerBridge; }
++  // dArkOS3562: while display rotation is active the UI plane is rotated by
++  // RGA, a hardware video layer would bypass that, so never register one.
+   void RegisterVideoLayerBridge(std::shared_ptr<CVideoLayerBridge> bridge)
+   {
++    if (m_rotation)
++    {
++      CLog::Log(LOGINFO, "CWinSystemGbm: ignoring video layer bridge (rotation active)");
++      return;
++    }
+     m_videoLayerBridge = std::move(bridge);
+   };
+ 
++  int GetRotation() const { return m_rotation; }
++
+   CGBMUtils::CGBMDevice& GetGBMDevice() const { return m_GBM->GetDevice(); }
+   std::shared_ptr<CDRMUtils> GetDrm() const { return m_DRM; }
+ 
+@@ -89,6 +101,8 @@ protected:
+   std::vector<IDispResource*>  m_resources;
+ 
+   bool m_dispReset = false;
++  int m_rotation = 0;
++  CRotationBlit m_rotBlit;
+   XbmcThreads::EndTime<> m_dispResetTimer;
+   std::unique_ptr<CLibInputHandler> m_libinput;
+ 
+diff --git a/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp b/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
+index fac914d..d363ec4 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmEGLContext.cpp
+@@ -94,9 +94,14 @@ bool CWinSystemGbmEGLContext::CreateNewWindow(const std::string& name,
+ 
+   std::vector<uint64_t> modifiers;
+ 
+-  auto plane = m_DRM->GetGuiPlane();
+-  if (plane)
+-    modifiers = plane->GetModifiersForFormat(format);
++  // dArkOS3562: rotation blits the surface through RGA, which cannot read
++  // AFBC — force linear when display rotation is active.
++  if (!GetRotation())
++  {
++    auto plane = m_DRM->GetGuiPlane();
++    if (plane)
++      modifiers = plane->GetModifiersForFormat(format);
++  }
+ 
+   if (!m_GBM->GetDevice().CreateSurface(res.iWidth, res.iHeight, format, modifiers.data(),
+                                         modifiers.size()))
+diff --git a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+index ad80abf..2ab70b4 100644
+--- a/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbmGLESContext.cpp
+@@ -38,7 +38,7 @@ using namespace KODI::WINDOWING::GBM;
+ using namespace std::chrono_literals;
+ 
+ CWinSystemGbmGLESContext::CWinSystemGbmGLESContext()
+-: CWinSystemGbmEGLContext(EGL_PLATFORM_GBM_MESA, "EGL_MESA_platform_gbm")
++: CWinSystemGbmEGLContext(EGL_PLATFORM_GBM_KHR, "EGL_KHR_platform_gbm")
+ {}
+ 
+ void CWinSystemGbmGLESContext::Register()
+diff --git a/xbmc/windowing/gbm/drm/DRMUtils.cpp b/xbmc/windowing/gbm/drm/DRMUtils.cpp
+index 3dd4ee9..dd2e281 100644
+--- a/xbmc/windowing/gbm/drm/DRMUtils.cpp
++++ b/xbmc/windowing/gbm/drm/DRMUtils.cpp
+@@ -49,8 +49,19 @@ bool CDRMUtils::SetMode(const RESOLUTION_INFO& res)
+     return false;
+ 
+   m_mode = m_connector->GetModeForIndex(std::atoi(res.strId.c_str()));
+-  m_width = res.iWidth;
+-  m_height = res.iHeight;
++  // dArkOS3562: with 90/270 display rotation the GUI renders landscape
++  // (iWidth/iHeight swapped) but the scanned-out framebuffer is the rotated
++  // portrait buffer, so the plane SRC rect must use the screen dimensions.
++  if (res.iWidth == res.iScreenHeight && res.iHeight == res.iScreenWidth)
++  {
++    m_width = res.iScreenWidth;
++    m_height = res.iScreenHeight;
++  }
++  else
++  {
++    m_width = res.iWidth;
++    m_height = res.iHeight;
++  }
+ 
+   CLog::Log(LOGDEBUG, "CDRMUtils::{} - found crtc mode: {}x{}{} @ {} Hz", __FUNCTION__,
+             m_mode->hdisplay, m_mode->vdisplay, m_mode->flags & DRM_MODE_FLAG_INTERLACE ? "i" : "",

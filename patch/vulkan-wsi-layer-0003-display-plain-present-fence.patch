@@ -1,0 +1,19 @@
+Display backend: create the per-image present fence as a plain fence. This
+backend never exports it, and on libmali g29p1 a vkQueueSubmit that signals an
+exportable fence costs about 0.75 ms of CPU, against 0.02 ms for a plain one.
+
+diff --git a/wsi/display/swapchain.cpp b/wsi/display/swapchain.cpp
+index 12bd8d0..b281222 100644
+--- a/wsi/display/swapchain.cpp
++++ b/wsi/display/swapchain.cpp
+@@ -207,7 +207,9 @@ VkResult swapchain::init_image_factory(const VkSwapchainCreateInfoKHR &swapchain
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+ 
+-   m_image_factory.init(std::move(image_handle_creator), std::move(backing_memory_creator), true, true);
++   /* exportable_fence = false: this backend never exports the present fence, and on libmali
++    * (g29p1) a submit that signals an exportable fence costs ~0.75 ms of CPU (0.02 ms plain). */
++   m_image_factory.init(std::move(image_handle_creator), std::move(backing_memory_creator), false, true);
+    return VK_SUCCESS;
+ }
+ 

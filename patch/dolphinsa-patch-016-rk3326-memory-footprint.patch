@@ -1,0 +1,165 @@
+Cut the memory Dolphin holds on a 1 GiB RK3326 device by about 400 MiB:
+
+- JitArm64 wrote a BRK instruction to every word of its 256 MiB code space on start-up and on every
+  cache clear, which made all of it resident. Give the pages back with MADV_DONTNEED instead; they
+  read as zero, and 0x00000000 (UDF #0) traps as well. Same for the 16 MiB valid-block bit set.
+- The Mali driver backs Vulkan memory with physical pages as soon as it is allocated. Make the
+  stream buffers dedicated allocations (so that VMA doesn't create mostly empty 64/128 MiB blocks
+  for them) and shrink the index, uniform, texel and texture upload buffers.
+
+Measured in Mario Kart: Double Dash!!: resident size 746 -> 612 MiB, GPU memory 369 -> 182 MiB,
+222 MiB of zram swap -> none. The frame rate is unchanged.
+
+diff --git a/Source/Core/Common/Arm64Emitter.h b/Source/Core/Common/Arm64Emitter.h
+index c0cdcc9..2a3c697 100644
+--- a/Source/Core/Common/Arm64Emitter.h
++++ b/Source/Core/Common/Arm64Emitter.h
+@@ -3,6 +3,10 @@
+ 
+ #pragma once
+ 
++#ifdef __linux__
++#include <sys/mman.h>
++#endif
++
+ #include <array>
+ #include <bit>
+ #include <cstring>
+@@ -1489,10 +1493,28 @@ private:
+     // AArch64: 0xD4200000 = BRK 0
+     constexpr u32 brk_0 = 0xD4200000;
+ 
+-    for (size_t i = 0; i < region_size; i += sizeof(u32))
++    u8* poison_begin = region;
++    u8* poison_end = region + region_size;
++#ifdef __linux__
++    // Writing to the whole region would make all of it resident, and the code space of the
++    // PowerPC JIT alone is 256 MiB, of which a game uses a few percent. Give the whole pages back
++    // to the kernel instead: they read as zero afterwards, and 0x00000000 is UDF #0, which traps
++    // like BRK does. The region is a private anonymous mapping (see AllocateExecutableMemory).
++    constexpr uintptr_t page_mask = 4096 - 1;
++    u8* const pages_begin =
++        reinterpret_cast<u8*>((reinterpret_cast<uintptr_t>(region) + page_mask) & ~page_mask);
++    u8* const pages_end =
++        reinterpret_cast<u8*>(reinterpret_cast<uintptr_t>(region + region_size) & ~page_mask);
++    if (pages_begin < pages_end && madvise(pages_begin, pages_end - pages_begin, MADV_DONTNEED) == 0)
+     {
+-      std::memcpy(region + i, &brk_0, sizeof(u32));
++      for (u8* ptr = pages_end; ptr + sizeof(u32) <= poison_end; ptr += sizeof(u32))
++        std::memcpy(ptr, &brk_0, sizeof(u32));
++      poison_end = pages_begin;
+     }
++#endif
++
++    for (u8* ptr = poison_begin; ptr + sizeof(u32) <= poison_end; ptr += sizeof(u32))
++      std::memcpy(ptr, &brk_0, sizeof(u32));
+   }
+ };
+ }  // namespace Arm64Gen
+diff --git a/Source/Core/Core/PowerPC/JitCommon/JitCache.cpp b/Source/Core/Core/PowerPC/JitCommon/JitCache.cpp
+index 4eecedc..51d38a1 100644
+--- a/Source/Core/Core/PowerPC/JitCommon/JitCache.cpp
++++ b/Source/Core/Core/PowerPC/JitCommon/JitCache.cpp
+@@ -3,6 +3,10 @@
+ 
+ #include "Core/PowerPC/JitCommon/JitCache.h"
+ 
++#ifdef __linux__
++#include <sys/mman.h>
++#endif
++
+ #include <algorithm>
+ #include <array>
+ #include <cstring>
+@@ -46,6 +50,26 @@ void JitBlock::ProfileData::EndProfiling(ProfileData* data, u32 downcount_amount
+   data->time_spent += Clock::now() - data->time_start;
+ }
+ 
++void ValidBlockBitSet::ClearAll()
++{
++  u8* begin = reinterpret_cast<u8*>(m_valid_block.get());
++  u8* end = begin + sizeof(u32) * VALID_BLOCK_ALLOC_ELEMENTS;
++#ifdef __linux__
++  // The bit set is 16 MiB and only the parts covering emulated code are ever touched. Let the
++  // kernel hand out fresh zero pages for the page-aligned middle instead of writing to all of it.
++  constexpr uintptr_t page_mask = 4096 - 1;
++  u8* const pages_begin =
++      reinterpret_cast<u8*>((reinterpret_cast<uintptr_t>(begin) + page_mask) & ~page_mask);
++  u8* const pages_end = reinterpret_cast<u8*>(reinterpret_cast<uintptr_t>(end) & ~page_mask);
++  if (pages_begin < pages_end && madvise(pages_begin, pages_end - pages_begin, MADV_DONTNEED) == 0)
++  {
++    std::memset(pages_end, 0, end - pages_end);
++    end = pages_begin;
++  }
++#endif
++  std::memset(begin, 0, end - begin);
++}
++
+ JitBaseBlockCache::JitBaseBlockCache(JitBase& jit) : m_jit{jit}
+ {
+ }
+diff --git a/Source/Core/Core/PowerPC/JitCommon/JitCache.h b/Source/Core/Core/PowerPC/JitCommon/JitCache.h
+index 8860a42..2e6ac5a 100644
+--- a/Source/Core/Core/PowerPC/JitCommon/JitCache.h
++++ b/Source/Core/Core/PowerPC/JitCommon/JitCache.h
+@@ -138,7 +138,7 @@ public:
+ 
+   void Set(u32 bit) { m_valid_block[bit / 32] |= 1u << (bit % 32); }
+   void Clear(u32 bit) { m_valid_block[bit / 32] &= ~(1u << (bit % 32)); }
+-  void ClearAll() { memset(m_valid_block.get(), 0, sizeof(u32) * VALID_BLOCK_ALLOC_ELEMENTS); }
++  void ClearAll();
+   bool Test(u32 bit) const { return (m_valid_block[bit / 32] & (1u << (bit % 32))) != 0; }
+ };
+ 
+diff --git a/Source/Core/VideoBackends/Vulkan/Constants.h b/Source/Core/VideoBackends/Vulkan/Constants.h
+index afb70e0..189dc79 100644
+--- a/Source/Core/VideoBackends/Vulkan/Constants.h
++++ b/Source/Core/VideoBackends/Vulkan/Constants.h
+@@ -85,7 +85,7 @@ constexpr u32 NUM_UTILITY_PIXEL_SAMPLERS = 8;
+ constexpr u32 NUM_COMPUTE_TEXEL_BUFFERS = 2;
+ 
+ // Textures that don't fit into this buffer will be uploaded with a separate buffer (see below).
+-constexpr u32 TEXTURE_UPLOAD_BUFFER_SIZE = 32 * 1024 * 1024;
++constexpr u32 TEXTURE_UPLOAD_BUFFER_SIZE = 16 * 1024 * 1024;
+ 
+ // Textures greater than 1024*1024 will be put in staging textures that are released after
+ // execution instead. A 2048x2048 texture is 16MB, and we'd only fit four of these in our
+diff --git a/Source/Core/VideoBackends/Vulkan/VKStreamBuffer.cpp b/Source/Core/VideoBackends/Vulkan/VKStreamBuffer.cpp
+index 69ce9d6..d3161bb 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKStreamBuffer.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKStreamBuffer.cpp
+@@ -47,9 +47,12 @@ bool StreamBuffer::AllocateBuffer()
+   };
+ 
+   VmaAllocationCreateInfo alloc_create_info = {};
++  // A dedicated allocation, so that these large buffers don't make the allocator create blocks
++  // of an eighth of the memory heap (128 MiB on a 1 GiB device) that then stay mostly empty.
+   alloc_create_info.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                             VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT |
+-                            VMA_ALLOCATION_CREATE_MAPPED_BIT;
++                            VMA_ALLOCATION_CREATE_MAPPED_BIT |
++                            VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+   alloc_create_info.usage =
+       VMA_MEMORY_USAGE_AUTO_PREFER_HOST;  // Host visible VRAM is slower in practice
+   alloc_create_info.pool = VK_NULL_HANDLE;
+diff --git a/Source/Core/VideoCommon/VertexManagerBase.h b/Source/Core/VideoCommon/VertexManagerBase.h
+index 8397efe..2177886 100644
+--- a/Source/Core/VideoCommon/VertexManagerBase.h
++++ b/Source/Core/VideoCommon/VertexManagerBase.h
+@@ -95,9 +95,13 @@ public:
+   // Streaming buffer sizes.
+   // Texel buffer will fit the maximum size of an encoded GX texture. 1024x1024, RGBA8 = 4MB.
+   static constexpr u32 VERTEX_STREAM_BUFFER_SIZE = 48 * 1024 * 1024;
+-  static constexpr u32 INDEX_STREAM_BUFFER_SIZE = 8 * 1024 * 1024;
+-  static constexpr u32 UNIFORM_STREAM_BUFFER_SIZE = 64 * 1024 * 1024;
+-  static constexpr u32 TEXEL_STREAM_BUFFER_SIZE = 16 * 1024 * 1024;
++  // The Mali driver backs every byte of these with physical memory as soon as they are created,
++  // and the RK3326 devices have 1 GiB for everything, so they are smaller than upstream's (8, 64
++  // and 16 MiB). The vertex buffer has to stay at three times MAXVBUFFERSIZE so that it can wrap
++  // around without waiting for the GPU.
++  static constexpr u32 INDEX_STREAM_BUFFER_SIZE = 4 * 1024 * 1024;
++  static constexpr u32 UNIFORM_STREAM_BUFFER_SIZE = 16 * 1024 * 1024;
++  static constexpr u32 TEXEL_STREAM_BUFFER_SIZE = 8 * 1024 * 1024;
+ 
+   VertexManagerBase();
+   virtual ~VertexManagerBase();

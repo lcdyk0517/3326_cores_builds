@@ -1,0 +1,248 @@
+diff --git a/libretro/arq_psx_libretro.info b/libretro/arq_psx_libretro.info
+index ee157cd..76304c8 100644
+--- a/libretro/arq_psx_libretro.info
++++ b/libretro/arq_psx_libretro.info
+@@ -1,6 +1,6 @@
+ display_name = "Sony - PlayStation (arqPSX)"
+ authors = "Magnominus"
+-supported_extensions = "cue|chd|ccd|pbp|ecm|mds|m3u|exe"
++supported_extensions = "cue|chd|ccd|iso|img|pbp|ecm|mds|m3u|exe"
+ corename = "arqPSX"
+ manufacturer = "Sony"
+ categories = "Emulator"
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+index ebd7136..3602835 100644
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -89,13 +89,13 @@ void retro_get_system_info(struct retro_system_info* info) {
+ 	// The archives build takes .zip and .7z unopened, so a zipped .cue keeps its .bin (RetroArch
+ 	// would unpack the .cue alone); achievements can't identify a disc in one
+ 	info->library_name = "arqPSX Archives";
+-	info->valid_extensions = "zip|7z|cue|chd|ccd|iso|pbp|ecm|mds|m3u|exe";
++	info->valid_extensions = "zip|7z|cue|chd|ccd|iso|img|pbp|ecm|mds|m3u|exe";
+ 	info->block_extract = true;
+ #else
+ 	// RetroArch unpacks archives itself, so achievements identify the disc inside (one file: a .chd
+ 	// or .pbp)
+ 	info->library_name = "arqPSX";
+-	info->valid_extensions = "cue|chd|ccd|iso|pbp|ecm|mds|m3u|exe";
++	info->valid_extensions = "cue|chd|ccd|iso|img|pbp|ecm|mds|m3u|exe";
+ 	info->block_extract = false;
+ #endif
+ }
+@@ -424,6 +424,162 @@ static struct retro_core_option_v2_category categories[] = {
+ 
+ static struct retro_core_options_v2 options = { categories, optionDefinitions };
+ 
++// The options in Chinese: the frontend takes them as its menu's language when its User Language is
++// Chinese, and the English ones above otherwise.
++static const struct {
++	const char* key;
++	const char* label;
++	const char* info;
++} zhCategories[] = {
++	{ "system", "系统", "精度、区域与 BIOS、CPU 及主机内存。" },
++	{ "system_performance", "系统：性能", "跳帧、渲染器线程，以及延后一帧的画面。" },
++	{ "video", "画面", "渲染器、分辨率，以及画面的形状、边缘与颜色。" },
++	{ "video_enhancements", "画面：增强", "过滤、抖动与抗锯齿（OpenGL 与 Vulkan）。" },
++	{ "video_pgxp", "画面：PGXP", "精确 3D（OpenGL 与 Vulkan）。" },
++	{ "video_textures", "画面：纹理", "替换与导出（OpenGL 与 Vulkan）。" },
++	{ "audio", "音频", "光盘自带的音乐与语音。" },
++	{ "input", "操作", "四分插、DualShock、震动与摇杆。" },
++	{ "input_guns", "操作：光枪与鼠标", "GunCon 与 Justifier。插上时显示。" },
++	{ "media", "媒体与存档", "光盘速度、压缩包与预载，以及游戏看到哪张记忆卡。" },
++	{ NULL, NULL, NULL },
++};
++
++static const struct {
++	const char* key;
++	const char* label;
++	const char* info;
++} zhOptions[] = {
++	{ "arq_psx_mode", "精度",
++	  "精确最贴近地模拟 CPU、GPU 与 DMA 的时序。均衡与快速时序较粗，以提速。下次启动游戏时生效。" },
++	{ "arq_psx_region", "区域", "自动取自光盘。下次启动游戏时生效。" },
++	{ "arq_psx_ntsc", "强制 60 Hz（NTSC）",
++	  "PAL 游戏以 NTSC 时序运行。多数会变快，如同在 NTSC 主机上。下次启动游戏时生效。" },
++	{ "arq_psx_bios", "BIOS",
++	  "系统文件夹中的 BIOS 文件。自动：按游戏区域选择，没有则用 arqPSX 自带的开放 BIOS。更改会立即重启正在运行的游戏。" },
++	{ "arq_psx_fast_boot", "快速启动", "跳过 BIOS 开场。" },
++	{ "arq_psx_cpu", "CPU 模拟", "重编译器快得多；解释器用于排查问题。下次启动游戏时生效。" },
++	{ "arq_psx_clock", "CPU 时钟", "CPU 相对实机的速度。高于 100% 可缓解掉速的游戏；部分游戏会出错。" },
++	{ "arq_psx_ram", "主机内存", "8 MB 如同开发机，用于自制程序与调试版本。下次启动游戏时生效。" },
++	{ "arq_psx_frame_skip", "跳帧",
++	  "跳过绘制帧以保持速度：自动在声音即将不足时跳帧，或每绘制一帧后跳过设定帧数。仅快速与均衡模式，联机时不可用。" },
++	{ "arq_psx_draw_threads", "软件渲染器线程",
++	  "2 在另一个核心上绘制，绘制量大的游戏更快；自动只在绘制拖慢游戏时这样做。仅快速与均衡模式、1x。" },
++	{ "arq_psx_gl_thread", "OpenGL 渲染器线程",
++	  "OpenGL。开启：渲染器在模拟之外的线程与 GL 上下文中绘制，其 EGL 允许时共享前端的上下文（仅用 GPU 绘制需要它）。关闭：在前端自己的上下文、模拟线程上绘制，用于共享上下文有问题的前端。" },
++	{ "arq_psx_late_picture", "画面延后一帧",
++	  "软件渲染器：每幅画面延后一帧显示，在下一帧运行时绘制，多一帧输入延迟。放大：绘制时间几乎翻倍。始终：1x 时也如此，模拟在每帧末尾不等待绘制。隔行画面与快进不受延迟。" },
++	{ "arq_psx_renderer", "渲染器",
++	  "软件与实机一致。OpenGL 与 Vulkan 用 GPU 绘制，可提高分辨率并启用增强。下次启动游戏时生效。" },
++	{ "arq_psx_resolution", "内部分辨率",
++	  "高于 8x 需要大显存。软件渲染器最高 4x，使用除一个之外的所有核心，下次启动游戏时生效。" },
++	{ "arq_psx_shader_accuracy", "着色器精度",
++	  "OpenGL 与 Vulkan。快速：颜色与纹理按 GPU 插值，对弱 GPU 轻得多；少数边缘像素与实机不同。" },
++	{ "arq_psx_gpu_only", "仅用 GPU 绘制",
++	  "OpenGL 与 Vulkan。开启：省略 CPU 绘制，OpenGL 下快得多，掌机更凉；游戏读取的显存由 GPU 回读（带增强的颜色），存档、倒带或快进时全部回读，每帧都回读则很慢。自动：回读每帧超过 1 ms 前开启，之后对该游戏关闭。关闭：CPU 也绘制每帧，为读取显存的游戏保留实机般的显存内容。" },
++	{ "arq_psx_aspect", "宽高比", "方形像素按 1:1 显示每个像素。" },
++	{ "arq_psx_widescreen", "宽屏补丁", "3D 场景画得更宽。2D 部分会被拉伸。" },
++	{ "arq_psx_movie_4_3", "影片保持 4:3", "开启宽屏补丁时，24 位影片仍按 4:3 显示。" },
++	{ "arq_psx_rotation", "屏幕旋转", "用于竖屏游戏。" },
++	{ "arq_psx_crop", "裁边", "过扫描切除电视隐藏的边缘；按画面切除到游戏显示的区域。" },
++	{ "arq_psx_crop_top", "裁上边（行）", NULL },
++	{ "arq_psx_crop_bottom", "裁下边（行）", NULL },
++	{ "arq_psx_crop_left", "裁左边（像素）", NULL },
++	{ "arq_psx_crop_right", "裁右边（像素）", NULL },
++	{ "arq_psx_colors", "软件画面色深", "24 位让影片显示全彩；16 位减少前端复制量。下次启动游戏时生效。" },
++	{ "arq_psx_chroma", "影片色度平滑", "平滑 24 位影片中的色块。软件渲染需把软件画面色深设为 24 位。" },
++	{ "arq_psx_progressive", "逐行 480i",
++	  "隔行游戏以全高画面显示。精确模式保留主机的场渲染。下次启动游戏时生效。" },
++	{ "arq_psx_filter", "纹理过滤", "JINC2 更平滑；xBR 保持边缘锐利。" },
++	{ "arq_psx_dither", "抖动", "缩放在高分辨率下更精细。" },
++	{ "arq_psx_true_color", "真彩色", "全彩平滑着色，无抖动。" },
++	{ "arq_psx_msaa", "多重采样抗锯齿", "平滑多边形边缘。" },
++	{ "arq_psx_downsample", "超采样", "按内部分辨率绘制再缩放到实机分辨率显示，边缘平滑。" },
++	{ "arq_psx_pgxp", "PGXP",
++	  "精确 3D：多边形不抖动。内存 + CPU 会跟踪更多游戏自身的运算；更慢但更稳定。" },
++	{ "arq_psx_pgxp_perspective", "透视校正纹理", "纹理不扭曲。" },
++	{ "arq_psx_pgxp_cache", "顶点缓存", "找到更多顶点；可能错放部分顶点。" },
++	{ "arq_psx_pgxp_depth", "深度缓冲", "减少绘制顺序错误的多边形。对部分游戏有帮助；其他游戏会丢失部分画面。" },
++	{ "arq_psx_pgxp_culling", "剔除", "减少缺失的小三角形。" },
++	{ "arq_psx_texture_replace", "纹理替换", "使用 system/arq_psx/textures/<game> 中的 PNG。" },
++	{ "arq_psx_texture_preload", "预载替换", "游戏启动时全部载入：首次使用时不停顿，占用更多内存。" },
++	{ "arq_psx_texture_dump", "导出纹理", "导出到 system/arq_psx/texture-dump/<game>，用于制作替换。" },
++	{ "arq_psx_cd_audio", "CD 音频", "光盘的音乐与语音。" },
++	{ "arq_psx_multitap", "四分插", "玩家 1-4 在端口 1，其余在端口 2。下次启动游戏时生效。" },
++	{ "arq_psx_analog_start", "DualShock 以模拟模式启动",
++	  "关闭时以数字模式启动以兼容旧游戏。下次启动游戏时生效。" },
++	{ "arq_psx_analog_combo", "模拟键组合（L3+R3）",
++	  "同时按 L3 与 R3 切换 DualShock 模式。可选择即时按下、按住一秒或禁用快捷键。再次切换前先松开。" },
++	{ "arq_psx_rumble_bias", "震动偏置", "大马达最弱的强度。" },
++	{ "arq_psx_deadzone", "摇杆死区", "DualShock 与 Dual Analog 摇杆、NeGcon 扭转与 Jogcon 方向盘。" },
++	{ "arq_psx_sensitivity", "摇杆灵敏度", NULL },
++	{ "arq_psx_analog_dpad", "左摇杆当作十字键", "数字手柄，或处于数字模式的 DualShock。" },
++	{ "arq_psx_control_swap", "控制切换", "十字键 / 左摇杆：十字键把左摇杆推到底，左摇杆按下十字键。" },
++	{ "arq_psx_swap_hotkeys", "控制切换快捷键",
++	  "玩家 1 按住 Start 或 Select 加十字键或 L3 切换控制切换。单独短按 Start 仍为 Start。" },
++	{ "arq_psx_stick_calibration", "摇杆校准",
++	  "学习每个手柄摇杆绕一圈实际能达到的幅度并均整为完整圆形。缓慢沿每个摇杆边缘绕一圈。" },
++	{ "arq_psx_stick_calibration_reset", "重置摇杆校准",
++	  "清除摇杆校准学到的内容，用于更换手柄，并恢复为关闭。" },
++	{ "arq_psx_crosshair", "光枪准星", NULL },
++	{ "arq_psx_guncon_scale", "光枪 X 校准", "横向拉伸瞄准，用于偏向一侧的光枪。" },
++	{ "arq_psx_guncon_scale_y", "光枪 Y 校准", "纵向拉伸瞄准。" },
++	{ "arq_psx_cd_read", "CD 读取速度", "更快载入数据。音频与原始扇区流保持正常时序。下次启动游戏时生效。" },
++	{ "arq_psx_cd_seek", "CD 寻道速度", "更快的文件间寻道。即时：消除光驱寻道延迟。下次启动游戏时生效。" },
++#ifdef ARQ_PSX_ARCHIVES
++	{ "arq_psx_archives", "压缩包",
++	  "读取 .zip 或 .7z 中光盘的方式。就地：按原样从压缩包读取（.7z 或其中的 CHD 会进入内存）。内存：空间不足时拒绝该光盘；压缩内存约少用四分之一。CHD 会原样进入内存。" },
++#endif
++	{ "arq_psx_cd_preload", "预载光盘到内存", "先把整个光盘镜像读入内存，适合慢速存储卡与光驱。下次启动游戏时生效。" },
++	{ "arq_psx_card1", "记忆卡 1",
++	  "随游戏：前端为该游戏保存的存档文件。共享：所有游戏共用一张卡。下次启动游戏时生效。" },
++	{ "arq_psx_card2", "记忆卡 2",
++	  "随游戏：存档文件夹中该游戏的记忆卡文件。共享：所有游戏共用一张卡。下次启动游戏时生效。" },
++	{ NULL, NULL, NULL },
++};
++
++// The Chinese copies, remade whenever the frontend is given the options: the frontend takes either
++// these or the English ones, by its User Language.
++static struct retro_core_option_v2_category zhCategoryDefs[sizeof(categories) / sizeof(categories[0])];
++static struct retro_core_option_v2_definition zhDefinitionDefs[sizeof(optionDefinitions) / sizeof(optionDefinitions[0])];
++static struct retro_core_options_v2 zhOptionsV2 = { zhCategoryDefs, zhDefinitionDefs };
++static struct retro_core_options_v2_intl optionsIntl = { &options, NULL };
++
++static void translateOptions(retro_environment_t cb)
++{
++	memcpy(zhCategoryDefs, categories, sizeof(zhCategoryDefs));
++	memcpy(zhDefinitionDefs, optionDefinitions, sizeof(zhDefinitionDefs));
++	for (size_t i = 0; zhCategories[i].key; ++i) {
++		for (size_t j = 0; zhCategoryDefs[j].key; ++j) {
++			if (!strcmp(zhCategories[i].key, zhCategoryDefs[j].key)) {
++				zhCategoryDefs[j].desc = zhCategories[i].label;
++				zhCategoryDefs[j].info = zhCategories[i].info;
++				break;
++			}
++		}
++	}
++	for (size_t i = 0; zhOptions[i].key; ++i) {
++		for (size_t j = 0; zhDefinitionDefs[j].key; ++j) {
++			if (!strcmp(zhOptions[i].key, zhDefinitionDefs[j].key)) {
++				zhDefinitionDefs[j].desc = zhOptions[i].label;
++				zhDefinitionDefs[j].info = zhOptions[i].info;
++				break;
++			}
++		}
++	}
++	unsigned language = 0;
++	optionsIntl.local = cb(RETRO_ENVIRONMENT_GET_LANGUAGE, &language) &&
++		(language == RETRO_LANGUAGE_CHINESE_SIMPLIFIED || language == RETRO_LANGUAGE_CHINESE_TRADITIONAL) ? &zhOptionsV2 : NULL;
++}
++
++// Gives the frontend the options, English or with the Chinese beside them.
++static void optionsGiveLocal(retro_environment_t cb)
++{
++	translateOptions(cb);
++	if (optionsGive(cb, &options) && optionsIntl.local) {
++		cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL, &optionsIntl);
++	}
++}
++
+ static bool optionSet(const char* key, const char* value) {
+ 	const char* v = optionValue(environ_cb, key);
+ 	return v && !strcmp(v, value);
+@@ -504,7 +660,7 @@ void retro_set_environment(retro_environment_t cb) {
+ 		{ pads, 11 }, { pads, 11 }, { pads, 11 }, { pads, 11 }, { pads, 11 }, { pads, 11 }, { pads, 11 }, { pads, 11 }, { NULL, 0 },
+ 	};
+ 	cb(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, (void*) ports);
+-	optionsGive(cb, &options);
++	optionsGiveLocal(cb);
+ 	static struct retro_core_options_update_display_callback update = { showOptions };
+ 	cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_UPDATE_DISPLAY_CALLBACK, &update);
+ }
+--- a/arqulators/disc/disc.c
++++ b/arqulators/disc/disc.c
+@@ -822,6 +822,33 @@
+ 	return openCueText(text, path);
+ }
+ 
++// A standalone .img: detect a raw 2352-byte-sector image (Mode 1/2 from its
++// sync/mode header), otherwise a 2048-byte .iso-style image.
++static struct Disc* openImg(const char* path) {
++	FILE* f = discFopen(path, "rb");
++	if (!f) return NULL;
++	unsigned char h[16] = { 0 };
++	const size_t got = fread(h, 1, sizeof h, f);
++	fseek(f, 0, SEEK_END);
++	const long n = ftell(f);
++	fclose(f);
++	const int rawSync = got == 16 && h[0] == 0 && h[1] == 0xff && h[10] == 0xff &&
++	                    h[11] == 0x00 && h[12] == 0x00 && (h[15] == 1 || h[15] == 2);
++	char* text = malloc(strlen(path) + 96);
++	if (!text) return NULL;
++	if (rawSync && n > 0 && n % 2352 == 0) {
++		sprintf(text, "FILE \"%s\" BINARY\nTRACK 01 %s\nINDEX 01 00:00:00\n",
++		        fileName(path), h[15] == 1 ? "MODE1/2352" : "MODE2/2352");
++		return openCueText(text, path);
++	}
++	if (n > 0 && n % 2048 == 0) {
++		sprintf(text, "FILE \"%s\" BINARY\nTRACK 01 MODE1/2048\nINDEX 01 00:00:00\n", fileName(path));
++		return openCueText(text, path);
++	}
++	free(text);
++	return NULL;
++}
++
+ static bool textLine(const char** at, char* line, size_t size) {
+ 	const char* s = *at;
+ 	if (!*s) return false;
+@@ -1465,6 +1492,7 @@
+ 	if (hasExtension(path, ".chd")) return openChd(path);
+ 	if (hasExtension(path, ".cue")) return openCue(path);
+ 	if (hasExtension(path, ".iso")) return openIso(path);
++	if (hasExtension(path, ".img")) return openImg(path);
+ 	if (hasExtension(path, ".ccd")) {
+ 		struct Disc* d = openCcd(path);
+ 		return d ? d : openCcdSheet(path);

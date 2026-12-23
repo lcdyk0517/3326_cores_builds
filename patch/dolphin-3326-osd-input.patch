@@ -1,0 +1,53 @@
+--- a/Source/Core/DolphinNoGUI/OsdMenu.cpp
++++ b/Source/Core/DolphinNoGUI/OsdMenu.cpp
+@@ -58,6 +58,15 @@
+ bool s_tried_open = false;
+ bool s_key[KEY_MAX + 1] = {};
+ 
++// dArkOS: the hotkey is FN (BTN_MODE) on RK3562, Select (BTN_TRIGGER_HAPPY1,
++// 704) or FN (BTN_TRIGGER_HAPPY5, 708) on the RK3326 R46H, and BTN_SELECT on
++// pads that expose it.
++static bool HotkeyHeld()
++{
++  return s_key[BTN_MODE] || s_key[BTN_SELECT] ||
++         s_key[BTN_TRIGGER_HAPPY1] || s_key[BTN_TRIGGER_HAPPY5];
++}
++
+ constexpr int kUp = BTN_DPAD_UP;
+ constexpr int kDown = BTN_DPAD_DOWN;
+ constexpr int kConfirm = BTN_SOUTH;  // 物理 B（本机实测）
+@@ -114,8 +123,23 @@
+       continue;
+ 
+     char name[256] = {};
+-    if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0 &&
+-        std::strstr(name, "joystick") != nullptr)
++    bool take = false;
++    if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0)
++    {
++      take = std::strstr(name, "joystick") || std::strstr(name, "Joystick") ||
++             std::strstr(name, "Gamepad") || std::strstr(name, "gamepad") ||
++             std::strstr(name, "retrogame");
++    }
++    if (!take)
++    {
++      unsigned char keybit[(KEY_MAX + 8) / 8] = {};
++      if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keybit)), keybit) >= 0)
++      {
++        const auto bit = [&](int c) { return (keybit[c / 8] >> (c % 8)) & 1; };
++        take = bit(BTN_SOUTH) && bit(BTN_EAST) && bit(BTN_DPAD_UP);
++      }
++    }
++    if (take)
+     {
+       s_fd = fd;
+       found = true;
+@@ -423,7 +447,7 @@
+ void OnPress(int code)
+ {
+   // dArkOS: Hotkey + X opens/closes the menu (matches the ES hotkey scheme).
+-  if (code == BTN_WEST && s_key[BTN_MODE])
++  if ((code == BTN_WEST || code == BTN_NORTH) && HotkeyHeld())
+   {
+     s_open = !s_open;
+     SetRemoteSuspended(s_open);

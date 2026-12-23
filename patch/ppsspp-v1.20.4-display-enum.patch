@@ -1,0 +1,167 @@
+diff --git a/Common/GPU/Vulkan/VulkanContext.cpp b/Common/GPU/Vulkan/VulkanContext.cpp
+index 9b384731eb..a25e302890 100644
+--- a/Common/GPU/Vulkan/VulkanContext.cpp
++++ b/Common/GPU/Vulkan/VulkanContext.cpp
+@@ -1088,49 +1088,71 @@ VkResult VulkanContext::ReinitSurface() {
+ 		plane_props = new VkDisplayPlanePropertiesKHR[plane_count];
+ 		vkGetPhysicalDeviceDisplayPlanePropertiesKHR(phys_device, &plane_count, plane_props);
+ 
+-		// Get the Vulkan display we are going to use.	
+-		VkDisplayKHR myDisplay = display_props[display_index].display;
+-
+-		// Get the list of display modes of the display
+-		uint32_t mode_count = 0;
+-		vkGetDisplayModePropertiesKHR(phys_device, myDisplay, &mode_count, NULL);
+-		if (mode_count == 0) {
+-			_assert_msg_(false, "DISPLAY Vulkan couldn't find any video modes on the display");
+-			return VK_ERROR_INITIALIZATION_FAILED;
++	// Get the Vulkan display we are going to use. The driver may expose
++	// several displays and only some of them carry video modes (e.g. a
++	// disconnected head placed first in the list), so walk the whole list,
++	// log what each reports, and take the first one that has modes.
++	VkDisplayKHR myDisplay = VK_NULL_HANDLE;
++
++	uint32_t mode_count = 0;
++	for (int d = 0; d < (int)display_count; d++) {
++		VkDisplayKHR candidate = display_props[d].display;
++		const char *dname = display_props[d].displayName;
++		mode_count = 0;
++		vkGetDisplayModePropertiesKHR(phys_device, candidate, &mode_count, NULL);
++		INFO_LOG(Log::G3D, "DISPLAY Vulkan: display %d ('%s') exposes %u video mode(s)", d, dname ? dname : "", mode_count);
++		if (mode_count > 0) {
++			myDisplay = candidate;
++			break;
+ 		}
+-		mode_props = new VkDisplayModePropertiesKHR[mode_count];
+-		vkGetDisplayModePropertiesKHR(phys_device, myDisplay, &mode_count, mode_props);
+-
+-		// See if there's an appropiate mode available on the display 
+-		display_mode = VK_NULL_HANDLE;
+-		for (i = 0; i < mode_count; ++i)
+-		{
+-			const VkDisplayModePropertiesKHR* mode = &mode_props[i];
++	}
+ 
+-			if (mode->parameters.visibleRegion.width == g_display.pixel_xres &&
+-			    mode->parameters.visibleRegion.height == g_display.pixel_yres)
+-			{
+-				display_mode = mode->displayMode;
+-				mode_found = true;
+-				break;
+-			}
+-		}
++	if (myDisplay == VK_NULL_HANDLE) {
++		_assert_msg_(false, "DISPLAY Vulkan couldn't find any video modes on any of the %u displays", display_count);
++		return VK_ERROR_INITIALIZATION_FAILED;
++	}
++	mode_props = new VkDisplayModePropertiesKHR[mode_count];
++	vkGetDisplayModePropertiesKHR(phys_device, myDisplay, &mode_count, mode_props);
+ 
+-		// Free the mode list now.
+-		delete [] mode_props;
++	// See if there's an appropiate mode available on the display
++	display_mode = VK_NULL_HANDLE;
++	for (i = 0; i < mode_count; ++i)
++	{
++		const VkDisplayModePropertiesKHR* mode = &mode_props[i];
+ 
+-		// If there are no useable modes found on the display, error out
+-		if (display_mode == VK_NULL_HANDLE)
++		if (mode->parameters.visibleRegion.width == g_display.pixel_xres &&
++		    mode->parameters.visibleRegion.height == g_display.pixel_yres)
+ 		{
+-			_assert_msg_(false, "DISPLAY Vulkan couldn't find any video modes on the display");
+-			return VK_ERROR_INITIALIZATION_FAILED;
++			display_mode = mode->displayMode;
++			mode_found = true;
++			break;
+ 		}
++	}
++
++	// Free the mode list now.
++	delete [] mode_props;
++
++	// No mode matches the frame size: fall back to the first mode and let
++	// presentation scale - a blank screen helps nobody.
++	if (display_mode == VK_NULL_HANDLE && mode_count > 0) {
++		display_mode = mode_props[0].displayMode;
++		mode_found = true;
++		WARN_LOG(Log::G3D, "DISPLAY Vulkan: no mode matches %dx%d, using the first of %u", g_display.pixel_xres, g_display.pixel_yres, mode_count);
++	}
++
++	// If there are no useable modes found on the display, error out
++	if (display_mode == VK_NULL_HANDLE)
++	{
++		_assert_msg_(false, "DISPLAY Vulkan couldn't find any video modes on the display");
++		return VK_ERROR_INITIALIZATION_FAILED;
++	}
+ 
+ 		/* Iterate on the list of planes of the physical device
+ 		   to find a plane that matches these criteria:
+ 		   -It must be compatible with the chosen display + mode.
+ 		   -It isn't currently bound to another display.
+ 		   -It supports per-pixel alpha, if possible. */
++		INFO_LOG(Log::G3D, "DISPLAY Vulkan: scanning %u display planes", plane_count);
+ 		for (i = 0; i < plane_count; i++) {
+ 			uint32_t supported_displays_count = 0;
+ 			VkDisplayKHR* supported_displays;
+@@ -1140,6 +1162,7 @@ VkResult VulkanContext::ReinitSurface() {
+ 			vkGetDisplayPlaneSupportedDisplaysKHR(phys_device, i, &supported_displays_count, NULL);
+ 			if (supported_displays_count == 0) {
+ 				/* This plane doesn't support any displays. Continue to the next plane. */
++				INFO_LOG(Log::G3D, "DISPLAY Vulkan: plane %d supports no displays", i);
+ 				continue;
+ 			}
+ 
+@@ -1151,7 +1174,7 @@ VkResult VulkanContext::ReinitSurface() {
+ 			/* The plane must be bound to the chosen display, or not in use.
+ 			   If none of these is true, iterate to another plane. */
+ 			if ( !( (plane_props[i].currentDisplay == myDisplay) ||
+-			        (plane_props[i].currentDisplay == VK_NULL_HANDLE))) 
++			        (plane_props[i].currentDisplay == VK_NULL_HANDLE)))
+ 				continue;
+ 
+ 			/* Iterate the list of displays supported by this plane
+@@ -1168,16 +1191,20 @@ VkResult VulkanContext::ReinitSurface() {
+ 			delete [] supported_displays;
+ 
+ 			/* If the display is not supported by this plane, iterate to the next plane. */
+-			if (!plane_supports_display)
++			if (!plane_supports_display) {
++				INFO_LOG(Log::G3D, "DISPLAY Vulkan: plane %d does not support the chosen display", i);
+ 				continue;
++			}
+ 
+ 			/* Want a plane that supports the alpha mode we have chosen. */
+ 			vkGetDisplayPlaneCapabilitiesKHR(phys_device, display_mode, i, &plane_caps);
+ 			if (plane_caps.supportedAlpha & alpha_mode) {
+ 				/* Yep, this plane is alright. */
++				INFO_LOG(Log::G3D, "DISPLAY Vulkan: using plane %d", i);
+ 				plane = i;
+ 				break;
+ 			}
++			INFO_LOG(Log::G3D, "DISPLAY Vulkan: plane %d lacks the requested alpha mode", i);
+ 		}
+ 
+ 		/* If we couldn't find an appropiate plane, error out. */
+@@ -1185,8 +1212,10 @@ VkResult VulkanContext::ReinitSurface() {
+ 			_assert_msg_(false, "DISPLAY Vulkan couldn't find an appropiate plane");
+ 			return VK_ERROR_INITIALIZATION_FAILED;
+ 		}
+-	
+-		// Finally, create the vulkan surface.
++
++		// Finally, create the vulkan surface. This performs the display
++		// mode switch on the driver side.
++		INFO_LOG(Log::G3D, "DISPLAY Vulkan: creating display plane surface (modeset)");
+ 		image_size.width = g_display.pixel_xres;
+ 		image_size.height = g_display.pixel_yres;
+ 
+@@ -1203,6 +1232,7 @@ VkResult VulkanContext::ReinitSurface() {
+ #endif
+ 		display.flags = 0;
+ 		retval = vkCreateDisplayPlaneSurfaceKHR(instance_, &display, nullptr, &surface_);
++		INFO_LOG(Log::G3D, "DISPLAY Vulkan: surface created (retval=%d)", (int)retval);
+ 		break;
+ 	}
+ #endif

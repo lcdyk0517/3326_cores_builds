@@ -1,0 +1,26 @@
+diff --git a/src/api/vidext.c b/src/api/vidext.c
+index 82cc108..e846265
+--- a/src/api/vidext.c
++++ b/src/api/vidext.c
+@@ -352,9 +352,18 @@ EXPORT m64p_error CALL VidExt_SetVideoMode(int Width, int Height, int BitsPerPix
+                 SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
+             }
+ #else
+-            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+-            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+-            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
++            /* honour a context requested by the plugin, otherwise default to ES 2.0 */
++            {
++                int profile = 0, major = 0;
++                SDL_GL_GetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, &profile);
++                SDL_GL_GetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, &major);
++                if (profile != SDL_GL_CONTEXT_PROFILE_ES || major < 2)
++                {
++                    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
++                    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
++                    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
++                }
++            }
+ #endif // !USE_GLES
+         }
+ 

@@ -1,0 +1,339 @@
+diff --git a/src/lang.cpp b/src/lang.cpp
+index d9c5dbc..f28ff6f 100644
+--- a/src/lang.cpp
++++ b/src/lang.cpp
+@@ -71,6 +71,15 @@ namespace
+       { "FTPS (FTP over TLS)",       "FTPS\xef\xbc\x88FTP over TLS\xef\xbc\x89" },
+       { "SFTP (SSH)",                "SFTP\xef\xbc\x88SSH\xef\xbc\x89" },
+       { "WebDAV (HTTPS)",            "WebDAV\xef\xbc\x88HTTPS\xef\xbc\x89" },
++      { "Extract:",                  "\xe8\xa7\xa3\xe5\x8e\x8b\xef\xbc\x9a" },
++      { "Extract here",              "\xe8\xa7\xa3\xe5\x8e\x8b\xe5\x88\xb0\xe5\xbd\x93\xe5\x89\x8d\xe7\x9b\xae\xe5\xbd\x95" },
++      { "Extract to subfolder",      "\xe8\xa7\xa3\xe5\x8e\x8b\xe5\x88\xb0\xe5\xad\x90\xe6\x96\x87\xe4\xbb\xb6\xe5\xa4\xb9" },
++      { "Extracting, please wait...", "\xe6\xad\xa3\xe5\x9c\xa8\xe8\xa7\xa3\xe5\x8e\x8b\xef\xbc\x8c\xe8\xaf\xb7\xe7\xa8\x8d\xe5\x80\x99\xe2\x80\xa6" },
++      { "Extraction works in local directories only", "\xe4\xbb\x85\xe6\x94\xaf\xe6\x8c\x81\xe8\xa7\xa3\xe5\x8e\x8b\xe5\x88\xb0\xe6\x9c\xac\xe5\x9c\xb0\xe7\x9b\xae\xe5\xbd\x95" },
++      { "Extract failed",            "\xe8\xa7\xa3\xe5\x8e\x8b\xe5\xa4\xb1\xe8\xb4\xa5" },
++      { "Player script not found",   "\xe6\x9c\xaa\xe6\x89\xbe\xe5\x88\xb0\xe6\x92\xad\xe6\x94\xbe\xe5\x99\xa8\xe8\x84\x9a\xe6\x9c\xac" },
++      { "7z not found",              "\xe6\x9c\xaa\xe6\x89\xbe\xe5\x88\xb0 7z" },
++      { "Play failed. Download and play?", "\xe6\x92\xad\xe6\x94\xbe\xe5\xa4\xb1\xe8\xb4\xa5\xef\xbc\x8c\xe4\xb8\x8b\xe8\xbd\xbd\xe5\x90\x8e\xe6\x92\xad\xe6\x94\xbe\xef\xbc\x9f" },
+    };
+ 
+    // Does the given EmulationStation config select Chinese?
+diff --git a/src/mainWindow.cpp b/src/mainWindow.cpp
+index 3fb53fc..3db1e55 100644
+--- a/src/mainWindow.cpp
++++ b/src/mainWindow.cpp
+@@ -4,8 +4,10 @@
+ #include <mutex>
+ #include <thread>
+ #include <climits>
++#include <cstdlib>
+ #include <fstream>
+ #include <sys/stat.h>
++#include <unistd.h>
+ #include "def.h"
+ #include "sdlutils.h"
+ #include "fileUtils.h"
+@@ -545,6 +547,135 @@ void MainWindow::openHighlightedDir(void)
+ 
+ //------------------------------------------------------------------------------
+ 
++namespace
++{
++   // Quote a value for safe shell embedding (external player / archivers)
++   std::string shQuote(const std::string &p_value)
++   {
++      std::string l_quoted = "'";
++      for (std::size_t l_i = 0; l_i < p_value.size(); ++l_i)
++      {
++         if (p_value[l_i] == '\'')
++            l_quoted += "'\\''";
++         else
++            l_quoted += p_value[l_i];
++      }
++      l_quoted += "'";
++      return l_quoted;
++   }
++
++   std::string lowerCopy(const std::string &p_value)
++   {
++      std::string l_out = p_value;
++      for (std::size_t l_i = 0; l_i < l_out.size(); ++l_i)
++      {
++         if (l_out[l_i] >= 'A' && l_out[l_i] <= 'Z')
++            l_out[l_i] += 'a' - 'A';
++      }
++      return l_out;
++   }
++
++   bool hasSuffix(const std::string &p_value, const std::string &p_suffix)
++   {
++      return p_value.size() >= p_suffix.size()
++          && p_value.compare(p_value.size() - p_suffix.size(), p_suffix.size(), p_suffix) == 0;
++   }
++
++   // Video containers handed to the device player script (mpv, DRM + hwdec)
++   bool isVideoExt(const std::string &p_ext)
++   {
++      return p_ext == "mp4" || p_ext == "mkv" || p_ext == "avi" || p_ext == "mov"
++          || p_ext == "wmv" || p_ext == "flv" || p_ext == "webm" || p_ext == "m4v"
++          || p_ext == "mpg" || p_ext == "mpeg" || p_ext == "ts" || p_ext == "m2ts"
++          || p_ext == "rmvb" || p_ext == "rm" || p_ext == "3gp" || p_ext == "vob"
++          || p_ext == "ogv" || p_ext == "asf";
++   }
++
++   // Archives handled by 7z (tar ones go through tar directly)
++   bool isArchiveExt(const std::string &p_ext)
++   {
++      return p_ext == "7z" || p_ext == "zip" || p_ext == "rar" || p_ext == "gz"
++          || p_ext == "bz2" || p_ext == "xz" || p_ext == "zst" || p_ext == "tar"
++          || p_ext == "tgz" || p_ext == "tbz2" || p_ext == "txz" || p_ext == "cab"
++          || p_ext == "iso";
++   }
++
++   // tar-streamable archive names (GNU tar detects the compression itself)
++   bool isTarArchive(const std::string &p_name)
++   {
++      const std::string l_lower = lowerCopy(p_name);
++      return hasSuffix(l_lower, ".tar") || hasSuffix(l_lower, ".tar.gz")
++          || hasSuffix(l_lower, ".tgz") || hasSuffix(l_lower, ".tar.bz2")
++          || hasSuffix(l_lower, ".tbz2") || hasSuffix(l_lower, ".tar.xz")
++          || hasSuffix(l_lower, ".txz") || hasSuffix(l_lower, ".tar.zst");
++   }
++
++   // Locate a 7z-capable binary
++   std::string find7z(void)
++   {
++      const char *l_candidates[] = {
++         "/usr/bin/7z", "/usr/bin/7za", "/usr/local/bin/7z", "/usr/local/bin/7za"
++      };
++      for (unsigned int l_i = 0; l_i < sizeof l_candidates / sizeof l_candidates[0]; ++l_i)
++         if (::access(l_candidates[l_i], X_OK) == 0)
++            return l_candidates[l_i];
++      return "";
++   }
++
++   // Percent-encode for embedding in an mpv/ffmpeg URL; p_keepPath keeps
++   // slashes (path form) instead of encoding everything unreserved
++   std::string urlEncode(const std::string &p_value, const bool p_keepPath)
++   {
++      static const char l_hex[] = "0123456789ABCDEF";
++      std::string l_out;
++      for (std::size_t l_i = 0; l_i < p_value.size(); ++l_i)
++      {
++         const unsigned char l_c = static_cast<unsigned char>(p_value[l_i]);
++         const bool l_keep = (l_c >= 'A' && l_c <= 'Z') || (l_c >= 'a' && l_c <= 'z')
++                          || (l_c >= '0' && l_c <= '9') || l_c == '-' || l_c == '_'
++                          || l_c == '.' || l_c == '~' || (p_keepPath && l_c == '/');
++         if (l_keep)
++            l_out += static_cast<char>(l_c);
++         else
++         {
++            l_out += '%';
++            l_out += l_hex[l_c >> 4];
++            l_out += l_hex[l_c & 0xF];
++         }
++      }
++      return l_out;
++   }
++
++   // Build a streamable URL for the HTTP-family backends; "" when the
++   // scheme cannot be played directly (baidu/smb/nfs/sftp download instead)
++   std::string streamUrlFor(const std::string &p_uri)
++   {
++      std::string l_scheme, l_host, l_rest;
++      int l_port;
++      if (! Vfs::parseUri(p_uri, l_scheme, l_host, l_port, l_rest))
++         return "";
++      if (l_scheme != "webdav" && l_scheme != "webdavs"
++          && l_scheme != "ftp" && l_scheme != "ftps")
++         return "";
++      const char *l_urlScheme = "http";
++      if (l_scheme == "webdavs")
++         l_urlScheme = "https";
++      else if (l_scheme == "ftps")
++         l_urlScheme = "ftps";
++      std::ostringstream l_url;
++      l_url << l_urlScheme << "://";
++      const ServerConfig *l_server = Vfs::findServer(l_scheme, l_host);
++      if (l_server != NULL && (! l_server->m_user.empty() || ! l_server->m_pass.empty()))
++         l_url << urlEncode(l_server->m_user, false) << ":"
++               << urlEncode(l_server->m_pass, false) << "@";
++      l_url << l_host;
++      if (l_port != 0 && l_port != Vfs::defaultPort(l_scheme))
++         l_url << ":" << l_port;
++      l_url << urlEncode(l_rest, true);
++      return l_url.str();
++   }
++}
++
+ // Open highlighted file
+ void MainWindow::openHighlightedFile(void)
+ {
+@@ -559,10 +690,11 @@ void MainWindow::openHighlightedFile(void)
+ 
+    std::string filePath = Vfs::concatPath(m_title, m_fileLister[m_cursor].m_name);
+    bool isRemote = Vfs::isNetworkPath(m_title);
+-
+-   // Download the remote file into the local cache
+    std::string localPath = filePath;
+-   if (isRemote)
++
++   // Download a remote file into the local cache (progress dialog), with
++   // the error dialog on failure; returns false when the caller must stop
++   auto l_downloadWithUi = [&](void) -> bool
+    {
+       std::string l_err = "";
+       std::string l_name = m_fileLister[m_cursor].m_name;
+@@ -580,8 +712,152 @@ void MainWindow::openHighlightedFile(void)
+          l_dialog.addLabel(l_err);
+          l_dialog.addOption(Lang::tr("OK"), 0, g_iconCancel);
+          l_dialog.execute();
++         return false;
++      }
++      return true;
++   };
++
++   // Video: hand the file to the device player (mpv, DRM + hwdec).
++   // WebDAV/FTP files stream straight from a URL (instant start); baidu,
++   // smb, nfs and sftp download into the cache first because mpv cannot
++   // read those protocols natively.
++   if (isVideoExt(m_fileLister[m_cursor].m_ext))
++   {
++      if (::access("/usr/local/bin/mediaplayer.sh", X_OK) != 0)
++      {
++         Dialog l_dialog(Lang::tr("Error:"));
++         l_dialog.addLabel(Lang::tr("Player script not found"));
++         l_dialog.addOption(Lang::tr("OK"), 0, g_iconCancel);
++         l_dialog.execute();
++         return;
++      }
++
++      const std::string l_url = streamUrlFor(filePath);
++      int l_rc = -1;
++
++      if (! l_url.empty())
++      {
++         // Stream via mpv directly (the wrapper script always exits 0, but
++         // the real exit code drives the download fallback below)
++         std::ostringstream l_cmd;
++         l_cmd << "sudo systemctl start mpv; /usr/bin/mpv --fullscreen --hwdec=auto"
++               << " --vo=drm --input-ipc-server=/tmp/mpvsocket"
++               << " --config-dir=~/.config/mpv " << shQuote(l_url)
++               << "; l_rc=$?; sudo systemctl stop mpv; exit $l_rc";
++         Rlog::log("[UI] stream video: %s", l_url.c_str());
++         l_rc = std::system(l_cmd.str().c_str());
++         if (l_rc != 0)
++         {
++            // Stream failed (bad URL, auth, codec?): download-and-play
++            Dialog l_dialog(Lang::tr("Question:"));
++            l_dialog.addLabel(Lang::tr("Play failed. Download and play?"));
++            l_dialog.addOption(Lang::tr("Yes"), 0, g_iconSelect);
++            l_dialog.addOption(Lang::tr("No"), 1, g_iconCancel);
++            if (l_dialog.execute() == 0 && l_downloadWithUi())
++            {
++               std::ostringstream l_cmd2;
++               l_cmd2 << "/usr/local/bin/mediaplayer.sh " << shQuote(localPath) << " 2>&1";
++               Rlog::log("[UI] play video after download: %s", filePath.c_str());
++               std::system(l_cmd2.str().c_str());
++            }
++         }
++      }
++      else
++      {
++         if (isRemote && ! l_downloadWithUi())
++            return;
++         std::ostringstream l_cmd;
++         l_cmd << "/usr/local/bin/mediaplayer.sh " << shQuote(localPath) << " 2>&1";
++         Rlog::log("[UI] play video: %s", filePath.c_str());
++         l_rc = std::system(l_cmd.str().c_str());
++      }
++
++      Rlog::log("[UI] player exited (rc=%d)", l_rc);
++      refresh();
++      return;
++   }
++
++   // Download the remote file into the local cache (viewers/extractor need
++   // a local file)
++   if (isRemote && ! l_downloadWithUi())
++      return;
++
++   // Archive: extract via tar / 7z (the archive itself may be remote: it is
++   // downloaded to the cache above; the destination must be local)
++   if (isArchiveExt(m_fileLister[m_cursor].m_ext))
++   {
++      if (Vfs::isNetworkPath(m_title))
++      {
++         Dialog l_dialog(Lang::tr("Error:"));
++         l_dialog.addLabel(Lang::tr("Extraction works in local directories only"));
++         l_dialog.addOption(Lang::tr("OK"), 0, g_iconCancel);
++         l_dialog.execute();
++         return;
++      }
++
++      int l_action = -1;
++      {
++         Dialog l_dialog(Lang::tr("Extract:"));
++         l_dialog.addOption(Lang::tr("Extract here"), 0, g_iconCopy);
++         l_dialog.addOption(Lang::tr("Extract to subfolder"), 1, g_iconCopy);
++         l_dialog.addOption(Lang::tr("Cancel"), 2, g_iconCancel);
++         l_action = l_dialog.execute();
++      }
++      if (l_action != 0 && l_action != 1)
+          return;
++
++      // Destination: the current directory or a same-named subfolder
++      std::string l_dest = m_title;
++      if (l_action == 1)
++      {
++         std::string l_base = m_fileLister[m_cursor].m_name;
++         const size_t l_dot = l_base.rfind('.');
++         if (l_dot != std::string::npos && l_dot > 0)
++            l_base.erase(l_dot);
++         l_dest = Vfs::concatPath(m_title, l_base);
++         FileUtils::makeDirectory(l_dest);
++      }
++
++      // Build the command: tar for tarballs, 7z for everything else
++      std::ostringstream l_cmd;
++      if (isTarArchive(m_fileLister[m_cursor].m_name))
++         l_cmd << "tar -xf " << shQuote(localPath) << " -C " << shQuote(l_dest);
++      else
++      {
++         const std::string l_7z = find7z();
++         if (l_7z.empty())
++         {
++            Dialog l_dialog(Lang::tr("Error:"));
++            l_dialog.addLabel(Lang::tr("7z not found"));
++            l_dialog.addOption(Lang::tr("OK"), 0, g_iconCancel);
++            l_dialog.execute();
++            return;
++         }
++         l_cmd << l_7z << " x -y -o" << shQuote(l_dest) << " " << shQuote(localPath);
+       }
++      l_cmd << " 2>&1";
++
++      // Static busy frame: the extraction blocks until it is done
++      SDL_SetRenderDrawColor(g_renderer, 16, 16, 16, 255);
++      SDL_RenderClear(g_renderer);
++      SDLUtils::renderText(Lang::tr("Extracting, please wait..."), g_font, SCREEN_WIDTH / 2,
++                           SCREEN_HEIGHT / 2, {COLOR_TEXT_NORMAL}, {16, 16, 16},
++                           SDLUtils::T_ALIGN_CENTER, SDLUtils::T_ALIGN_MIDDLE);
++      IWindow::renderPresent();
++      SDL_Delay(200);
++
++      Rlog::log("[UI] extract: %s", l_cmd.str().c_str());
++      const int l_rc = std::system(l_cmd.str().c_str());
++      Rlog::log("[UI] extract rc=%d", l_rc);
++      if (l_rc != 0)
++      {
++         Dialog l_dialog(Lang::tr("Error:"));
++         l_dialog.addLabel(Lang::tr("Extract failed"));
++         l_dialog.addOption(Lang::tr("OK"), 0, g_iconCancel);
++         l_dialog.execute();
++      }
++      refresh();
++      return;
+    }
+ 
+    // Binary / unknown file type: there is no viewer, but do not stay silent

@@ -1,0 +1,317 @@
+--- a/src/video/kmsdrm/SDL_kmsdrmvideo.h
++++ b/src/video/kmsdrm/SDL_kmsdrmvideo.h
+@@ -100,6 +100,10 @@
+     int rga_buffer_prime_fds[RGA_BUFFERS_MAX];
+     int rga_buffer_index;
+ 
++    /* Degrees the panel is mounted at (0, 90, 180 or 270), as console_detect -o reports
++       them. Decides the RGA turn and the size the apps see; see KMSDRM_GetPanelRotation(). */
++    int panel_rotation;
++
+ } SDL_VideoData;
+ 
+ typedef struct SDL_DisplayModeData
+@@ -157,6 +161,7 @@
+ int KMSDRM_CreateSurfaces(_THIS, SDL_Window *window);
+ KMSDRM_FBInfo *KMSDRM_FBFromBO(_THIS, struct gbm_bo *bo);
+ KMSDRM_FBInfo *KMSDRM_FBFromBO2(_THIS, struct gbm_bo *bo, int w, int h);
++int KMSDRM_PanelRotationDegrees(void);
+ SDL_bool KMSDRM_WaitPageflip(_THIS, SDL_WindowData *windata);
+ 
+ /****************************************************************************/
+--- a/src/video/kmsdrm/SDL_kmsdrmvideo.c
++++ b/src/video/kmsdrm/SDL_kmsdrmvideo.c
+@@ -73,6 +73,42 @@
+ rga_info_t src_info = {0};
+ rga_info_t dst_info = {0};
+ 
++/* Degrees the panel is mounted at, as the console's console_detect tool reports them (-o).
++   90, 180 and 270 mean the image has to be turned on its way from the app to the panel;
++   90 and 270 also mean the native display mode is transposed relative to the way the
++   handheld is held, so that is the size the apps get to see. Read once, at video init. */
++static int KMSDRM_GetPanelRotation(void)
++{
++    int degrees = 0;
++    FILE *pipe = popen("/usr/local/bin/console_detect -o 2>/dev/null", "r");
++
++    if (pipe) {
++        char line[16] = { 0 };
++        if (fgets(line, sizeof(line), pipe)) {
++            degrees = SDL_atoi(line);
++        }
++        pclose(pipe);
++    }
++    if (degrees != 90 && degrees != 180 && degrees != 270) {
++        degrees = 0;
++    }
++    return degrees;
++}
++
++/* 90 and 270: the native display mode is transposed relative to what the apps should see. */
++static SDL_bool KMSDRM_PanelTransposed(int degrees)
++{
++    return (degrees == 90 || degrees == 270) ? SDL_TRUE : SDL_FALSE;
++}
++
++/* The same angle for the KMSDRM files that have no video device at hand. */
++int KMSDRM_PanelRotationDegrees(void)
++{
++    SDL_VideoDevice *_this = SDL_GetVideoDevice();
++
++    return _this ? ((SDL_VideoData *)_this->driverdata)->panel_rotation : 0;
++}
++
+ static int get_driindex(void)
+ {
+     int available = -ENOENT;
+@@ -366,10 +402,28 @@
+     // setup rotation
+     src_info.fd = -1;
+     src_info.mmuFlag = 1;
+-    src_info.rotation = HAL_TRANSFORM_ROT_90;
++    switch (viddata->panel_rotation) {
++    case 90:
++        src_info.rotation = HAL_TRANSFORM_ROT_90;
++        break;
++    case 180:
++        src_info.rotation = HAL_TRANSFORM_ROT_180;
++        break;
++    case 270:
++        src_info.rotation = HAL_TRANSFORM_ROT_270;
++        break;
++    default:
++        src_info.rotation = 0; /* no turn */
++        break;
++    }
+ 
+     // swap width and height and adjust stride here because our source buffer is 480x854
+-    rga_set_rect(&src_info.rect, 0, 0, frameHeight, frameWidth, l_frameHeight, frameWidth, RK_FORMAT_BGRA_8888);
++    if (KMSDRM_PanelTransposed(viddata->panel_rotation)) {
++        // swap width and height and adjust stride here because our source buffer is 480x854
++        rga_set_rect(&src_info.rect, 0, 0, frameHeight, frameWidth, l_frameHeight, frameWidth, RK_FORMAT_BGRA_8888);
++    } else {
++        rga_set_rect(&src_info.rect, 0, 0, frameWidth, frameHeight, frameWidth, l_frameHeight, RK_FORMAT_BGRA_8888);
++    }
+ 
+     dst_info.fd = -1;
+     dst_info.mmuFlag = 1;
+@@ -943,8 +997,13 @@
+     modedata->mode_index = mode_index;
+ 
+     display.driverdata = dispdata;
+-    display.desktop_mode.w = dispdata->mode.vdisplay;
+-    display.desktop_mode.h = dispdata->mode.hdisplay;
++    if (KMSDRM_PanelTransposed(viddata->panel_rotation)) {
++        display.desktop_mode.w = dispdata->mode.vdisplay;
++        display.desktop_mode.h = dispdata->mode.hdisplay;
++    } else {
++        display.desktop_mode.w = dispdata->mode.hdisplay;
++        display.desktop_mode.h = dispdata->mode.vdisplay;
++    }
+     display.desktop_mode.refresh_rate = dispdata->mode.vrefresh;
+     display.desktop_mode.format = SDL_PIXELFORMAT_ARGB8888;
+     display.desktop_mode.driverdata = modedata;
+@@ -1226,7 +1285,11 @@
+        or SetWindowFullscreen, send a fake event for now since the actual
+        recreation is deferred */
+     KMSDRM_GetModeToSet(window, &mode);
+-    SDL_SendWindowEvent(window, SDL_WINDOWEVENT_RESIZED, mode.vdisplay, mode.hdisplay);
++    if (KMSDRM_PanelTransposed(windata->viddata->panel_rotation)) {
++        SDL_SendWindowEvent(window, SDL_WINDOWEVENT_RESIZED, mode.vdisplay, mode.hdisplay);
++    } else {
++        SDL_SendWindowEvent(window, SDL_WINDOWEVENT_RESIZED, mode.hdisplay, mode.vdisplay);
++    }
+ }
+ 
+ /* This determines the size of the fb, which comes from the GBM surface
+@@ -1261,14 +1324,16 @@
+        mode that's set in sync with what SDL_video.c thinks is set */
+     KMSDRM_GetModeToSet(window, &dispdata->mode);
+ 
+-    display->current_mode.w = dispdata->mode.vdisplay;
+-    display->current_mode.h = dispdata->mode.hdisplay;
++    // The app renders in the way the handheld is held: the transposed size on a 90/270 panel.
++    const int app_width = KMSDRM_PanelTransposed(viddata->panel_rotation) ? dispdata->mode.vdisplay : dispdata->mode.hdisplay;
++    const int app_height = KMSDRM_PanelTransposed(viddata->panel_rotation) ? dispdata->mode.hdisplay : dispdata->mode.vdisplay;
++
++    display->current_mode.w = app_width;
++    display->current_mode.h = app_height;
+     display->current_mode.refresh_rate = dispdata->mode.vrefresh;
+     display->current_mode.format = SDL_PIXELFORMAT_ARGB8888;
+ 
+-    windata->gs = KMSDRM_gbm_surface_create(viddata->gbm_dev,
+-                                            dispdata->mode.vdisplay, dispdata->mode.hdisplay,
+-                                            surface_fmt, surface_flags);
++    windata->gs = KMSDRM_gbm_surface_create(viddata->gbm_dev, app_width, app_height, surface_fmt, surface_flags);
+ 
+     if (!windata->gs) {
+         return SDL_SetError("Could not create GBM surface");
+@@ -1290,8 +1355,7 @@
+     egl_context = (EGLContext)SDL_GL_GetCurrentContext();
+     ret = SDL_EGL_MakeCurrent(_this, windata->egl_surface, egl_context);
+ 
+-    SDL_SendWindowEvent(window, SDL_WINDOWEVENT_RESIZED,
+-                        dispdata->mode.vdisplay, dispdata->mode.hdisplay);
++    SDL_SendWindowEvent(window, SDL_WINDOWEVENT_RESIZED, app_width, app_height);
+ 
+     windata->egl_surface_dirty = SDL_FALSE;
+ 
+@@ -1349,6 +1413,7 @@
+ 
+     viddata->video_init = SDL_FALSE;
+     viddata->gbm_init = SDL_FALSE;
++    viddata->panel_rotation = KMSDRM_GetPanelRotation();
+ 
+     /* Get KMSDRM resources info and store what we need. Getting and storing
+        this info isn't a problem for VK compatibility.
+@@ -1408,8 +1473,13 @@
+             modedata->mode_index = i;
+         }
+ 
+-        mode.w = conn->modes[i].vdisplay;
+-        mode.h = conn->modes[i].hdisplay;
++        if (KMSDRM_PanelTransposed(KMSDRM_PanelRotationDegrees())) {
++            mode.w = conn->modes[i].vdisplay;
++            mode.h = conn->modes[i].hdisplay;
++        } else {
++            mode.w = conn->modes[i].hdisplay;
++            mode.h = conn->modes[i].vdisplay;
++        }
+         mode.refresh_rate = conn->modes[i].vrefresh;
+         mode.format = SDL_PIXELFORMAT_ARGB8888;
+         mode.driverdata = modedata;
+@@ -1678,7 +1748,8 @@
+        for it), which KMSDRM_InitRotateBuffer() needs. Only a GL window gets the RGA rotation. */
+     if (!viddata->vulkan_mode) {
+         data = (SDL_DisplayData *) SDL_GetDisplayForWindow(window)->driverdata;
+-        if (data) {
++        // An unrotated panel presents the app's buffers as they are.
++        if (data && viddata->panel_rotation != 0) {
+             KMSDRM_InitRotateBuffer(_this, data->mode.hdisplay, data->mode.vdisplay);
+         }
+     }
+--- a/src/video/kmsdrm/SDL_kmsdrmopengles.c
++++ b/src/video/kmsdrm/SDL_kmsdrmopengles.c
+@@ -154,6 +154,9 @@
+     }
+ 
+     /* Get an actual usable fb for the next front buffer. */
++    if (viddata->panel_rotation == 0) {
++        fb_info = KMSDRM_FBFromBO(_this, windata->next_bo);
++    } else {
+         if (src_info.fd) {
+             close(src_info.fd);
+         }
+@@ -168,11 +171,12 @@
+         fb_info = KMSDRM_FBFromBO(_this, rga_buffer);
+ 
+         if (!fb_info) {
+-         SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Could not get a framebuffer");
+-         return 0;
++            SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Could not get a framebuffer");
++            return 0;
+         }
+ 
+         viddata->rga_buffer_index = (viddata->rga_buffer_index + 1) % RGA_BUFFERS_MAX;
++    }
+ 
+     if (!fb_info) {
+         SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "Could not get a framebuffer");
+--- a/src/video/kmsdrm/SDL_kmsdrmmouse.c
++++ b/src/video/kmsdrm/SDL_kmsdrmmouse.c
+@@ -169,17 +169,32 @@
+         goto cleanup;
+     }
+ 
+-    /* Copy from the cursor buffer to a buffer that we can dump to the GBM BO. */
++    /* Copy from the cursor buffer to a buffer that we can dump to the GBM BO.
++       The cursor is turned like the rest of the image, to land upright on the panel. */
++    const int rotation = KMSDRM_PanelRotationDegrees();
++
+     for (i = 0; i < curdata->h; i++) {
+         for (j = 0; j < curdata->w; j++) {
+             uint32_t pixel = ((uint32_t *)curdata->buffer)[i * curdata->w + j];
++            int dst_x = j;
++            int dst_y = i;
+ 
+-            /* Rotate 90 degrees clockwise:
+-             * src(x=j,y=i) -> dst(x=H-1-i, y=j)
+-             * dest width becomes curdata->h, dest height becomes curdata->w
+-             */
+-            int dst_x = (curdata->h - 1) - i;
+-            int dst_y = j;
++            switch (rotation) {
++            case 90:
++                /* Clockwise: src(x=j,y=i) -> dst(x=H-1-i, y=j); width and height trade places. */
++                dst_x = (curdata->h - 1) - i;
++                dst_y = j;
++                break;
++            case 180:
++                dst_x = (curdata->w - 1) - j;
++                dst_y = (curdata->h - 1) - i;
++                break;
++            case 270:
++                /* Counter-clockwise: src(x=j,y=i) -> dst(x=i, y=W-1-j). */
++                dst_x = i;
++                dst_y = (curdata->w - 1) - j;
++                break;
++            }
+ 
+             SDL_memcpy(ready_buffer + dst_y * bo_stride + dst_x * 4, &pixel, 4);
+         }
+@@ -389,8 +404,26 @@
+         /* And now update the cursor graphic position on screen. */
+         if (dispdata->cursor_bo) {
+             int ret = 0;
++            int crtc_x = x;
++            int crtc_y = y;
++
++            /* The cursor graphic lands upright on the panel: turn the app's coordinates with the image. */
++            switch (KMSDRM_PanelRotationDegrees()) {
++            case 90:
++                crtc_x = dispdata->mode.hdisplay - curdata->h - y;
++                crtc_y = x;
++                break;
++            case 180:
++                crtc_x = dispdata->mode.hdisplay - curdata->w - x;
++                crtc_y = dispdata->mode.vdisplay - curdata->h - y;
++                break;
++            case 270:
++                crtc_x = y;
++                crtc_y = dispdata->mode.vdisplay - curdata->w - x;
++                break;
++            }
+ 
+-            ret = KMSDRM_drmModeMoveCursor(dispdata->cursor_bo_drm_fd, dispdata->crtc->crtc_id, dispdata->mode.hdisplay - curdata->h - y, x);
++            ret = KMSDRM_drmModeMoveCursor(dispdata->cursor_bo_drm_fd, dispdata->crtc->crtc_id, crtc_x, crtc_y);
+ 
+ 
+             if (ret) {
+@@ -452,7 +485,26 @@
+             return;
+         }
+ 
+-        ret = KMSDRM_drmModeMoveCursor(dispdata->cursor_bo_drm_fd, dispdata->crtc->crtc_id, dispdata->mode.hdisplay - curdata->h - mouse->y, mouse->x);
++        int crtc_x = mouse->x;
++        int crtc_y = mouse->y;
++
++        /* Same turn as in KMSDRM_WarpMouseGlobal(). */
++        switch (KMSDRM_PanelRotationDegrees()) {
++        case 90:
++            crtc_x = dispdata->mode.hdisplay - curdata->h - mouse->y;
++            crtc_y = mouse->x;
++            break;
++        case 180:
++            crtc_x = dispdata->mode.hdisplay - curdata->w - mouse->x;
++            crtc_y = dispdata->mode.vdisplay - curdata->h - mouse->y;
++            break;
++        case 270:
++            crtc_x = mouse->y;
++            crtc_y = dispdata->mode.vdisplay - curdata->w - mouse->x;
++            break;
++        }
++
++        ret = KMSDRM_drmModeMoveCursor(dispdata->cursor_bo_drm_fd, dispdata->crtc->crtc_id, crtc_x, crtc_y);
+ 
+         if (ret) {
+             SDL_SetError("drmModeMoveCursor() failed.");

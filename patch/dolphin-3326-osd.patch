@@ -1,0 +1,1863 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 64b9f1b747..3955a93b2f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -84,6 +84,7 @@ dolphin_check_std_version("LLVM_libc++" _LIBCPP_VERSION ${libc++_min_version})
+ # unique name here.
+ set(DISTRIBUTOR "None" CACHE STRING "Name of the distributor.")
+ 
++option(ENABLE_DRM "Enables DRM support" OFF)
+ set(DOLPHIN_DEFAULT_UPDATE_TRACK "" CACHE STRING "Name of the default update track. If empty, disables auto-update.")
+ 
+ if(UNIX AND NOT APPLE AND NOT ANDROID)
+@@ -497,6 +498,10 @@ if (OPENGL_GL)
+   include_directories(${OPENGL_INCLUDE_DIR})
+ endif()
+ 
++if(ENABLE_DRM)
++  add_definitions(-DHAVE_DRM)
++endif()
++
+ if(ENABLE_X11)
+   pkg_check_modules(X11 x11 IMPORTED_TARGET)
+   if(X11_FOUND)
+diff --git a/Source/Core/Common/WindowSystemInfo.h b/Source/Core/Common/WindowSystemInfo.h
+index 9d154776f6..76db879c19 100644
+--- a/Source/Core/Common/WindowSystemInfo.h
++++ b/Source/Core/Common/WindowSystemInfo.h
+@@ -13,6 +13,7 @@ enum class WindowSystemType
+   Wayland,
+   FBDev,
+   Haiku,
++  DRM,
+ };
+ 
+ struct WindowSystemInfo
+diff --git a/Source/Core/Core/HW/GCPadEmu.cpp b/Source/Core/Core/HW/GCPadEmu.cpp
+index dff79653c3..8c58503670 100644
+--- a/Source/Core/Core/HW/GCPadEmu.cpp
++++ b/Source/Core/Core/HW/GCPadEmu.cpp
+@@ -24,6 +24,7 @@ static const u16 button_bitmasks[] = {
+     PAD_BUTTON_Y,
+     PAD_TRIGGER_Z,
+     PAD_BUTTON_START,
++    PAD_BUTTON_HOTKEY,
+     0  // MIC HAX
+ };
+ 
+@@ -42,7 +43,7 @@ GCPad::GCPad(const unsigned int index) : m_index(index)
+ 
+   // buttons
+   groups.emplace_back(m_buttons = new ControllerEmu::Buttons(BUTTONS_GROUP));
+-  for (const char* named_button : {A_BUTTON, B_BUTTON, X_BUTTON, Y_BUTTON, Z_BUTTON})
++  for (const char* named_button : {A_BUTTON, B_BUTTON, X_BUTTON, Y_BUTTON, Z_BUTTON, HOTKEY_BUTTON})
+   {
+     m_buttons->AddInput(Translatability::DoNotTranslate, named_button);
+   }
+diff --git a/Source/Core/Core/HW/GCPadEmu.h b/Source/Core/Core/HW/GCPadEmu.h
+index 906f7750f3..f666709451 100644
+--- a/Source/Core/Core/HW/GCPadEmu.h
++++ b/Source/Core/Core/HW/GCPadEmu.h
+@@ -70,6 +70,7 @@ public:
+   static constexpr const char* Y_BUTTON = "Y";
+   static constexpr const char* Z_BUTTON = "Z";
+   static constexpr const char* START_BUTTON = "Start";
++  static constexpr const char* HOTKEY_BUTTON = "Hotkey";
+ 
+   // Special Triforce buttons
+   static constexpr const char* TEST_BUTTON = _trans("Test");
+diff --git a/Source/Core/DolphinNoGUI/CMakeLists.txt b/Source/Core/DolphinNoGUI/CMakeLists.txt
+index 51c3fff708..f5fe3375d4 100644
+--- a/Source/Core/DolphinNoGUI/CMakeLists.txt
++++ b/Source/Core/DolphinNoGUI/CMakeLists.txt
+@@ -23,6 +23,10 @@ if(${CMAKE_SYSTEM_NAME} STREQUAL "Linux")
+   target_sources(dolphin-nogui PRIVATE PlatformFBDev.cpp)
+ endif()
+ 
++if(ENABLE_DRM)
++  target_sources(dolphin-nogui PRIVATE PlatformDRM.cpp OsdMenu.cpp)
++endif()
++
+ if (WIN32)
+   target_sources(dolphin-nogui PRIVATE DolphinNoGUI.exe.manifest DolphinNoGUI.rc)
+ 
+diff --git a/Source/Core/DolphinNoGUI/MainNoGUI.cpp b/Source/Core/DolphinNoGUI/MainNoGUI.cpp
+index 3bf40ea0d4..2d369ae975 100644
+--- a/Source/Core/DolphinNoGUI/MainNoGUI.cpp
++++ b/Source/Core/DolphinNoGUI/MainNoGUI.cpp
+@@ -155,6 +155,11 @@ static std::unique_ptr<Platform> GetPlatform(const optparse::Values& options)
+ {
+   std::string platform_name = static_cast<const char*>(options.get("platform"));
+ 
++#if HAVE_DRM
++  if (platform_name == "drm" || platform_name.empty())
++    return Platform::CreateDRMPlatform();
++#endif
++
+ #if HAVE_X11
+   if (platform_name == "x11" || platform_name.empty())
+     return Platform::CreateX11Platform();
+@@ -196,6 +201,10 @@ int main(const int argc, char* argv[])
+                 ,
+                 "fbdev"
+ #endif
++#if HAVE_DRM
++            ,
++            "drm"
++#endif
+ #if HAVE_X11
+                 ,
+                 "x11"
+diff --git a/Source/Core/DolphinNoGUI/OsdMenu.cpp b/Source/Core/DolphinNoGUI/OsdMenu.cpp
+new file mode 100644
+index 0000000000..831059899a
+--- /dev/null
++++ b/Source/Core/DolphinNoGUI/OsdMenu.cpp
+@@ -0,0 +1,673 @@
++// Copyright 2024 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++//
++// dArkOS: OSD 菜单（多页），支持简体中文 / English 切换。
++// 页面结构参照 Dolphin 原生配置界面：Graphics / Enhancements / Hacks / Audio / Emulation
++// 输入直接读手柄 evdev；打开菜单时临时断开模拟遥控器，游戏自然停住。
++
++#include "DolphinNoGUI/OsdMenu.h"
++
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <string>
++#include <vector>
++
++#include <dirent.h>
++#include <fcntl.h>
++#include <linux/input.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++
++#include <fmt/format.h>
++
++#include "Common/Config/Config.h"
++#include "Common/FileUtil.h"
++#include "Core/Config/GraphicsSettings.h"
++#include "Core/Config/MainSettings.h"
++#include "Core/Config/WiimoteSettings.h"
++#include "Core/Core.h"
++#include "Core/HW/Wiimote.h"
++#include "Core/State.h"
++#include "Core/System.h"
++#include "VideoCommon/OnScreenDisplay.h"
++#include "VideoCommon/VideoConfig.h"
++
++namespace OSDMenu
++{
++namespace
++{
++enum class Page
++{
++  Main,
++  Graphics,
++  Enhancements,
++  Hacks,
++  Audio,
++  Emulation,
++};
++
++bool s_open = false;
++Page s_page = Page::Main;
++int s_sel = 0;
++int s_slot = 1;
++bool s_zh = true;
++bool s_lang_loaded = false;
++
++int s_fd = -1;
++bool s_tried_open = false;
++bool s_key[KEY_MAX + 1] = {};
++
++constexpr int kUp = BTN_DPAD_UP;
++constexpr int kDown = BTN_DPAD_DOWN;
++constexpr int kConfirm = BTN_SOUTH;  // 物理 B（本机实测）
++constexpr int kBack = BTN_EAST;      // 物理 A（本机实测）
++
++std::string LangPath()
++{
++  return File::GetUserPath(D_CONFIG_IDX) + "osd_lang.txt";
++}
++
++void LoadLanguage()
++{
++  if (s_lang_loaded)
++    return;
++  s_lang_loaded = true;
++  // Follow the frontend language (ES passes LANG); fall back to osd_lang.txt.
++  if (const char* env = std::getenv("LANG"); env && *env)
++  {
++    s_zh = std::string(env).rfind("zh", 0) == 0;
++    return;
++  }
++  std::ifstream f(LangPath());
++  std::string v;
++  if (f >> v)
++    s_zh = (v != "en");
++}
++
++void SaveLanguage()
++{
++  std::ofstream f(LangPath());
++  f << (s_zh ? "zh" : "en");
++}
++
++const char* T(const char* zh, const char* en)
++{
++  return s_zh ? zh : en;
++}
++
++bool OpenGamepad()
++{
++  DIR* dir = opendir("/dev/input");
++  if (!dir)
++    return false;
++
++  bool found = false;
++  while (dirent* ent = readdir(dir))
++  {
++    if (std::strncmp(ent->d_name, "event", 5) != 0)
++      continue;
++
++    const std::string path = std::string("/dev/input/") + ent->d_name;
++    const int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK);
++    if (fd < 0)
++      continue;
++
++    char name[256] = {};
++    if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0 &&
++        std::strstr(name, "joystick") != nullptr)
++    {
++      s_fd = fd;
++      found = true;
++      break;
++    }
++    close(fd);
++  }
++
++  closedir(dir);
++  return found;
++}
++
++const char* OnOff(bool v)
++{
++  return v ? T("开", "On") : T("关", "Off");
++}
++
++const char* AspectName(AspectMode mode)
++{
++  switch (mode)
++  {
++  case AspectMode::Auto:
++    return T("自动", "Auto");
++  case AspectMode::ForceWide:
++    return "16:9";
++  case AspectMode::ForceStandard:
++    return "4:3";
++  case AspectMode::Stretch:
++    return T("拉伸", "Stretch");
++  default:
++    return "?";
++  }
++}
++
++const char* ShaderName(ShaderCompilationMode mode)
++{
++  switch (mode)
++  {
++  case ShaderCompilationMode::Synchronous:
++    return T("同步", "Sync");
++  case ShaderCompilationMode::SynchronousUberShaders:
++    return T("同步 Uber", "SyncUber");
++  case ShaderCompilationMode::AsynchronousUberShaders:
++    return T("异步 Uber", "AsyncUber");
++  case ShaderCompilationMode::AsynchronousSkipRendering:
++    return T("异步跳过", "AsyncSkip");
++  }
++  return "?";
++}
++
++const char* FilterName(TextureFilteringMode mode)
++{
++  switch (mode)
++  {
++  case TextureFilteringMode::Default:
++    return T("默认", "Default");
++  case TextureFilteringMode::Nearest:
++    return T("最近邻", "Nearest");
++  case TextureFilteringMode::Linear:
++    return T("线性", "Linear");
++  }
++  return "?";
++}
++
++const char* AnisoName(AnisotropicFilteringMode mode)
++{
++  switch (mode)
++  {
++  case AnisotropicFilteringMode::Default:
++    return T("默认", "Default");
++  case AnisotropicFilteringMode::Force1x:
++    return "1x";
++  case AnisotropicFilteringMode::Force2x:
++    return "2x";
++  case AnisotropicFilteringMode::Force4x:
++    return "4x";
++  case AnisotropicFilteringMode::Force8x:
++    return "8x";
++  case AnisotropicFilteringMode::Force16x:
++    return "16x";
++  }
++  return "?";
++}
++
++std::vector<std::string> Rows()
++{
++  switch (s_page)
++  {
++  case Page::Graphics:
++    return {
++        fmt::format("{}  {}", T("画面比例", "Aspect Ratio"),
++                    AspectName(Config::Get(Config::GFX_ASPECT_RATIO))),
++        fmt::format("{}  {}", T("垂直同步", "V-Sync"), OnOff(Config::Get(Config::GFX_VSYNC))),
++        fmt::format("{}  {}", T("着色器编译", "Shader Compilation"),
++                    ShaderName(Config::Get(Config::GFX_SHADER_COMPILATION_MODE))),
++        fmt::format("{}  {}", T("显示帧率", "Show FPS"), OnOff(Config::Get(Config::GFX_SHOW_FPS))),
++        T("< 返回", "< Back"),
++    };
++  case Page::Enhancements:
++    return {
++        fmt::format("{}  {}", T("各向异性过滤", "Anisotropic Filtering"),
++                    AnisoName(Config::Get(Config::GFX_ENHANCE_MAX_ANISOTROPY))),
++        fmt::format("{}  {}", T("纹理过滤", "Texture Filtering"),
++                    FilterName(Config::Get(Config::GFX_ENHANCE_FORCE_TEXTURE_FILTERING))),
++        fmt::format("{}  {}", T("关闭拷贝滤镜", "Disable Copy Filter"),
++                    OnOff(Config::Get(Config::GFX_ENHANCE_DISABLE_COPY_FILTER))),
++        T("< 返回", "< Back"),
++    };
++  case Page::Hacks:
++    return {
++        fmt::format("{}  {}", T("跳过 EFB 访问", "Skip EFB Access"),
++                    OnOff(!Config::Get(Config::GFX_HACK_EFB_ACCESS_ENABLE))),
++        fmt::format("{}  {}", T("忽略格式变化", "Ignore Format Changes"),
++                    OnOff(!Config::Get(Config::GFX_HACK_EFB_EMULATE_FORMAT_CHANGES))),
++        fmt::format("{}  {}", T("EFB 存到纹理", "Store EFB to Texture"),
++                    OnOff(Config::Get(Config::GFX_HACK_DISABLE_COPY_TO_VRAM))),
++        fmt::format("{}  {}", T("延迟 EFB 拷贝", "Defer EFB Copies"),
++                    OnOff(Config::Get(Config::GFX_HACK_DEFER_EFB_COPIES))),
++        fmt::format("{}  {}", T("立即呈现 XFB", "Immediately Present XFB"),
++                    OnOff(Config::Get(Config::GFX_HACK_IMMEDIATE_XFB))),
++        fmt::format("{}  {}", T("宽屏 Hack", "Widescreen Hack"),
++                    OnOff(Config::Get(Config::GFX_WIDESCREEN_HACK))),
++        T("< 返回", "< Back"),
++    };
++  case Page::Audio:
++    return {
++        fmt::format("{}  {}%", T("音量", "Volume"), Config::Get(Config::MAIN_AUDIO_VOLUME)),
++        fmt::format("DSP HLE  {}", OnOff(Config::Get(Config::MAIN_DSP_HLE))),
++        fmt::format("{}  {}", T("DSP 线程", "DSP Thread"),
++                    OnOff(Config::Get(Config::MAIN_DSP_THREAD))),
++        T("< 返回", "< Back"),
++    };
++  case Page::Emulation:
++    return {
++        fmt::format("{}  {:.0f}%", T("游戏速度", "Emulation Speed"),
++                    Config::Get(Config::MAIN_EMULATION_SPEED) * 100.0f),
++        T("< 返回", "< Back"),
++    };
++  case Page::Main:
++  default:
++    return {
++        T("继续游戏", "Resume"),
++        T("即时存档", "Save State"),
++        T("即时读档", "Load State"),
++        fmt::format("{}  {}", T("存档槽位", "Save Slot"), s_slot),
++        T("画面设置 >", "Graphics >"),
++        T("增强设置 >", "Enhancements >"),
++        T("Hack 设置 >", "Hacks >"),
++        T("声音设置 >", "Audio >"),
++        T("模拟设置 >", "Emulation >"),
++        fmt::format("{}  {}", T("语言", "Language"), s_zh ? "简体中文" : "English"),
++        T("截图", "Screenshot"),
++        T("退出游戏", "Exit Game"),
++    };
++  }
++}
++
++const char* PageTitle()
++{
++  switch (s_page)
++  {
++  case Page::Graphics:
++    return T("画面设置", "Graphics");
++  case Page::Enhancements:
++    return T("增强设置", "Enhancements");
++  case Page::Hacks:
++    return T("Hack 设置", "Hacks");
++  case Page::Audio:
++    return T("声音设置", "Audio");
++  case Page::Emulation:
++    return T("模拟设置", "Emulation");
++  case Page::Main:
++  default:
++    return T("Dolphin 菜单", "Dolphin Menu");
++  }
++}
++
++bool s_exit_requested = false;
++
++// 菜单打开时把 Wii 遥控器切成“未连接”：游戏自己停住，OSD 仍可绘制
++void SetRemoteSuspended(bool suspended)
++{
++  const auto want = suspended ? WiimoteSource::None : WiimoteSource::Emulated;
++  if (Config::Get(Config::WIIMOTE_1_SOURCE) == want)
++    return;
++  Config::SetCurrent(Config::WIIMOTE_1_SOURCE, want);
++  Wiimote::LoadConfig();
++}
++
++void BackToMain()
++{
++  s_page = Page::Main;
++  s_sel = 0;
++}
++
++void CloseMenu()
++{
++  s_open = false;
++  SetRemoteSuspended(false);
++}
++
++void CycleAspect()
++{
++  AspectMode next = AspectMode::Auto;
++  switch (Config::Get(Config::GFX_ASPECT_RATIO))
++  {
++  case AspectMode::Auto:
++    next = AspectMode::ForceWide;
++    break;
++  case AspectMode::ForceWide:
++    next = AspectMode::ForceStandard;
++    break;
++  case AspectMode::ForceStandard:
++    next = AspectMode::Stretch;
++    break;
++  default:
++    next = AspectMode::Auto;
++    break;
++  }
++  Config::SetCurrent(Config::GFX_ASPECT_RATIO, next);
++}
++
++void CycleShader()
++{
++  ShaderCompilationMode next = ShaderCompilationMode::Synchronous;
++  switch (Config::Get(Config::GFX_SHADER_COMPILATION_MODE))
++  {
++  case ShaderCompilationMode::Synchronous:
++    next = ShaderCompilationMode::SynchronousUberShaders;
++    break;
++  case ShaderCompilationMode::SynchronousUberShaders:
++    next = ShaderCompilationMode::AsynchronousUberShaders;
++    break;
++  case ShaderCompilationMode::AsynchronousUberShaders:
++    next = ShaderCompilationMode::AsynchronousSkipRendering;
++    break;
++  default:
++    next = ShaderCompilationMode::Synchronous;
++    break;
++  }
++  Config::SetCurrent(Config::GFX_SHADER_COMPILATION_MODE, next);
++}
++
++void CycleFilter()
++{
++  TextureFilteringMode next = TextureFilteringMode::Default;
++  switch (Config::Get(Config::GFX_ENHANCE_FORCE_TEXTURE_FILTERING))
++  {
++  case TextureFilteringMode::Default:
++    next = TextureFilteringMode::Nearest;
++    break;
++  case TextureFilteringMode::Nearest:
++    next = TextureFilteringMode::Linear;
++    break;
++  default:
++    next = TextureFilteringMode::Default;
++    break;
++  }
++  Config::SetCurrent(Config::GFX_ENHANCE_FORCE_TEXTURE_FILTERING, next);
++}
++
++void CycleAniso()
++{
++  AnisotropicFilteringMode next = AnisotropicFilteringMode::Default;
++  switch (Config::Get(Config::GFX_ENHANCE_MAX_ANISOTROPY))
++  {
++  case AnisotropicFilteringMode::Default:
++    next = AnisotropicFilteringMode::Force1x;
++    break;
++  case AnisotropicFilteringMode::Force1x:
++    next = AnisotropicFilteringMode::Force2x;
++    break;
++  case AnisotropicFilteringMode::Force2x:
++    next = AnisotropicFilteringMode::Force4x;
++    break;
++  case AnisotropicFilteringMode::Force4x:
++    next = AnisotropicFilteringMode::Force8x;
++    break;
++  case AnisotropicFilteringMode::Force8x:
++    next = AnisotropicFilteringMode::Force16x;
++    break;
++  default:
++    next = AnisotropicFilteringMode::Default;
++    break;
++  }
++  Config::SetCurrent(Config::GFX_ENHANCE_MAX_ANISOTROPY, next);
++}
++
++void CycleSpeed()
++{
++  static constexpr float kSteps[] = {0.01f, 0.05f, 0.10f, 0.25f, 0.50f,
++                                     0.75f, 1.00f, 1.25f, 1.50f, 2.00f};
++  static constexpr int kCount = static_cast<int>(sizeof(kSteps) / sizeof(kSteps[0]));
++
++  const float cur = Config::Get(Config::MAIN_EMULATION_SPEED);
++  int idx = 0;
++  for (int i = 0; i < kCount; ++i)
++  {
++    if (cur > kSteps[i] * 0.99f)
++      idx = i + 1;
++  }
++  Config::SetCurrent(Config::MAIN_EMULATION_SPEED, kSteps[idx % kCount]);
++}
++
++void OnPress(int code)
++{
++  // dArkOS: Hotkey + X opens/closes the menu (matches the ES hotkey scheme).
++  if (code == BTN_WEST && s_key[BTN_MODE])
++  {
++    s_open = !s_open;
++    SetRemoteSuspended(s_open);
++    BackToMain();
++    return;
++  }
++
++  if (!s_open)
++    return;
++
++  const int rows = static_cast<int>(Rows().size());
++
++  if (code == kUp)
++  {
++    s_sel = (s_sel + rows - 1) % rows;
++    return;
++  }
++  if (code == kDown)
++  {
++    s_sel = (s_sel + 1) % rows;
++    return;
++  }
++  if (code == kBack)
++  {
++    if (s_page != Page::Main)
++      BackToMain();
++    else
++      CloseMenu();
++    return;
++  }
++  if (code != kConfirm)
++    return;
++
++  auto& system = Core::System::GetInstance();
++
++  switch (s_page)
++  {
++  case Page::Graphics:
++    switch (s_sel)
++    {
++    case 0:
++      CycleAspect();
++      break;
++    case 1:
++      Config::SetCurrent(Config::GFX_VSYNC, !Config::Get(Config::GFX_VSYNC));
++      break;
++    case 2:
++      CycleShader();
++      break;
++    case 3:
++      Config::SetCurrent(Config::GFX_SHOW_FPS, !Config::Get(Config::GFX_SHOW_FPS));
++      break;
++    case 4:
++      BackToMain();
++      break;
++    }
++    return;
++
++  case Page::Enhancements:
++    switch (s_sel)
++    {
++    case 0:
++      CycleAniso();
++      break;
++    case 1:
++      CycleFilter();
++      break;
++    case 2:
++      Config::SetCurrent(Config::GFX_ENHANCE_DISABLE_COPY_FILTER,
++                         !Config::Get(Config::GFX_ENHANCE_DISABLE_COPY_FILTER));
++      break;
++    case 3:
++      BackToMain();
++      break;
++    }
++    return;
++
++  case Page::Hacks:
++    switch (s_sel)
++    {
++    case 0:
++      Config::SetCurrent(Config::GFX_HACK_EFB_ACCESS_ENABLE,
++                         !Config::Get(Config::GFX_HACK_EFB_ACCESS_ENABLE));
++      break;
++    case 1:
++      Config::SetCurrent(Config::GFX_HACK_EFB_EMULATE_FORMAT_CHANGES,
++                         !Config::Get(Config::GFX_HACK_EFB_EMULATE_FORMAT_CHANGES));
++      break;
++    case 2:
++      Config::SetCurrent(Config::GFX_HACK_DISABLE_COPY_TO_VRAM,
++                         !Config::Get(Config::GFX_HACK_DISABLE_COPY_TO_VRAM));
++      break;
++    case 3:
++      Config::SetCurrent(Config::GFX_HACK_DEFER_EFB_COPIES,
++                         !Config::Get(Config::GFX_HACK_DEFER_EFB_COPIES));
++      break;
++    case 4:
++      Config::SetCurrent(Config::GFX_HACK_IMMEDIATE_XFB,
++                         !Config::Get(Config::GFX_HACK_IMMEDIATE_XFB));
++      break;
++    case 5:
++      Config::SetCurrent(Config::GFX_WIDESCREEN_HACK, !Config::Get(Config::GFX_WIDESCREEN_HACK));
++      break;
++    case 6:
++      BackToMain();
++      break;
++    }
++    return;
++
++  case Page::Audio:
++    switch (s_sel)
++    {
++    case 0:
++    {
++      int v = (Config::Get(Config::MAIN_AUDIO_VOLUME) + 10) % 110;
++      if (v > 100)
++        v = 100;
++      Config::SetCurrent(Config::MAIN_AUDIO_VOLUME, v);
++      break;
++    }
++    case 1:
++      Config::SetCurrent(Config::MAIN_DSP_HLE, !Config::Get(Config::MAIN_DSP_HLE));
++      break;
++    case 2:
++      Config::SetCurrent(Config::MAIN_DSP_THREAD, !Config::Get(Config::MAIN_DSP_THREAD));
++      break;
++    case 3:
++      BackToMain();
++      break;
++    }
++    return;
++
++  case Page::Emulation:
++    switch (s_sel)
++    {
++    case 0:
++      CycleSpeed();
++      break;
++    case 1:
++      BackToMain();
++      break;
++    }
++    return;
++
++  case Page::Main:
++  default:
++    break;
++  }
++
++  switch (s_sel)
++  {
++  case 0:
++    CloseMenu();
++    break;
++  case 1:
++    State::Save(system, s_slot);
++    break;
++  case 2:
++    State::Load(system, s_slot);
++    break;
++  case 3:
++    s_slot = (s_slot % 10) + 1;
++    break;
++  case 4:
++    s_page = Page::Graphics;
++    s_sel = 0;
++    break;
++  case 5:
++    s_page = Page::Enhancements;
++    s_sel = 0;
++    break;
++  case 6:
++    s_page = Page::Hacks;
++    s_sel = 0;
++    break;
++  case 7:
++    s_page = Page::Audio;
++    s_sel = 0;
++    break;
++  case 8:
++    s_page = Page::Emulation;
++    s_sel = 0;
++    break;
++  case 9:
++    s_zh = !s_zh;
++    SaveLanguage();
++    break;
++  case 10:
++    Core::SaveScreenShot();
++    break;
++  case 11:
++    s_exit_requested = true;
++    break;
++  }
++}
++
++void Poll()
++{
++  if (s_fd < 0)
++  {
++    if (s_tried_open)
++      return;
++    s_tried_open = true;
++    if (!OpenGamepad())
++      return;
++  }
++
++  input_event ev{};
++  while (read(s_fd, &ev, sizeof(ev)) == static_cast<ssize_t>(sizeof(ev)))
++  {
++    if (ev.type != EV_KEY || ev.code > KEY_MAX)
++      continue;
++
++    const bool was = s_key[ev.code];
++    s_key[ev.code] = ev.value != 0;
++    if (!was && s_key[ev.code])
++      OnPress(ev.code);
++  }
++}
++}  // namespace
++
++bool Update()
++{
++  LoadLanguage();
++
++  Poll();
++
++  if (s_open)
++  {
++    std::vector<std::string> lines;
++    lines.push_back(PageTitle());
++    const std::vector<std::string> rows = Rows();
++    for (const auto& row : rows)
++      lines.push_back(row);
++    // lines[0] 是标题，选中项往后挪一位
++    OSD::SetMenu(std::move(lines), s_sel + 1);
++  }
++  else
++  {
++    OSD::ClearMenu();
++  }
++
++  const bool ret = s_exit_requested;
++  s_exit_requested = false;
++  return ret;
++}
++}  // namespace OSDMenu
+diff --git a/Source/Core/DolphinNoGUI/OsdMenu.h b/Source/Core/DolphinNoGUI/OsdMenu.h
+new file mode 100644
+index 0000000000..ad521195c5
+--- /dev/null
++++ b/Source/Core/DolphinNoGUI/OsdMenu.h
+@@ -0,0 +1,10 @@
++// Copyright 2024 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++namespace OSDMenu
++{
++// 每帧调用：读手柄、更新菜单、刷新 OSD。返回 true 表示用户选择了退出。
++bool Update();
++}  // namespace OSDMenu
+diff --git a/Source/Core/DolphinNoGUI/Platform.h b/Source/Core/DolphinNoGUI/Platform.h
+index f4dc8a9474..3b3c869bd0 100644
+--- a/Source/Core/DolphinNoGUI/Platform.h
++++ b/Source/Core/DolphinNoGUI/Platform.h
+@@ -30,6 +30,10 @@ public:
+   // Request an immediate shutdown.
+   void Stop();
+ 
++#if HAVE_DRM
++  static std::unique_ptr<Platform> CreateDRMPlatform();
++#endif
++
+   static std::unique_ptr<Platform> CreateHeadlessPlatform();
+ #ifdef HAVE_X11
+   static std::unique_ptr<Platform> CreateX11Platform();
+diff --git a/Source/Core/DolphinNoGUI/PlatformDRM.cpp b/Source/Core/DolphinNoGUI/PlatformDRM.cpp
+new file mode 100644
+index 0000000000..b945ad7fad
+--- /dev/null
++++ b/Source/Core/DolphinNoGUI/PlatformDRM.cpp
+@@ -0,0 +1,67 @@
++// Copyright 2024 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include <unistd.h>
++
++#include "DolphinNoGUI/OsdMenu.h"
++#include "DolphinNoGUI/Platform.h"
++
++#include "Common/MsgHandler.h"
++#include "Core/ConfigManager.h"
++#include "Core/Core.h"
++#include "Core/State.h"
++#include "Core/System.h"
++
++#include <climits>
++#include <cstdio>
++#include <thread>
++
++#include <fcntl.h>
++#include <sys/types.h>
++
++namespace
++{
++class PlatformDRM : public Platform
++{
++public:
++  void SetTitle(const std::string& string) override;
++  void MainLoop() override;
++
++  WindowSystemInfo GetWindowSystemInfo() const override;
++};
++
++void PlatformDRM::SetTitle(const std::string& string)
++{
++  std::fprintf(stdout, "%s\n", string.c_str());
++}
++
++void PlatformDRM::MainLoop()
++{
++  while (IsRunning())
++  {
++    UpdateRunningFlag();
++    Core::HostDispatchJobs(Core::System::GetInstance());
++
++    if (OSDMenu::Update())
++      RequestShutdown();
++
++    // TODO: Is this sleep appropriate?
++    std::this_thread::sleep_for(std::chrono::milliseconds(1));
++  }
++}
++
++WindowSystemInfo PlatformDRM::GetWindowSystemInfo() const
++{
++  WindowSystemInfo wsi;
++  wsi.type = WindowSystemType::DRM;
++  wsi.display_connection = nullptr;
++  wsi.render_window = nullptr;
++  wsi.render_surface = nullptr;
++  return wsi;
++}
++}  // namespace
++
++std::unique_ptr<Platform> Platform::CreateDRMPlatform()
++{
++  return std::make_unique<PlatformDRM>();
++}
+diff --git a/Source/Core/InputCommon/ControllerInterface/evdev/evdev.cpp b/Source/Core/InputCommon/ControllerInterface/evdev/evdev.cpp
+index fc10325fa0..28edd62d76 100644
+--- a/Source/Core/InputCommon/ControllerInterface/evdev/evdev.cpp
++++ b/Source/Core/InputCommon/ControllerInterface/evdev/evdev.cpp
+@@ -432,6 +432,65 @@ InputBackend::InputBackend(ControllerInterface* controller_interface)
+   StartHotplugThread();
+ }
+ 
++struct joypad_udev_entry
++{
++   const char *devnode;
++   struct udev_device *dev;
++};
++
++int isNumber(const char *s) {
++  int n;
++
++  if(strlen(s) == 0) {
++    return 0;
++  }
++
++  for(n=0; n<strlen(s); n++) {
++    if(!(s[n] == '0' || s[n] == '1' || s[n] == '2' || s[n] == '3' || s[n] == '4' ||
++	 s[n] == '5' || s[n] == '6' || s[n] == '7' || s[n] == '8' || s[n] == '9'))
++      return 0;
++  }
++  return 1;
++}
++
++// compare /dev/input/eventX and /dev/input/eventY where X and Y are numbers
++int strcmp_events(const char* x, const char* y) {
++
++  // find a common string
++  int n, common, is_number;
++  int a, b;
++
++  n=0;
++  while(x[n] == y[n] && x[n] != '\0' && y[n] != '\0') {
++    n++;
++  }
++  common = n;
++
++  // check if remaining string is a number
++  is_number = 1;
++  if(isNumber(x+common) == 0) is_number = 0;
++  if(isNumber(y+common) == 0) is_number = 0;
++
++  if(is_number == 1) {
++    a = atoi(x+common);
++    b = atoi(y+common);
++
++    if(a == b) return  0;
++    if(a < b)  return -1;
++    return 1;
++  } else {
++    return strcmp(x, y);
++  }
++}
++
++/* Used for sorting devnodes to appear in the correct order */
++static int sort_devnodes(const void *a, const void *b)
++{
++  const struct joypad_udev_entry *aa = (const struct joypad_udev_entry *) a;
++  const struct joypad_udev_entry *bb = (const struct joypad_udev_entry *) b;
++   return strcmp_events(aa->devnode, bb->devnode);
++}
++
+ // Only call this when ControllerInterface::m_devices_population_mutex is locked
+ void InputBackend::PopulateDevices()
+ {
+@@ -444,6 +503,10 @@ void InputBackend::PopulateDevices()
+   // We use udev to iterate over all /dev/input/event* devices.
+   // Note: the Linux kernel is currently limited to just 32 event devices. If
+   // this ever changes, hopefully udev will take care of this.
++  unsigned sorted_count = 0;
++  struct joypad_udev_entry sorted[64];
++  const char* devnode;
++  int i;
+ 
+   udev* const udev = udev_new();
+   ASSERT_MSG(CONTROLLERINTERFACE, udev != nullptr, "Couldn't initialize libudev.");
+@@ -462,11 +525,25 @@ void InputBackend::PopulateDevices()
+ 
+     udev_device* dev = udev_device_new_from_syspath(udev, path);
+ 
+-    if (const char* devnode = udev_device_get_devnode(dev))
+-      AddDeviceNode(devnode);
+-
+-    udev_device_unref(dev);
++    devnode = udev_device_get_devnode(dev);
++    if (devnode != NULL && sorted_count < 64) {
++      sorted[sorted_count].devnode = devnode;
++      sorted[sorted_count].dev     = dev;
++      sorted_count++;
++    } else {
++      udev_device_unref(dev);
++    }
+   }
++
++  /* Sort the udev entries by devnode name so that they are
++   * created in the proper order */
++   qsort(sorted, sorted_count, sizeof(struct joypad_udev_entry), sort_devnodes);
++
++   for (i = 0; i < sorted_count; i++) {
++     AddDeviceNode(sorted[i].devnode);
++     udev_device_unref(sorted[i].dev);
++   }
++
+   udev_enumerate_unref(enumerate);
+   udev_unref(udev);
+ }
+diff --git a/Source/Core/InputCommon/GCPadStatus.h b/Source/Core/InputCommon/GCPadStatus.h
+index e126654b31..91973e9db5 100644
+--- a/Source/Core/InputCommon/GCPadStatus.h
++++ b/Source/Core/InputCommon/GCPadStatus.h
+@@ -26,6 +26,7 @@ enum PadButton
+   PAD_BUTTON_X = 0x0400,
+   PAD_BUTTON_Y = 0x0800,
+   PAD_BUTTON_START = 0x1000,
++  PAD_BUTTON_HOTKEY = 0x2000,
+ };
+ 
+ enum SwitchButton
+diff --git a/Source/Core/VideoBackends/Vulkan/VKGfx.cpp b/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
+index c88e422c98..913343825a 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
+@@ -22,6 +22,7 @@
+ 
+ #include "VideoCommon/DriverDetails.h"
+ #include "VideoCommon/FramebufferManager.h"
++#include "VideoCommon/PostProcessing.h"
+ #include "VideoCommon/Present.h"
+ #include "VideoCommon/RenderState.h"
+ #include "VideoCommon/VideoConfig.h"
+@@ -227,6 +228,12 @@ bool VKGfx::BindBackbuffer(const ClearColor& clear_color)
+   CheckForSurfaceChange();
+   CheckForSurfaceResize();
+ 
++  // The resize callbacks don't fire for the initial surface, so make sure the
++  // landscape offscreen backbuffer (and presenter size) exist on the first frame.
++  const int panel_rotation = GetPanelRotationDegrees();
++  if ((panel_rotation == 90 || panel_rotation == 270) && !m_backbuffer_framebuffer)
++    OnSwapChainResized();
++
+   // Check for exclusive fullscreen request.
+   if (m_swap_chain->GetCurrentFullscreenState() != m_swap_chain->GetNextFullscreenState() &&
+       !m_swap_chain->SetFullscreenState(m_swap_chain->GetNextFullscreenState()))
+@@ -301,8 +308,11 @@ bool VKGfx::BindBackbuffer(const ClearColor& clear_color)
+   m_swap_chain->GetCurrentTexture()->OverrideImageLayout(VK_IMAGE_LAYOUT_UNDEFINED);
+   m_swap_chain->GetCurrentTexture()->TransitionToLayout(
+       g_command_buffer_mgr->GetCurrentCommandBuffer(), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+-  SetAndClearFramebuffer(m_swap_chain->GetCurrentFramebuffer(),
+-                         ClearColor{{0.0f, 0.0f, 0.0f, 1.0f}});
++  if (m_backbuffer_framebuffer)
++    SetAndClearFramebuffer(m_backbuffer_framebuffer.get(), ClearColor{{0.0f, 0.0f, 0.0f, 1.0f}});
++  else
++    SetAndClearFramebuffer(m_swap_chain->GetCurrentFramebuffer(),
++                           ClearColor{{0.0f, 0.0f, 0.0f, 1.0f}});
+   return true;
+ }
+ 
+@@ -311,6 +321,22 @@ void VKGfx::PresentBackbuffer()
+   // End drawing to backbuffer
+   StateTracker::GetInstance()->EndRenderPass();
+ 
++  if (m_backbuffer_framebuffer && m_swap_chain->IsCurrentImageValid())
++  {
++    // Game + OSD were drawn upright into the landscape offscreen backbuffer.
++    // Turn the whole frame into the panel's native (portrait) orientation here.
++    static_cast<VKTexture*>(m_backbuffer_texture.get())
++        ->TransitionToLayout(g_command_buffer_mgr->GetCurrentCommandBuffer(),
++                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++    SetFramebuffer(m_swap_chain->GetCurrentFramebuffer());
++    const MathUtil::Rectangle<int> dst{0, 0, static_cast<int>(m_swap_chain->GetWidth()),
++                                       static_cast<int>(m_swap_chain->GetHeight())};
++    const MathUtil::Rectangle<int> src = m_backbuffer_texture->GetRect();
++    g_presenter->GetPostProcessor()->BlitFromTexture(dst, src, m_backbuffer_texture.get(), -1,
++                                                     GetPanelRotationDegrees());
++    StateTracker::GetInstance()->EndRenderPass();
++  }
++
+   if (m_swap_chain->IsCurrentImageValid())
+   {
+     // Transition the backbuffer to PRESENT_SRC to ensure all commands drawing
+@@ -430,7 +456,34 @@ void VKGfx::OnConfigChanged(u32 bits)
+ 
+ void VKGfx::OnSwapChainResized()
+ {
+-  g_presenter->SetBackbuffer(m_swap_chain->GetWidth(), m_swap_chain->GetHeight());
++  int width = m_swap_chain->GetWidth();
++  int height = m_swap_chain->GetHeight();
++
++  // A panel mounted rotated is a landscape screen from the UI's point of view;
++  // the final present pass turns the image into the native (portrait) mode.
++  const int rotation = GetPanelRotationDegrees();
++  if (rotation == 90 || rotation == 270)
++    std::swap(width, height);
++
++  g_presenter->SetBackbuffer(width, height);
++
++  if (rotation == 90 || rotation == 270)
++  {
++    if (!m_backbuffer_texture || m_backbuffer_texture->GetWidth() != static_cast<u32>(width) ||
++        m_backbuffer_texture->GetHeight() != static_cast<u32>(height))
++    {
++      const TextureConfig config(static_cast<u32>(width), static_cast<u32>(height), 1, 1, 1,
++                                 m_swap_chain->GetTextureFormat(), AbstractTextureFlag_RenderTarget,
++                                 AbstractTextureType::Texture_2DArray);
++      m_backbuffer_texture = CreateTexture(config, "Rotated present backbuffer");
++      m_backbuffer_framebuffer = CreateFramebuffer(m_backbuffer_texture.get(), nullptr, {});
++    }
++  }
++  else
++  {
++    m_backbuffer_framebuffer.reset();
++    m_backbuffer_texture.reset();
++  }
+ }
+ 
+ void VKGfx::BindFramebuffer(VKFramebuffer* fb)
+diff --git a/Source/Core/VideoBackends/Vulkan/VKGfx.h b/Source/Core/VideoBackends/Vulkan/VKGfx.h
+index e044bf59ca..5252c121d0 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKGfx.h
++++ b/Source/Core/VideoBackends/Vulkan/VKGfx.h
+@@ -99,6 +99,11 @@ private:
+   std::unique_ptr<SwapChain> m_swap_chain;
+   float m_backbuffer_scale;
+ 
++  // On a rotated panel the swapchain is portrait; game + OSD render into this
++  // landscape offscreen backbuffer and a final rotated blit fills the swapchain.
++  std::unique_ptr<AbstractTexture> m_backbuffer_texture;
++  std::unique_ptr<AbstractFramebuffer> m_backbuffer_framebuffer;
++
+   // Keep a copy of sampler states to avoid cache lookups every draw
+   std::array<SamplerState, VideoCommon::MAX_PIXEL_SHADER_SAMPLERS> m_sampler_states = {};
+ };
+diff --git a/Source/Core/VideoBackends/Vulkan/VKMain.cpp b/Source/Core/VideoBackends/Vulkan/VKMain.cpp
+index 6338e52e3d..d2bb68a6ce 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKMain.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKMain.cpp
+@@ -142,11 +142,20 @@ bool VideoBackend::Initialize(const WindowSystemInfo& wsi)
+   VulkanContext::PopulateBackendInfo(&g_backend_info);
+   VulkanContext::PopulateBackendInfoAdapters(&g_backend_info, gpu_list);
+ 
++  // Since we haven't called InitializeShared yet, iAdapter may be out of range,
++  // so we have to check it ourselves.
++  size_t selected_adapter_index = static_cast<size_t>(g_Config.iAdapter);
++  if (selected_adapter_index >= gpu_list.size())
++  {
++    WARN_LOG_FMT(VIDEO, "Vulkan adapter index out of range, selecting first adapter.");
++    selected_adapter_index = 0;
++  }
++
+   // We need the surface before we can create a device, as some parameters depend on it.
+   VkSurfaceKHR surface = VK_NULL_HANDLE;
+   if (enable_surface)
+   {
+-    surface = SwapChain::CreateVulkanSurface(instance, wsi);
++    surface = SwapChain::CreateVulkanSurface(instance, gpu_list[selected_adapter_index], wsi);
+     if (surface == VK_NULL_HANDLE)
+     {
+       PanicAlertFmt("Failed to create Vulkan surface.");
+@@ -156,15 +165,6 @@ bool VideoBackend::Initialize(const WindowSystemInfo& wsi)
+     }
+   }
+ 
+-  // Since we haven't called InitializeShared yet, iAdapter may be out of range,
+-  // so we have to check it ourselves.
+-  size_t selected_adapter_index = static_cast<size_t>(g_Config.iAdapter);
+-  if (selected_adapter_index >= gpu_list.size())
+-  {
+-    WARN_LOG_FMT(VIDEO, "Vulkan adapter index out of range, selecting first adapter.");
+-    selected_adapter_index = 0;
+-  }
+-
+   // Now we can create the Vulkan device. VulkanContext takes ownership of the instance and surface.
+   g_vulkan_context =
+       VulkanContext::Create(instance, gpu_list[selected_adapter_index], surface, enable_debug_utils,
+diff --git a/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp b/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
+index 370e22d15c..e451da24e6 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKSwapChain.cpp
+@@ -1,6 +1,8 @@
+ // Copyright 2016 Dolphin Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <cstdio>
++
+ #include "VideoBackends/Vulkan/VKSwapChain.h"
+ 
+ #include <algorithm>
+@@ -36,8 +38,163 @@ SwapChain::~SwapChain()
+   DestroySurface();
+ }
+ 
+-VkSurfaceKHR SwapChain::CreateVulkanSurface(VkInstance instance, const WindowSystemInfo& wsi)
++VkSurfaceKHR SwapChain::CreateVulkanSurface(VkInstance instance, [[maybe_unused]] VkPhysicalDevice physical_device,
++                                            const WindowSystemInfo& wsi)
+ {
++#if defined(VK_USE_PLATFORM_DISPLAY_KHR)
++  if (wsi.type == WindowSystemType::DRM)
++  {
++    // Get the first display
++    uint32_t display_count = 1;
++    VkDisplayPropertiesKHR display_props;
++    if (VkResult err = vkGetPhysicalDeviceDisplayPropertiesKHR(physical_device, &display_count,
++                                                               &display_props);
++        err != VK_SUCCESS && err != VK_INCOMPLETE)
++    {
++      LOG_VULKAN_ERROR(err, "vkGetPhysicalDeviceDisplayPropertiesKHR failed: ");
++      return VK_NULL_HANDLE;
++    }
++
++    // Get the first mode of the display
++    uint32_t mode_count = 0;
++    if (VkResult err = vkGetDisplayModePropertiesKHR(physical_device, display_props.display,
++                                                     &mode_count, nullptr);
++        err != VK_SUCCESS)
++    {
++      LOG_VULKAN_ERROR(err, "vkGetDisplayModePropertiesKHR failed: ");
++      return VK_NULL_HANDLE;
++    }
++
++    if (mode_count == 0)
++    {
++      ERROR_LOG_FMT(VIDEO, "Cannot find any mode for the display!");
++      return VK_NULL_HANDLE;
++    }
++
++    VkDisplayModePropertiesKHR mode_props;
++    mode_count = 1;
++    if (VkResult err = vkGetDisplayModePropertiesKHR(physical_device, display_props.display,
++                                                     &mode_count, &mode_props);
++        err != VK_SUCCESS && err != VK_INCOMPLETE)
++    {
++      LOG_VULKAN_ERROR(err, "vkGetDisplayModePropertiesKHR failed: ");
++      return VK_NULL_HANDLE;
++    }
++
++    // Get the list of planes
++    uint32_t plane_count = 0;
++    if (VkResult err =
++            vkGetPhysicalDeviceDisplayPlanePropertiesKHR(physical_device, &plane_count, nullptr);
++        err != VK_SUCCESS)
++    {
++      LOG_VULKAN_ERROR(err, "vkGetPhysicalDeviceDisplayPlanePropertiesKHR failed: ");
++      return VK_NULL_HANDLE;
++    }
++
++    if (plane_count == 0)
++    {
++      ERROR_LOG_FMT(VIDEO, "No display planes found!");
++      return VK_NULL_HANDLE;
++    }
++
++    // Find a plane compatible with the display
++    uint32_t compatible_plane_index = UINT32_MAX;
++
++    for (uint32_t plane_index = 0; plane_index < plane_count; plane_index++)
++    {
++      // Query the number of displays supported by the plane
++      display_count = 0;
++      VkResult err = vkGetDisplayPlaneSupportedDisplaysKHR(physical_device, plane_index,
++                                                           &display_count, nullptr);
++      if (err != VK_SUCCESS)
++      {
++        LOG_VULKAN_ERROR(err, "vkGetDisplayPlaneSupportedDisplaysKHR (count query) failed: ");
++        return VK_NULL_HANDLE;
++      }
++
++      if (display_count == 0)
++        continue;  // Skip planes that support no displays
++
++      // Allocate memory to hold the supported displays
++      std::vector<VkDisplayKHR> displays(display_count);
++      err = vkGetDisplayPlaneSupportedDisplaysKHR(physical_device, plane_index, &display_count,
++                                                  displays.data());
++      if (err != VK_SUCCESS)
++      {
++        LOG_VULKAN_ERROR(err, "vkGetDisplayPlaneSupportedDisplaysKHR (fetch displays) failed: ");
++        return VK_NULL_HANDLE;
++      }
++
++      // Check if the target display is among the supported displays
++      if (std::ranges::find(displays, display_props.display) != displays.end())
++      {
++        compatible_plane_index = plane_index;
++      }
++
++      if (compatible_plane_index != UINT32_MAX)
++        break;  // Exit early if a compatible plane is found
++    }
++
++    if (compatible_plane_index == UINT32_MAX)
++    {
++      ERROR_LOG_FMT(VIDEO, "No compatible plane found for the display!");
++      return VK_NULL_HANDLE;
++    }
++
++    // Get capabilities of the compatible plane
++    VkDisplayPlaneCapabilitiesKHR plane_capabilities;
++    if (VkResult err = vkGetDisplayPlaneCapabilitiesKHR(
++            physical_device, mode_props.displayMode, compatible_plane_index, &plane_capabilities);
++        err != VK_SUCCESS)
++    {
++      LOG_VULKAN_ERROR(err, "vkGetDisplayPlaneCapabilitiesKHR failed: ");
++      return VK_NULL_HANDLE;
++    }
++
++    // Find a supported alpha mode
++    VkDisplayPlaneAlphaFlagBitsKHR alpha_mode = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR;
++    VkDisplayPlaneAlphaFlagBitsKHR alpha_modes[] = {
++        VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR,
++        VK_DISPLAY_PLANE_ALPHA_GLOBAL_BIT_KHR,
++        VK_DISPLAY_PLANE_ALPHA_PER_PIXEL_BIT_KHR,
++        VK_DISPLAY_PLANE_ALPHA_PER_PIXEL_PREMULTIPLIED_BIT_KHR,
++    };
++
++    for (auto& curr_alpha_mode : alpha_modes)
++    {
++      if (plane_capabilities.supportedAlpha & curr_alpha_mode)
++      {
++        alpha_mode = curr_alpha_mode;
++        break;
++      }
++    }
++
++    // Create the display surface
++    VkDisplaySurfaceCreateInfoKHR surface_create_info = {};
++    surface_create_info.sType = VK_STRUCTURE_TYPE_DISPLAY_SURFACE_CREATE_INFO_KHR;
++    surface_create_info.displayMode = mode_props.displayMode;
++    surface_create_info.planeIndex = compatible_plane_index;
++    surface_create_info.planeStackIndex = 0;
++    surface_create_info.transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++    surface_create_info.globalAlpha = 1.0f;
++    surface_create_info.alphaMode = alpha_mode;
++    surface_create_info.imageExtent.width = display_props.physicalResolution.width;
++    surface_create_info.imageExtent.height = display_props.physicalResolution.height;
++
++    VkSurfaceKHR surface;
++    if (VkResult res =
++            vkCreateDisplayPlaneSurfaceKHR(instance, &surface_create_info, nullptr, &surface);
++        res != VK_SUCCESS)
++    {
++      LOG_VULKAN_ERROR(res, "vkCreateDisplayPlaneSurfaceKHR failed: ");
++      return VK_NULL_HANDLE;
++    }
++
++    return surface;
++  }
++
++#endif
++
+ #if defined(VK_USE_PLATFORM_WIN32_KHR)
+   if (wsi.type == WindowSystemType::Windows)
+   {
+@@ -132,7 +289,9 @@ std::unique_ptr<SwapChain> SwapChain::Create(const WindowSystemInfo& wsi, VkSurf
+                                              bool vsync)
+ {
+   std::unique_ptr<SwapChain> swap_chain = std::make_unique<SwapChain>(wsi, surface, vsync);
+-  if (!swap_chain->CreateSwapChain() || !swap_chain->SetupSwapChainImages())
++  const bool cs = swap_chain->CreateSwapChain();
++  const bool si = cs && swap_chain->SetupSwapChainImages();
++  if (!cs || !si)
+     return nullptr;
+ 
+   return swap_chain;
+@@ -577,7 +736,8 @@ bool SwapChain::RecreateSurface(void* native_handle)
+ 
+   // Re-create the surface with the new native handle
+   m_wsi.render_surface = native_handle;
+-  m_surface = CreateVulkanSurface(g_vulkan_context->GetVulkanInstance(), m_wsi);
++  m_surface = CreateVulkanSurface(g_vulkan_context->GetVulkanInstance(),
++                                  g_vulkan_context->GetPhysicalDevice(), m_wsi);
+   if (m_surface == VK_NULL_HANDLE)
+     return false;
+ 
+diff --git a/Source/Core/VideoBackends/Vulkan/VKSwapChain.h b/Source/Core/VideoBackends/Vulkan/VKSwapChain.h
+index 17334dbf97..2bc81bd888 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKSwapChain.h
++++ b/Source/Core/VideoBackends/Vulkan/VKSwapChain.h
+@@ -25,7 +25,8 @@ public:
+   ~SwapChain();
+ 
+   // Creates a vulkan-renderable surface for the specified window handle.
+-  static VkSurfaceKHR CreateVulkanSurface(VkInstance instance, const WindowSystemInfo& wsi);
++  static VkSurfaceKHR CreateVulkanSurface(VkInstance instance, VkPhysicalDevice physical_device,
++                                          const WindowSystemInfo& wsi);
+ 
+   // Create a new swap chain from a pre-existing surface.
+   static std::unique_ptr<SwapChain> Create(const WindowSystemInfo& wsi, VkSurfaceKHR surface,
+diff --git a/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp b/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp
+index bd4c823e6a..15b3bd7d9b 100644
+--- a/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VulkanContext.cpp
+@@ -363,6 +363,20 @@ bool VulkanContext::SelectInstanceExtensions(std::vector<const char*>* extension
+     return false;
+   }
+ #endif
++
++#if defined(VK_USE_PLATFORM_DISPLAY_KHR)
++  if (wstype == WindowSystemType::DRM)
++  {
++    if (!AddExtension(VK_KHR_DISPLAY_EXTENSION_NAME, true))
++    {
++      return false;
++    }
++    if (!AddExtension(VK_KHR_SURFACE_EXTENSION_NAME, true))
++    {
++      return false;
++    }
++  }
++#endif
+ #if defined(VK_USE_PLATFORM_ANDROID_KHR)
+   if (wstype == WindowSystemType::Android &&
+       !AddExtension(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME, true))
+diff --git a/Source/Core/VideoBackends/Vulkan/VulkanEntryPoints.inl b/Source/Core/VideoBackends/Vulkan/VulkanEntryPoints.inl
+index d716ce49d2..da46ece849 100644
+--- a/Source/Core/VideoBackends/Vulkan/VulkanEntryPoints.inl
++++ b/Source/Core/VideoBackends/Vulkan/VulkanEntryPoints.inl
+@@ -49,6 +49,15 @@ VULKAN_INSTANCE_ENTRY_POINT(vkCreateXlibSurfaceKHR, false)
+ VULKAN_INSTANCE_ENTRY_POINT(vkGetPhysicalDeviceXlibPresentationSupportKHR, false)
+ #endif
+ 
++#if defined(VK_USE_PLATFORM_DISPLAY_KHR)
++VULKAN_INSTANCE_ENTRY_POINT(vkCreateDisplayPlaneSurfaceKHR, false)
++VULKAN_INSTANCE_ENTRY_POINT(vkGetDisplayPlaneCapabilitiesKHR, false)
++VULKAN_INSTANCE_ENTRY_POINT(vkGetPhysicalDeviceDisplayPlanePropertiesKHR, false)
++VULKAN_INSTANCE_ENTRY_POINT(vkGetDisplayPlaneSupportedDisplaysKHR, false)
++VULKAN_INSTANCE_ENTRY_POINT(vkGetDisplayModePropertiesKHR, false)
++VULKAN_INSTANCE_ENTRY_POINT(vkGetPhysicalDeviceDisplayPropertiesKHR, false)
++#endif
++
+ #if defined(VK_USE_PLATFORM_ANDROID_KHR)
+ VULKAN_INSTANCE_ENTRY_POINT(vkCreateAndroidSurfaceKHR, false)
+ #endif
+diff --git a/Source/Core/VideoBackends/Vulkan/VulkanLoader.h b/Source/Core/VideoBackends/Vulkan/VulkanLoader.h
+index 33784d5d2e..13ad118f77 100644
+--- a/Source/Core/VideoBackends/Vulkan/VulkanLoader.h
++++ b/Source/Core/VideoBackends/Vulkan/VulkanLoader.h
+@@ -9,6 +9,10 @@
+ #define VK_USE_PLATFORM_WIN32_KHR
+ #endif
+ 
++#if defined(HAVE_DRM)
++#define VK_USE_PLATFORM_DISPLAY_KHR
++#endif
++
+ #if defined(HAVE_X11)
+ #define VK_USE_PLATFORM_XLIB_KHR
+ #endif
+diff --git a/Source/Core/VideoCommon/OnScreenDisplay.cpp b/Source/Core/VideoCommon/OnScreenDisplay.cpp
+index 8ab5463d3d..90c29a81d8 100644
+--- a/Source/Core/VideoCommon/OnScreenDisplay.cpp
++++ b/Source/Core/VideoCommon/OnScreenDisplay.cpp
+@@ -4,6 +4,7 @@
+ #include "VideoCommon/OnScreenDisplay.h"
+ 
+ #include <algorithm>
++#include <cfloat>
+ #include <atomic>
+ #include <map>
+ #include <mutex>
+@@ -86,6 +87,10 @@ static float DrawMessage(int index, Message& msg, const ImVec2& position, int ti
+                        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoNav |
+                        ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing))
+   {
++    // dArkOS: 菜单用双倍字号，小面板上默认字号几乎看不清
++    if (msg.text.rfind("Dolphin Menu", 0) == 0)
++      ImGui::SetWindowFontScale(2.0f);
++
+     if (msg.icon)
+     {
+       if (!msg.texture)
+@@ -152,6 +157,94 @@ void AddMessage(std::string message, u32 ms, u32 argb,
+   s_messages.emplace(MessageType::Typeless, Message(std::move(message), ms, argb, icon));
+ }
+ 
++void ClearTypedMessage(MessageType type)
++{
++  std::lock_guard lock{s_messages_mutex};
++  auto range = s_messages.equal_range(type);
++  for (auto it = range.first; it != range.second; ++it)
++    it->second.should_discard = true;
++}
++
++
++// dArkOS: 居中卡片菜单
++static std::mutex s_menu_mutex;
++static std::vector<std::string> s_menu_lines;
++static int s_menu_sel = -1;
++
++void SetMenu(std::vector<std::string> lines, int selected)
++{
++  std::lock_guard lock{s_menu_mutex};
++  s_menu_lines = std::move(lines);
++  s_menu_sel = selected;
++}
++
++void ClearMenu()
++{
++  std::lock_guard lock{s_menu_mutex};
++  s_menu_lines.clear();
++  s_menu_sel = -1;
++}
++
++static void DrawMenuCard()
++{
++  std::lock_guard lock{s_menu_mutex};
++  if (s_menu_sel < 0 || s_menu_lines.empty())
++    return;
++
++  ImGuiIO& io = ImGui::GetIO();
++  ImDrawList* dl = ImGui::GetForegroundDrawList();
++  ImFont* font = io.Fonts->Fonts.empty() ? ImGui::GetFont() : io.Fonts->Fonts[0];
++
++  // 字号按最大页（12 行）一次算定，所有页面保持一致
++  constexpr float kMaxMenuHeightRatio = 0.86f;
++  constexpr float kMaxRows = 12.0f;
++  const float scale = 2.2f;
++#if defined(IMGUI_VERSION_NUM) && IMGUI_VERSION_NUM >= 19200
++  float font_size = font->LegacySize * scale;
++#else
++  float font_size = font->FontSize * scale;
++#endif
++  {
++    const float need = font_size * 1.5f * kMaxRows + font_size * 1.8f;
++    const float max_h = io.DisplaySize.y * kMaxMenuHeightRatio;
++    if (need > max_h && need > 0.0f)
++      font_size *= max_h / need;
++  }
++  const float line_h = font_size * 1.5f;
++  const float pad = font_size * 0.9f;
++
++  float text_w = 0.0f;
++  for (const auto& line : s_menu_lines)
++    text_w = std::max(text_w, font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, line.c_str()).x);
++
++  const float w = text_w + pad * 2.0f;
++  const float h = line_h * static_cast<float>(s_menu_lines.size()) + pad * 1.4f;
++  const ImVec2 origin((io.DisplaySize.x - w) * 0.5f, (io.DisplaySize.y - h) * 0.5f);
++
++  dl->AddRectFilled(origin, ImVec2(origin.x + w, origin.y + h), IM_COL32(0, 0, 0, 200), 14.0f);
++  dl->AddRect(origin, ImVec2(origin.x + w, origin.y + h), IM_COL32(120, 200, 255, 230), 14.0f,
++              0, 2.5f);
++
++  const int sel = s_menu_sel;
++  if (sel >= 0 && sel < static_cast<int>(s_menu_lines.size()))
++  {
++    const float y = origin.y + pad * 0.7f + line_h * static_cast<float>(sel);
++    dl->AddRectFilled(ImVec2(origin.x + pad * 0.35f, y + 2.0f),
++                      ImVec2(origin.x + w - pad * 0.35f, y + line_h - 2.0f),
++                      IM_COL32(40, 110, 180, 210), 8.0f);
++  }
++
++  for (size_t i = 0; i < s_menu_lines.size(); ++i)
++  {
++    const float y = origin.y + pad * 0.7f + line_h * static_cast<float>(i) +
++                    (line_h - font_size) * 0.5f;
++    const bool is_sel = static_cast<int>(i) == sel;
++    dl->AddText(font, font_size, ImVec2(origin.x + pad, y),
++                is_sel ? IM_COL32(255, 255, 255, 255) : IM_COL32(215, 225, 238, 255),
++                s_menu_lines[i].c_str());
++  }
++}
++
+ void DrawMessages()
+ {
+   const bool draw_messages = Config::Get(Config::MAIN_OSD_MESSAGES);
+@@ -188,6 +281,8 @@ void DrawMessages()
+     if (draw_messages)
+       current_y += DrawMessage(index++, msg, ImVec2(current_x, current_y), time_left);
+   }
++
++  DrawMenuCard();
+ }
+ 
+ void ClearMessages()
+diff --git a/Source/Core/VideoCommon/OnScreenDisplay.h b/Source/Core/VideoCommon/OnScreenDisplay.h
+index 2819de5285..f40c62ce4b 100644
+--- a/Source/Core/VideoCommon/OnScreenDisplay.h
++++ b/Source/Core/VideoCommon/OnScreenDisplay.h
+@@ -19,6 +19,9 @@ enum class MessageType
+   NetPlayPing,
+   NetPlayBuffer,
+ 
++  // dArkOS：OSD 菜单占一个独立的 typed slot，每帧替换内容
++  Menu,
++
+   // This entry must be kept last so that persistent typed messages are
+   // displayed before other messages
+   Typeless,
+@@ -45,6 +48,11 @@ void AddMessage(std::string message, u32 ms = Duration::SHORT, u32 argb = Color:
+ void AddTypedMessage(MessageType type, std::string message, u32 ms = Duration::SHORT,
+                      u32 argb = Color::YELLOW,
+                      const VideoCommon::CustomTextureData::ArraySlice::Level* icon = nullptr);
++void ClearTypedMessage(MessageType type);
++
++// dArkOS: 居中卡片式菜单（Azahar 风格）
++void SetMenu(std::vector<std::string> lines, int selected);
++void ClearMenu();
+ 
+ // Draw the current messages on the screen. Only call once per frame.
+ void DrawMessages();
+diff --git a/Source/Core/VideoCommon/OnScreenUI.cpp b/Source/Core/VideoCommon/OnScreenUI.cpp
+index 209e96c9b2..7ac0113c28 100644
+--- a/Source/Core/VideoCommon/OnScreenUI.cpp
++++ b/Source/Core/VideoCommon/OnScreenUI.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "VideoCommon/OnScreenUI.h"
+ 
++#include <filesystem>
++
+ #include "Common/CommonPaths.h"
+ #include "Common/EnumMap.h"
+ #include "Common/FileUtil.h"
+@@ -77,23 +79,33 @@ bool OnScreenUI::Initialize(u32 width, u32 height, float scale)
+ 
+   // Font defaults
+   ImGuiIO& io = ImGui::GetIO();
+-  m_imgui_textures.clear();
+ 
+-  // User supplied font
+-  std::string file = File::GetUserPath(D_LOAD_IDX) + "OSD_Font.ttf";
+-
+-  bool font_exists = File::Exists(file);
+-  if (!font_exists)
++  // Needs both Latin and CJK: DroidSansFallback has CJK but no Latin glyphs.
++  for (const char* cjk_path :
++       {"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
++        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
++        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
++        "/usr/bin/emulationstation/resources/DroidSansFallbackFull.ttf"})
+   {
+-    // Default supplied font
+-    file = File::GetSysDirectory() + DIR_SEP + RESOURCES_DIR + DIR_SEP + "OSD_Font.ttf";
+-    font_exists = File::Exists(file);
++    if (std::filesystem::exists(cjk_path))
++    {
++      io.Fonts->AddFontFromFileTTF(cjk_path, 26.0f, nullptr,
++                                   io.Fonts->GetGlyphRangesChineseFull());
++      break;
++    }
+   }
++  m_imgui_textures.clear();
++
++  // Optional user font from the Load directory. The bundled
++  // Sys/Resources/OSD_Font.ttf is Latin-only and used to overwrite the
++  // CJK-capable font above (and was loaded with size 0 -> broken glyphs).
++  std::string file = File::GetUserPath(D_LOAD_IDX) + "OSD_Font.ttf";
+ 
+-  if (font_exists)
++  if (File::Exists(file))
+   {
+     io.Fonts->Clear();
+-    io.Fonts->AddFontFromFileTTF(file.c_str());
++    io.Fonts->AddFontFromFileTTF(file.c_str(), 26.0f, nullptr,
++                                 io.Fonts->GetGlyphRangesChineseFull());
+   }
+ 
+   // Setup new font management behavior
+diff --git a/Source/Core/VideoCommon/PostProcessing.cpp b/Source/Core/VideoCommon/PostProcessing.cpp
+index b4e80e46ed..013787d3d0 100644
+--- a/Source/Core/VideoCommon/PostProcessing.cpp
++++ b/Source/Core/VideoCommon/PostProcessing.cpp
+@@ -472,7 +472,8 @@ bool PostProcessing::NeedsIntermediaryBuffer() const
+ 
+ void PostProcessing::BlitFromTexture(const MathUtil::Rectangle<int>& dst,
+                                      const MathUtil::Rectangle<int>& src,
+-                                     const AbstractTexture* src_tex, int src_layer)
++                                     const AbstractTexture* src_tex, int src_layer,
++                                     int panel_rotation)
+ {
+   if (g_gfx->GetCurrentFramebuffer()->GetColorFormat() != m_framebuffer_format)
+   {
+@@ -543,7 +544,7 @@ void PostProcessing::BlitFromTexture(const MathUtil::Rectangle<int>& dst,
+ 
+     FillUniformBuffer(src_rect, src_tex, src_layer, g_gfx->GetCurrentFramebuffer()->GetRect(),
+                       present_rect, uniform_staging_buffer->data(), !default_uniform_staging_buffer,
+-                      true);
++                      true, panel_rotation);
+     g_vertex_manager->UploadUtilityUniforms(uniform_staging_buffer->data(),
+                                             static_cast<u32>(uniform_staging_buffer->size()));
+ 
+@@ -594,10 +595,12 @@ void PostProcessing::BlitFromTexture(const MathUtil::Rectangle<int>& dst,
+   {
+     FillUniformBuffer(src_rect, src_tex, src_layer, g_gfx->GetCurrentFramebuffer()->GetRect(),
+                       present_rect, uniform_staging_buffer->data(), !default_uniform_staging_buffer,
+-                      false);
++                      false, panel_rotation);
+     g_vertex_manager->UploadUtilityUniforms(uniform_staging_buffer->data(),
+                                             static_cast<u32>(uniform_staging_buffer->size()));
+ 
++    // dst is already in the target framebuffer's own coordinates; the vertex
++    // shader rotates the sampled image, so no viewport remapping is needed.
+     g_gfx->SetViewportAndScissor(
+         g_gfx->ConvertFramebufferRectangle(dst, g_gfx->GetCurrentFramebuffer()));
+     g_gfx->SetPipeline(final_pipeline);
+@@ -637,6 +640,8 @@ std::string PostProcessing::GetUniformBufferHeader(bool user_post_process) const
+   ss << "  int hdr_output;\n";
+   ss << "  float hdr_paper_white_nits;\n";
+   ss << "  float hdr_sdr_white_nits;\n";
++  // Physical panel rotation (0/90/180/270) applied on the final pass only.
++  ss << "  int panel_rotation;\n";
+ 
+   if (user_post_process)
+   {
+@@ -789,6 +794,17 @@ static std::string GetVertexShaderBody()
+   ss << "void main() {\n";
+   ss << "  v_tex0 = float3(float((id << 1) & 2), float(id & 2), 0.0f);\n";
+   ss << "  opos = float4(v_tex0.xy * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);\n";
++
++  // Rotate the sampled coordinates (not clip space) so a landscape source fills
++  // the portrait target without aspect distortion. Applied only to the final
++  // pass that writes the native swapchain.
++  ss << "  if (intermediary_buffer == 0 && panel_rotation != 0) {\n";
++  ss << "    float2 uv = v_tex0.xy;\n";
++  ss << "    if (panel_rotation == 90) uv = float2(uv.y, 1.0f - uv.x);\n";
++  ss << "    else if (panel_rotation == 270) uv = float2(1.0f - uv.y, uv.x);\n";
++  ss << "    else uv = float2(1.0f - uv.x, 1.0f - uv.y);\n";
++  ss << "    v_tex0 = float3(uv, 0.0f);\n";
++  ss << "  }\n";
+   ss << "  v_tex0 = float3(src_rect.xy + (src_rect.zw * v_tex0.xy), float(src_layer));\n";
+ 
+   // Vulkan Y needs to be inverted on every pass
+@@ -856,6 +872,7 @@ struct BuiltinUniforms
+   s32 hdr_output;
+   float hdr_paper_white_nits;
+   float hdr_sdr_white_nits;
++  s32 panel_rotation;
+ };
+ 
+ size_t PostProcessing::CalculateUniformsSize(bool user_post_process) const
+@@ -869,7 +886,8 @@ void PostProcessing::FillUniformBuffer(const MathUtil::Rectangle<int>& src,
+                                        const AbstractTexture* src_tex, int src_layer,
+                                        const MathUtil::Rectangle<int>& dst,
+                                        const MathUtil::Rectangle<int>& wnd, u8* buffer,
+-                                       bool user_post_process, bool intermediary_buffer)
++                                       bool user_post_process, bool intermediary_buffer,
++                                       int panel_rotation_override)
+ {
+   const float rcp_src_width = 1.0f / src_tex->GetWidth();
+   const float rcp_src_height = 1.0f / src_tex->GetHeight();
+@@ -912,6 +930,11 @@ void PostProcessing::FillUniformBuffer(const MathUtil::Rectangle<int>& src,
+   builtin_uniforms.hdr_paper_white_nits = g_ActiveConfig.color_correction.fHDRPaperWhiteNits;
+   // A value of 1 1 1 usually matches 80 nits in HDR
+   builtin_uniforms.hdr_sdr_white_nits = 80.f;
++  // Only the final pass writes to the native swapchain and gets rotated.
++  builtin_uniforms.panel_rotation =
++      intermediary_buffer ? 0 :
++                            (panel_rotation_override >= 0 ? panel_rotation_override :
++                                                            GetPanelRotationDegrees());
+ 
+   std::memcpy(buffer, &builtin_uniforms, sizeof(builtin_uniforms));
+   buffer += sizeof(builtin_uniforms);
+diff --git a/Source/Core/VideoCommon/PostProcessing.h b/Source/Core/VideoCommon/PostProcessing.h
+index 30a0cac2c2..8f36054521 100644
+--- a/Source/Core/VideoCommon/PostProcessing.h
++++ b/Source/Core/VideoCommon/PostProcessing.h
+@@ -111,7 +111,8 @@ public:
+   void RecompilePipeline();
+ 
+   void BlitFromTexture(const MathUtil::Rectangle<int>& dst, const MathUtil::Rectangle<int>& src,
+-                       const AbstractTexture* src_tex, int src_layer = -1);
++                       const AbstractTexture* src_tex, int src_layer = -1,
++                       int panel_rotation = -1);
+ 
+   bool IsColorCorrectionActive() const;
+   bool NeedsIntermediaryBuffer() const;
+@@ -129,7 +130,7 @@ protected:
+   void FillUniformBuffer(const MathUtil::Rectangle<int>& src, const AbstractTexture* src_tex,
+                          int src_layer, const MathUtil::Rectangle<int>& dst,
+                          const MathUtil::Rectangle<int>& wnd, u8* buffer, bool user_post_process,
+-                         bool intermediary_buffer);
++                         bool intermediary_buffer, int panel_rotation_override = -1);
+ 
+   // Timer for determining our time value
+   Common::Timer m_timer;
+diff --git a/Source/Core/VideoCommon/Present.cpp b/Source/Core/VideoCommon/Present.cpp
+index 41d05f3652..88577b0b63 100644
+--- a/Source/Core/VideoCommon/Present.cpp
++++ b/Source/Core/VideoCommon/Present.cpp
+@@ -880,10 +880,10 @@ void Presenter::RenderXFBToScreen(const MathUtil::Rectangle<int>& target_rc,
+   {
+     // Quad-buffered stereo is annoying on GL.
+     g_gfx->SelectLeftBuffer();
+-    m_post_processor->BlitFromTexture(target_rc, source_rc, source_texture, 0);
++    m_post_processor->BlitFromTexture(target_rc, source_rc, source_texture, 0, 0);
+ 
+     g_gfx->SelectRightBuffer();
+-    m_post_processor->BlitFromTexture(target_rc, source_rc, source_texture, 1);
++    m_post_processor->BlitFromTexture(target_rc, source_rc, source_texture, 1, 0);
+ 
+     g_gfx->SelectMainBuffer();
+   }
+@@ -892,14 +892,16 @@ void Presenter::RenderXFBToScreen(const MathUtil::Rectangle<int>& target_rc,
+   {
+     const auto [left_rc, right_rc] = ConvertStereoRectangle(target_rc);
+ 
+-    m_post_processor->BlitFromTexture(left_rc, source_rc, source_texture, 0);
+-    m_post_processor->BlitFromTexture(right_rc, source_rc, source_texture, 1);
++    m_post_processor->BlitFromTexture(left_rc, source_rc, source_texture, 0, 0);
++    m_post_processor->BlitFromTexture(right_rc, source_rc, source_texture, 1, 0);
+   }
+   // Every other case will be treated the same (stereo or not).
+   // If there's multiple source layers, they should all be copied.
+   else
+   {
+-    m_post_processor->BlitFromTexture(target_rc, source_rc, source_texture);
++    // The XFB lands in the (landscape) backbuffer unrotated; the backend's final
++    // present pass applies the panel rotation to game and OSD together.
++    m_post_processor->BlitFromTexture(target_rc, source_rc, source_texture, -1, 0);
+   }
+ }
+ 
+diff --git a/Source/Core/VideoCommon/VideoConfig.cpp b/Source/Core/VideoCommon/VideoConfig.cpp
+index 13a5a594e7..688fb0857c 100644
+--- a/Source/Core/VideoCommon/VideoConfig.cpp
++++ b/Source/Core/VideoCommon/VideoConfig.cpp
+@@ -4,6 +4,8 @@
+ #include "VideoCommon/VideoConfig.h"
+ 
+ #include <algorithm>
++#include <cstdio>
++#include <cstdlib>
+ #include <optional>
+ 
+ #include "Common/CPUDetect.h"
+@@ -36,6 +38,24 @@
+ VideoConfig g_Config;
+ VideoConfig g_ActiveConfig;
+ BackendInfo g_backend_info;
++
++int GetPanelRotationDegrees()
++{
++  static const int degrees = []() {
++    int deg = 0;
++    if (FILE* pipe = popen("/usr/local/bin/console_detect -o", "r"))
++    {
++      char buf[16] = {};
++      if (fgets(buf, sizeof(buf), pipe))
++        deg = std::atoi(buf);
++      pclose(pipe);
++    }
++    if (deg != 0 && deg != 90 && deg != 180 && deg != 270)
++      deg = 0;
++    return deg;
++  }();
++  return degrees;
++}
+ static std::optional<CPUThreadConfigCallback::ConfigChangedCallbackID>
+     s_config_changed_callback_id = std::nullopt;
+ static Common::EventHook s_check_config_event;
+diff --git a/Source/Core/VideoCommon/VideoConfig.h b/Source/Core/VideoCommon/VideoConfig.h
+index d686135491..500af1a916 100644
+--- a/Source/Core/VideoCommon/VideoConfig.h
++++ b/Source/Core/VideoCommon/VideoConfig.h
+@@ -405,6 +405,10 @@ struct VideoConfig final
+ extern VideoConfig g_Config;
+ extern VideoConfig g_ActiveConfig;
+ 
++// Physical panel rotation reported by console_detect (0/90/180/270), or 0 when
++// the panel is used in its native orientation. Detected once per process.
++int GetPanelRotationDegrees();
++
+ // Called every frame.
+ void UpdateActiveConfig();
+ void CheckForConfigChanges();

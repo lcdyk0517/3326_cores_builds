@@ -1,0 +1,341 @@
+diff --git a/yabause/src/libretro/libretro_core_options_intl.h b/yabause/src/libretro/libretro_core_options_intl.h
+index e25922a8a..4dc543384 100644
+--- a/yabause/src/libretro/libretro_core_options_intl.h
++++ b/yabause/src/libretro/libretro_core_options_intl.h
+@@ -396,102 +396,234 @@ struct retro_core_options_v2 options_ca = {
+ 
+ /* RETRO_LANGUAGE_CHS */
+ 
+-#define YABAUSE_FRAMESKIP_LABEL_CHS "跳帧"
+-#define YABAUSE_FRAMESKIP_INFO_0_CHS NULL
+-#define YABAUSE_FORCE_HLE_BIOS_LABEL_CHS NULL
+-#define YABAUSE_FORCE_HLE_BIOS_INFO_0_CHS NULL
+-#define YABAUSE_ADDON_CARTRIDGE_LABEL_CHS NULL
+-#define YABAUSE_ADDON_CARTRIDGE_INFO_0_CHS NULL
+-#define OPTION_VAL_1M_RAM_CHS NULL
+-#define OPTION_VAL_4M_RAM_CHS NULL
+-#define YABAUSE_MULTITAP_PORT1_LABEL_CHS NULL
+-#define YABAUSE_MULTITAP_PORT1_INFO_0_CHS NULL
+-#define YABAUSE_MULTITAP_PORT2_LABEL_CHS NULL
+-#define YABAUSE_MULTITAP_PORT2_INFO_0_CHS NULL
+-#define YABAUSE_NUMTHREADS_LABEL_CHS NULL
+-#define YABAUSE_NUMTHREADS_INFO_0_CHS NULL
+-
+ struct retro_core_option_v2_category option_cats_chs[] = {
+    { NULL, NULL, NULL },
+ };
+ struct retro_core_option_v2_definition option_defs_chs[] = {
+    {
+       "yabadabadoo_frameskip",
+-      YABAUSE_FRAMESKIP_LABEL_CHS,
++      "跳帧",
+       NULL,
+-      YABAUSE_FRAMESKIP_INFO_0_CHS,
++      "跳过部分帧的渲染以提高性能。'自动'在前端报告音频缓冲区欠载时跳帧。'自动（阈值）'在音频缓冲区占用率低于'跳帧阈值'时跳帧。'固定间隔'每渲染若干帧固定跳过'跳帧间隔'指定的帧数。",
+       NULL,
+       NULL,
+       {
+-         { "disabled", NULL },
+-         { "enabled", NULL },
++         { "disabled",       "禁用" },
++         { "auto",           "自动" },
++         { "auto_threshold", "自动（阈值）" },
++         { "fixed_interval", "固定间隔" },
+          { NULL, NULL},
+       },
+-      "disabled"
++      "auto"
+    },
+    {
+-      "yabadabadoo_force_hle_bios",
+-      YABAUSE_FORCE_HLE_BIOS_LABEL_CHS,
++      "yabadabadoo_frameskip_threshold",
++      "跳帧阈值 (%)",
+       NULL,
+-      YABAUSE_FORCE_HLE_BIOS_INFO_0_CHS,
++      "'跳帧'为'自动（阈值）'时，音频缓冲区占用率低于该百分比（%）即跳帧。数值越高爆音越少，但跳过的帧更多。",
+       NULL,
+       NULL,
+       {
+-         { "disabled", NULL },
+-         { "enabled", NULL },
+-         { NULL, NULL},
++         { "15", NULL },
++         { "18", NULL },
++         { "21", NULL },
++         { "24", NULL },
++         { "27", NULL },
++         { "30", NULL },
++         { "33", NULL },
++         { "36", NULL },
++         { "39", NULL },
++         { "42", NULL },
++         { "45", NULL },
++         { "48", NULL },
++         { "51", NULL },
++         { "54", NULL },
++         { "57", NULL },
++         { "60", NULL },
++         { NULL, NULL },
++      },
++      "33"
++   },
++   {
++      "yabadabadoo_frameskip_interval",
++      "跳帧间隔",
++      NULL,
++      "'固定间隔'模式下每渲染一帧后跳过的帧数（1 = 每 2 帧渲染 1 帧）。'自动'模式下为连续跳帧的最大数量。",
++      NULL,
++      NULL,
++      {
++         { "1", NULL },
++         { "2", NULL },
++         { "3", NULL },
++         { "4", NULL },
++         { "5", NULL },
++         { NULL, NULL },
++      },
++      "2"
++   },
++   {
++      "yabadabadoo_frameskip_sprites",
++      "跳帧：跳过多边形绘制",
++      NULL,
++      "被跳过的帧同时跳过精灵和多边形（VDP1）的绘制。在部分游戏（光明力量 III）中更快，但显示的帧可能混入旧帧的多边形或过场画面，看起来像卡顿、回拉或画面跳动（多数 3D 游戏、精灵过场动画）。'禁用'则与不跳帧完全一致，只绘制实际显示的内容。",
++      NULL,
++      NULL,
++      {
++         { "disabled", "禁用" },
++         { "enabled",  "启用" },
++         { NULL, NULL },
+       },
+       "disabled"
+    },
+    {
+       "yabadabadoo_addon_cartridge",
+-      YABAUSE_ADDON_CARTRIDGE_LABEL_CHS,
++      "扩充卡槽 (需要重新启动)",
+       NULL,
+-      YABAUSE_ADDON_CARTRIDGE_INFO_0_CHS,
++      "模拟扩充 RAM 卡槽。部分游戏必须开启才能运行，另一些游戏开启后性能会提升。",
+       NULL,
+       NULL,
+       {
+-         { "none", "disabled" },
+-         { "1M_ram", OPTION_VAL_1M_RAM_CHS },
+-         { "4M_ram", OPTION_VAL_4M_RAM_CHS },
++         { "none",   "禁用" },
++         { "1M_ram", "1MB 内存" },
++         { "4M_ram", "4MB 内存" },
+          { NULL, NULL},
+       },
+-      "none"
++      "4M_ram"
++   },
++   {
++      "yabadabadoo_bios",
++      "BIOS (需要重新启动)",
++      NULL,
++      "启动时使用哪个土星 BIOS。'自动'像真实主机一样按游戏区域选择（日本：sega_101.bin；美/欧：mpr-17933.bin）。若该文件缺失，则退回 saturn_bios.bin 或另一区域的文件。此选项加入前的版本优先使用日本 BIOS：如果用那时的存档表现异常，请选择'日本'。",
++      NULL,
++      NULL,
++      {
++         { "auto",       "自动（跟随游戏区域）" },
++         { "japan",      "日本" },
++         { "usa_europe", "美/欧" },
++         { NULL, NULL},
++      },
++      "auto"
+    },
+    {
+       "yabadabadoo_multitap_port1",
+-      YABAUSE_MULTITAP_PORT1_LABEL_CHS,
++      "1 号端口六人转接器",
+       NULL,
+-      YABAUSE_MULTITAP_PORT1_INFO_0_CHS,
++      "在 1 号端口启用多手柄转接器。",
+       NULL,
+       NULL,
+       {
+-         { "disabled", NULL },
+-         { "enabled", NULL },
++         { "disabled", "禁用" },
++         { "enabled",  "启用" },
+          { NULL, NULL},
+       },
+       "disabled"
+    },
+    {
+       "yabadabadoo_multitap_port2",
+-      YABAUSE_MULTITAP_PORT2_LABEL_CHS,
++      "2 号端口六人转接器",
+       NULL,
+-      YABAUSE_MULTITAP_PORT2_INFO_0_CHS,
++      "在 2 号端口启用多手柄转接器。",
+       NULL,
+       NULL,
+       {
+-         { "disabled", NULL },
+-         { "enabled", NULL },
++         { "disabled", "禁用" },
++         { "enabled",  "启用" },
+          { NULL, NULL},
+       },
+       "disabled"
+    },
++   {
++      "yabadabadoo_vdp1_draw_timing",
++      "VDP1 绘制时机",
++      NULL,
++      "以 30 fps 或更低帧率运行的游戏（梦精灵、铁甲飞龙、光明力量 III）在何时绘制 3D 画面。'帧变更后'像真实硬件一样在每次帧变更后绘制一次：在这类游戏中快得多，显示的多边形正是变更后立即绘制的那些。'每帧'是旧行为：每帧重新绘制，更慢，多边形可能比背景领先一帧。每帧都有变化的游戏两种方式效果相同。",
++      NULL,
++      NULL,
++      {
++         { "frame_change", "帧变更后" },
++         { "every_frame",  "每帧" },
++         { NULL, NULL },
++      },
++      "frame_change"
++   },
++   {
++      "yabadabadoo_video_standard",
++      "视频标准",
++      NULL,
++      "模拟主机的时序。'自动'跟随光盘：欧洲（PAL）游戏以每秒 50 帧运行（如同 PAL 土星），全速运行的要求也更低。'NTSC' 让所有游戏以 60 帧运行（PAL 游戏会快 20%，与本核心之前的行为一致）。立即生效；另一种时序下制作的存档在加载时会自动转换。",
++      NULL,
++      NULL,
++      {
++         { "auto", "自动" },
++         { "ntsc", "NTSC (60 Hz)" },
++         { "pal",  "PAL (50 Hz)" },
++         { NULL, NULL },
++      },
++      "auto"
++   },
++   {
++      "yabadabadoo_m68k_idle_skip",
++      "音频 CPU 空闲跳过",
++      NULL,
++      "当音频驱动只是在轮询等待工作时（多数游戏的大部分时间都是如此），跳过音频 CPU 的对应耗时，每帧可节省 2-3 毫秒。音符可能比不开启时早或晚几个采样点发声。'禁用'则逐周期运行。",
++      NULL,
++      NULL,
++      {
++         { "enabled",  "启用" },
++         { "disabled", "禁用" },
++         { NULL, NULL },
++      },
++      "enabled"
++   },
++   {
++      "yabadabadoo_sound_thread",
++      "音频 CPU 运行于第二核心",
++      NULL,
++      "把音频 CPU 以及声音芯片的定时器和混音放到第二个 CPU 核心上运行，比主 CPU 落后几个扫描行；主 CPU 触及音频硬件时会等待它，因此游戏和音频表现不变。可为每帧的主线程腾出约 2-3 毫秒。'禁用'则全部在单线程上运行。",
++      NULL,
++      NULL,
++      {
++         { "enabled",  "启用" },
++         { "disabled", "禁用" },
++         { NULL, NULL },
++      },
++      "enabled"
++   },
++   {
++      "yabadabadoo_rotation_line_color",
++      "逐像素旋转行颜色",
++      NULL,
++      "系数表带有行颜色数据的旋转背景（铁甲飞龙的海面雾霭）会像真实硬件一样逐像素取色。'禁用'时每条扫描线只用一种颜色：稍快，但镜头翻滚时雾面会出现一条水平接缝。",
++      NULL,
++      NULL,
++      {
++         { "enabled",  "启用" },
++         { "disabled", "禁用" },
++         { NULL, NULL },
++      },
++      "enabled"
++   },
++   {
++      "yabadabadoo_sh2_timeslice",
++      "SH2 时间片 (需要重新启动)",
++      NULL,
++      "两颗 SH2 CPU 与系统其余部分的同步频率。'扫描线'比'十分之一扫描线'快但精度较低。只影响解释器；动态译码器始终按十分之一扫描线切分。",
++      NULL,
++      NULL,
++      {
++         { "deciline", "十分之一扫描线" },
++         { "line",     "扫描线" },
++         { NULL, NULL },
++      },
++      "line"
++   },
+ #ifdef HAVE_THREADS
+    {
+       "yabadabadoo_numthreads",
+-      YABAUSE_NUMTHREADS_LABEL_CHS,
++      "线程数 (需要重新启动)",
+       NULL,
+-      YABAUSE_NUMTHREADS_INFO_0_CHS,
++      "根据你的 CPU，更改此数值可能提升性能。",
+       NULL,
+       NULL,
+       {
+@@ -505,6 +637,51 @@ struct retro_core_option_v2_definition option_defs_chs[] = {
+       },
+       "4"
+    },
++   {
++      "yabadabadoo_worker_priority",
++      "渲染线程优先级 (需要重新启动)",
++      NULL,
++      "让渲染工作线程以低于模拟线程的优先级运行（3D 工作线程作为不抢占主线程的批量线程），这样在双核 CPU 上模拟可以保住一个核心。'低'在 Miyoo Mini 上更快（仅 Linux）。",
++      NULL,
++      NULL,
++      {
++         { "low",    "低" },
++         { "normal", "正常" },
++         { NULL, NULL},
++      },
++      "low"
++   },
++#endif
++#ifdef YABADABADOO_DEV
++   {
++      "yabadabadoo_dev_session",
++      "会话日志 (开发)",
++      NULL,
++      "把本次会话的日志写入 <存档目录>/yabadabadoo-sessions 以便分析。'计时'：记录每帧耗时。'完整'：还记录输入和精确回放会话所需的全部内容（游戏中开启时会以当前存档状态开头）。",
++      NULL,
++      NULL,
++      {
++         { "disabled", "禁用" },
++         { "timing",   "计时" },
++         { "full",     "完整（可回放）" },
++         { NULL, NULL},
++      },
++      "disabled"
++   },
++   {
++      "yabadabadoo_dev_stats",
++      "屏幕统计 (开发)",
++      NULL,
++      "绘制在画面左下角，每秒刷新：每秒绘制和模拟的帧数、跳帧数；模拟线程与整个进程的 CPU 占用（100 = 一个核心）、最低音频缓冲水位（百分比）。",
++      NULL,
++      NULL,
++      {
++         { "disabled", "禁用" },
++         { "enabled",  "启用" },
++         { NULL, NULL},
++      },
++      "disabled"
++   },
+ #endif
+    { NULL, NULL, NULL, NULL, NULL, NULL, {{0}}, NULL },
+ };
+@@ -513,6 +690,7 @@ struct retro_core_options_v2 options_chs = {
+    option_defs_chs
+ };
+ 
++
+ /* RETRO_LANGUAGE_CHT */
+ 
+ #define YABAUSE_FRAMESKIP_LABEL_CHT "跳幀"

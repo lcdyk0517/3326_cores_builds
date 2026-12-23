@@ -1,0 +1,16 @@
+diff --git a/src/vk/mali_physical_device.c b/src/vk/mali_physical_device.c
+index c76cc66..3262038 100644
+--- a/src/vk/mali_physical_device.c
++++ b/src/vk/mali_physical_device.c
+@@ -1287,7 +1287,10 @@ device_extensions_for_arch(uint32_t arch)
+    ext.EXT_border_color_swizzle = border_color_swizzle_for_arch(arch);
+    ext.EXT_image_2d_view_of_3d = image_2d_view_of_3d_for_arch(arch);
+    ext.EXT_4444_formats = formats_4444_for_arch(arch);
+-   ext.EXT_extended_dynamic_state3 = eds3_for_arch(arch);
++   /* 3326: the Azahar libretro core calls the vkCmdSet*EXT entry points of this
++    * extension as soon as it is listed, but never enables it on the device, so
++    * the loader hands it NULL pointers and it crashes. */
++   ext.EXT_extended_dynamic_state3 = false;
+    ext.EXT_depth_clip_enable = depth_clip_for_arch(arch);
+    /* v7: CPU copies through the image memory's mapping (mali_host_copy.c). */
+    ext.EXT_host_image_copy = arch == 7;

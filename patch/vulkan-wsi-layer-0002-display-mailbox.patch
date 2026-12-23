@@ -1,0 +1,101 @@
+Display backend: add VK_PRESENT_MODE_MAILBOX_KHR, so "vsync off" in apps works.
+When a flip completes, the presentation thread waits for the oldest queued image
+to be rendered, then flips the newest queued image that is already rendered and
+releases the older ones. It never waits for a newer image: with a GPU-bound app
+there is always another one, and nothing would ever be flipped. The surface's
+maximum image count goes from 3 to 4 (one on screen, one mid-flip, one queued,
+one rendering); apps choosing MAILBOX should request 4 images.
+
+diff --git a/wsi/display/surface_properties.cpp b/wsi/display/surface_properties.cpp
+index 8bf7d65..2c806ab 100644
+--- a/wsi/display/surface_properties.cpp
++++ b/wsi/display/surface_properties.cpp
+@@ -37,14 +37,15 @@ namespace display
+ 
+ void surface_properties::populate_present_mode_compatibilities()
+ {
+-   std::array<present_mode_compatibility, 1> compatible_present_modes_list = { present_mode_compatibility{
+-      VK_PRESENT_MODE_FIFO_KHR, 1, { VK_PRESENT_MODE_FIFO_KHR } } };
+-   m_compatible_present_modes = compatible_present_modes<1>(compatible_present_modes_list);
++   std::array<present_mode_compatibility, 2> compatible_present_modes_list = {
++      present_mode_compatibility{ VK_PRESENT_MODE_FIFO_KHR, 1, { VK_PRESENT_MODE_FIFO_KHR } },
++      present_mode_compatibility{ VK_PRESENT_MODE_MAILBOX_KHR, 1, { VK_PRESENT_MODE_MAILBOX_KHR } } };
++   m_compatible_present_modes = compatible_present_modes<2>(compatible_present_modes_list);
+ }
+ 
+ surface_properties::surface_properties(surface *wsi_surface)
+    : m_specific_surface(wsi_surface)
+-   , m_supported_modes({ VK_PRESENT_MODE_FIFO_KHR })
++   , m_supported_modes({ VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_MAILBOX_KHR })
+ {
+    this->surface_properties::populate_present_mode_compatibilities();
+ }
+@@ -58,7 +59,8 @@ VkResult surface_properties::get_surface_capabilities(VkPhysicalDevice physical_
+                                                       VkSurfaceCapabilitiesKHR *pSurfaceCapabilities)
+ {
+    /* Image count limits */
+-   surface_properties_override_params override_params = { 2, 3 };
++   /* 4 lets MAILBOX keep one on screen, one mid-flip, one queued and one rendering */
++   surface_properties_override_params override_params = { 2, 4 };
+    get_surface_capabilities_common(physical_device, pSurfaceCapabilities, &override_params);
+ 
+    if (m_specific_surface != nullptr)
+diff --git a/wsi/display/surface_properties.hpp b/wsi/display/surface_properties.hpp
+index bb31028..a6440f3 100644
+--- a/wsi/display/surface_properties.hpp
++++ b/wsi/display/surface_properties.hpp
+@@ -74,10 +74,10 @@ private:
+    surface *const m_specific_surface;
+ 
+    /* List of supported presentation modes */
+-   std::array<VkPresentModeKHR, 1> m_supported_modes;
++   std::array<VkPresentModeKHR, 2> m_supported_modes;
+ 
+    /* Stores compatible presentation modes */
+-   compatible_present_modes<1> m_compatible_present_modes;
++   compatible_present_modes<2> m_compatible_present_modes;
+ 
+    void get_surface_present_scaling_and_gravity(VkSurfacePresentScalingCapabilitiesEXT *scaling_capabilities) override;
+    void populate_present_mode_compatibilities() override;
+diff --git a/wsi/swapchain_base.cpp b/wsi/swapchain_base.cpp
+index 32440ea..3006bd9 100644
+--- a/wsi/swapchain_base.cpp
++++ b/wsi/swapchain_base.cpp
+@@ -105,6 +105,37 @@ void swapchain_base::page_flip_thread()
+       {
+          WSI_LOG_WARNING("Timeout waiting for image's present fences, retrying..");
+       }
++
++      /* MAILBOX: the previous flip has completed (present_image waits for its event) and this
++       * image is rendered. Replace it with the newest queued image that is rendered too, and
++       * release the ones skipped. Never wait for a newer image here: an application that queues
++       * frames faster than the GPU renders them would then keep this loop from ever flipping. */
++      while (vk_res == VK_SUCCESS && m_present_mode == VK_PRESENT_MODE_MAILBOX_KHR)
++      {
++         util::unique_lock<util::recursive_mutex> lock(m_image_status_mutex);
++         if (!lock)
++         {
++            WSI_LOG_ERROR("Failed to acquire image status lock in page flip thread.");
++            abort();
++         }
++         /* Check size(): front() can return the stale slot of an already popped entry. */
++         if (m_pending_buffer_pool.size() == 0 ||
++             sc_images[m_pending_buffer_pool.front()->image_index].wait_present(0) != VK_SUCCESS)
++         {
++            break;
++         }
++
++         const uint32_t skipped_index = submit_info.image_index;
++         submit_info = *m_pending_buffer_pool.pop_front();
++         /* Each queued image posted the semaphore once, under the same lock as its push. */
++         VkResult sem_res = m_page_flip_semaphore.wait(0);
++         assert(sem_res == VK_SUCCESS);
++         (void)sem_res;
++         assert(m_pending_present_count > 1);
++         --m_pending_present_count;
++         unpresent_image(skipped_index);
++      }
++
+       if (vk_res != VK_SUCCESS)
+       {
+          set_error_state(vk_res);

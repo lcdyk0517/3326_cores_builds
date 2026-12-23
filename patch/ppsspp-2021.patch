@@ -1,0 +1,732 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 169aafaafa..6365fce2b3 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -329,11 +329,11 @@ if(NOT MSVC)
+ 
+ 	set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -g -D_DEBUG")
+ 	set(CMAKE_CXX_FLAGS_MINSIZEREL "${CMAKE_CXX_FLAGS_MINSIZEREL} -Os -D_NDEBUG")
+-	set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O2 -D_NDEBUG")
++	set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -fno-tree-slp-vectorize -D_NDEBUG")
+ 	set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "${CMAKE_CXX_FLAGS_RELWITHDEBINFO} -O2 -g -D_NDEBUG")
+ 	set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -g -D_DEBUG")
+ 	set(CMAKE_C_FLAGS_MINSIZEREL "${CMAKE_C_FLAGS_MINSIZEREL} -Os -D_NDEBUG")
+-	set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O2 -D_NDEBUG")
++	set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -fno-tree-slp-vectorize -D_NDEBUG")
+ 	set(CMAKE_C_FLAGS_RELWITHDEBINFO "${CMAKE_C_FLAGS_RELWITHDEBINFO} -O2 -g -D_NDEBUG")
+ 
+ 	# Disable some warnings
+diff --git a/Common/GPU/Vulkan/VulkanContext.cpp b/Common/GPU/Vulkan/VulkanContext.cpp
+index c9c53b5503..0e8e115473 100644
+--- a/Common/GPU/Vulkan/VulkanContext.cpp
++++ b/Common/GPU/Vulkan/VulkanContext.cpp
+@@ -1,5 +1,6 @@
+ #define __STDC_LIMIT_MACROS
+ 
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstdint>
+ #include <cstring>
+@@ -780,6 +781,198 @@ VkResult VulkanContext::ReinitSurface() {
+ 	case WINDOWSYSTEM_DISPLAY:
+ 	{
+ 		VkDisplaySurfaceCreateInfoKHR display{ VK_STRUCTURE_TYPE_DISPLAY_SURFACE_CREATE_INFO_KHR };
++#if !defined(__LIBRETRO__)
++		/*
++		And when not to use libretro need VkDisplaySurfaceCreateInfoKHR this extension,
++		then you need to use dlopen to read vulkan loader in VulkanLoader.cpp.
++		huangzihan China
++		*/
++
++		if(!vkGetPhysicalDeviceDisplayPropertiesKHR || 
++		   !vkGetPhysicalDeviceDisplayPlanePropertiesKHR || 
++		   !vkGetDisplayModePropertiesKHR || 
++		   !vkGetDisplayPlaneSupportedDisplaysKHR || 
++		   !vkGetDisplayPlaneCapabilitiesKHR ) {
++			_assert_msg_(false, "DISPLAY Vulkan cannot find any vulkan function symbols.");
++			return VK_ERROR_INITIALIZATION_FAILED;
++		}
++
++		//The following code is for reference:
++		// https://github.com/vanfanel/ppsspp
++		// When using the VK_KHR_display extension and not using LIBRETRO, a complete
++		// VkDisplaySurfaceCreateInfoKHR is needed.
++
++		uint32_t display_count;
++		uint32_t plane_count;
++
++		VkDisplayPropertiesKHR *display_props = NULL;
++		VkDisplayPlanePropertiesKHR *plane_props = NULL;
++		VkDisplayModePropertiesKHR* mode_props = NULL;
++
++		VkExtent2D image_size;
++		VkExtent2D mode_size{};
++		// This is the chosen physical_device, it has been chosen elsewhere.
++		VkPhysicalDevice phys_device = physical_devices_[physical_device_];
++		VkDisplayModeKHR display_mode = VK_NULL_HANDLE;
++		VkDisplayPlaneAlphaFlagBitsKHR alpha_mode = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR;
++		uint32_t plane = UINT32_MAX;
++
++		// For now, use the first available (connected) display.
++		int display_index = 0;
++
++		VkResult result;
++		bool ret = false;
++		bool mode_found = false;
++
++		int i, j;
++
++		// 1 physical device can have N displays connected.
++		// Vulkan only counts the connected displays.
++
++		// Get a list of displays on the physical device.
++		display_count = 0;
++		vkGetPhysicalDeviceDisplayPropertiesKHR(phys_device, &display_count, NULL);
++		if (display_count == 0) {
++			_assert_msg_(false, "DISPLAY Vulkan couldn't find any displays.");
++			return VK_ERROR_INITIALIZATION_FAILED;
++		}
++		display_props = new VkDisplayPropertiesKHR[display_count];
++		vkGetPhysicalDeviceDisplayPropertiesKHR(phys_device, &display_count, display_props);
++
++		// Get a list of display planes on the physical device.
++		plane_count = 0;
++		vkGetPhysicalDeviceDisplayPlanePropertiesKHR(phys_device, &plane_count, NULL);
++		if (plane_count == 0) {
++			_assert_msg_(false, "DISPLAY Vulkan couldn't find any planes on the physical device");
++			return VK_ERROR_INITIALIZATION_FAILED;
++
++		}
++		plane_props = new VkDisplayPlanePropertiesKHR[plane_count];
++		vkGetPhysicalDeviceDisplayPlanePropertiesKHR(phys_device, &plane_count, plane_props);
++
++		// Get the Vulkan display we are going to use.	
++		VkDisplayKHR myDisplay = display_props[display_index].display;
++
++		// Get the list of display modes of the display
++		uint32_t mode_count = 0;
++		vkGetDisplayModePropertiesKHR(phys_device, myDisplay, &mode_count, NULL);
++		if (mode_count == 0) {
++			_assert_msg_(false, "DISPLAY Vulkan couldn't find any video modes on the display");
++			return VK_ERROR_INITIALIZATION_FAILED;
++		}
++		mode_props = new VkDisplayModePropertiesKHR[mode_count];
++		vkGetDisplayModePropertiesKHR(phys_device, myDisplay, &mode_count, mode_props);
++
++		// See if there's an appropiate mode available on the display 
++		display_mode = VK_NULL_HANDLE;
++		for (i = 0; i < mode_count; ++i)
++		{
++			const VkDisplayModePropertiesKHR* mode = &mode_props[i];
++
++			if (mode->parameters.visibleRegion.width == pixel_xres &&
++			    mode->parameters.visibleRegion.height == pixel_yres)
++			{
++				display_mode = mode->displayMode;
++				mode_found = true;
++				break;
++			}
++		}
++
++		// No mode of the requested size: the device patch forces a small UI size,
++		// while the panel only offers its native mode. Use the first (preferred) one.
++		if (display_mode == VK_NULL_HANDLE && mode_count > 0) {
++			display_mode = mode_props[0].displayMode;
++			mode_size = mode_props[0].parameters.visibleRegion;
++			mode_found = true;
++		}
++
++		// Free the mode list now.
++		delete [] mode_props;
++
++		// If there are no useable modes found on the display, error out
++		if (display_mode == VK_NULL_HANDLE)
++		{
++			_assert_msg_(false, "DISPLAY Vulkan couldn't find any video modes on the display");
++			return VK_ERROR_INITIALIZATION_FAILED;
++		}
++
++		/* Iterate on the list of planes of the physical device
++		   to find a plane that matches these criteria:
++		   -It must be compatible with the chosen display + mode.
++		   -It isn't currently bound to another display.
++		   -It supports per-pixel alpha, if possible. */
++		for (i = 0; i < plane_count; i++) {
++			uint32_t supported_displays_count = 0;
++			VkDisplayKHR* supported_displays;
++			VkDisplayPlaneCapabilitiesKHR plane_caps;
++
++			/* See if the plane is compatible with the current display. */
++			vkGetDisplayPlaneSupportedDisplaysKHR(phys_device, i, &supported_displays_count, NULL);
++			if (supported_displays_count == 0) {
++				/* This plane doesn't support any displays. Continue to the next plane. */
++				continue;
++			}
++
++			/* Get the list of displays supported by this plane. */
++			supported_displays = new VkDisplayKHR[supported_displays_count];
++			vkGetDisplayPlaneSupportedDisplaysKHR(phys_device, i,
++			    &supported_displays_count, supported_displays);
++
++			/* The plane must be bound to the chosen display, or not in use.
++			   If none of these is true, iterate to another plane. */
++			if ( !( (plane_props[i].currentDisplay == myDisplay) ||
++			        (plane_props[i].currentDisplay == VK_NULL_HANDLE))) 
++				continue;
++
++			/* Iterate the list of displays supported by this plane
++			   in order to find out if the chosen display is among them. */
++			bool plane_supports_display = false;
++			for (j = 0; j < supported_displays_count; j++) {
++				if (supported_displays[j] == myDisplay) {
++					plane_supports_display = true;
++					break;
++				}
++			}
++
++			/* Free the list of displays supported by this plane. */
++			delete [] supported_displays;
++
++			/* If the display is not supported by this plane, iterate to the next plane. */
++			if (!plane_supports_display)
++				continue;
++
++			/* Want a plane that supports the alpha mode we have chosen. */
++			vkGetDisplayPlaneCapabilitiesKHR(phys_device, display_mode, i, &plane_caps);
++			if (plane_caps.supportedAlpha & alpha_mode) {
++				/* Yep, this plane is alright. */
++				plane = i;
++				break;
++			}
++		}
++
++		/* If we couldn't find an appropiate plane, error out. */
++		if (plane == UINT32_MAX) {
++			_assert_msg_(false, "DISPLAY Vulkan couldn't find an appropiate plane");
++			return VK_ERROR_INITIALIZATION_FAILED;
++		}
++	
++		// Finally, create the vulkan surface.
++		// With a fallback mode the image must match it; PPSSPP follows through
++		// the window size-changed event.
++		image_size.width = mode_size.width ? mode_size.width : pixel_xres;
++		image_size.height = mode_size.height ? mode_size.height : pixel_yres;
++
++		display.displayMode = display_mode;
++		display.imageExtent = image_size;
++		display.transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++		display.alphaMode = alpha_mode;
++		display.globalAlpha = 1.0f;
++		display.planeIndex = plane;
++		display.planeStackIndex = plane_props[plane].currentStackIndex;
++		display.pNext = nullptr;
++		delete [] display_props;
++		delete [] plane_props;
++#endif
+ 		display.flags = 0;
+ 		retval = vkCreateDisplayPlaneSurfaceKHR(instance_, &display, nullptr, &surface_);
+ 		break;
+@@ -897,6 +1090,22 @@ int clamp(int x, int a, int b) {
+ 	return x;
+ }
+ 
++static int GetConsoleRotationDegrees() {
++	static int degrees = -1;
++	if (degrees < 0) {
++		degrees = 0;
++		FILE *pipe = popen("/usr/local/bin/console_detect -o", "r");
++		if (pipe) {
++			char buf[16] = {};
++			if (fgets(buf, sizeof(buf), pipe))
++				degrees = atoi(buf);
++			pclose(pipe);
++		}
++		INFO_LOG(G3D, "console_detect -o: %d deg", degrees);
++	}
++	return degrees;
++}
++
+ static std::string surface_transforms_to_string(VkSurfaceTransformFlagsKHR transformFlags) {
+ 	std::string str;
+ 	if (transformFlags & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) str += "IDENTITY ";
+@@ -1020,6 +1229,34 @@ bool VulkanContext::InitSwapchain() {
+ 		preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+ 	}
+ 
++	// Portrait panel with no surface transform support (RK3562 KMS). Rotate the
++	// image with the display matrix, using the angle reported by console_detect.
++	if (preTransform == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) {
++		int degrees = GetConsoleRotationDegrees();
++		switch (degrees) {
++		case 90:
++			g_display_rotation = DisplayRotation::ROTATE_90;
++			g_display_rot_matrix.setRotationZ90();
++			break;
++		case 180:
++			g_display_rotation = DisplayRotation::ROTATE_180;
++			g_display_rot_matrix.setRotationZ180();
++			break;
++		case 270:
++			g_display_rotation = DisplayRotation::ROTATE_270;
++			g_display_rot_matrix.setRotationZ270();
++			break;
++		default:
++			break;
++		}
++		if ((degrees == 90 || degrees == 270) && pixel_xres < pixel_yres) {
++			std::swap(pixel_xres, pixel_yres);
++			std::swap(dp_xres, dp_yres);
++		}
++		if (degrees != 0)
++			INFO_LOG(G3D, "Portrait panel: rotating image %d deg (console_detect), logical %dx%d", degrees, pixel_xres, pixel_yres);
++	}
++
+ 	std::string preTransformStr = surface_transforms_to_string(preTransform);
+ 
+ 	INFO_LOG(G3D, "Transform supported: %s current: %s chosen: %s", supportedTransforms.c_str(), currentTransform.c_str(), preTransformStr.c_str());
+diff --git a/Common/GPU/Vulkan/VulkanLoader.cpp b/Common/GPU/Vulkan/VulkanLoader.cpp
+index 351668f0f8..71f5356614 100644
+--- a/Common/GPU/Vulkan/VulkanLoader.cpp
++++ b/Common/GPU/Vulkan/VulkanLoader.cpp
+@@ -188,6 +188,11 @@ PFN_vkCreateWaylandSurfaceKHR vkCreateWaylandSurfaceKHR;
+ #endif
+ #if defined(VK_USE_PLATFORM_DISPLAY_KHR)
+ PFN_vkCreateDisplayPlaneSurfaceKHR vkCreateDisplayPlaneSurfaceKHR;
++PFN_vkGetPhysicalDeviceDisplayPropertiesKHR vkGetPhysicalDeviceDisplayPropertiesKHR;
++PFN_vkGetPhysicalDeviceDisplayPlanePropertiesKHR vkGetPhysicalDeviceDisplayPlanePropertiesKHR;
++PFN_vkGetDisplayModePropertiesKHR vkGetDisplayModePropertiesKHR;
++PFN_vkGetDisplayPlaneSupportedDisplaysKHR vkGetDisplayPlaneSupportedDisplaysKHR;
++PFN_vkGetDisplayPlaneCapabilitiesKHR vkGetDisplayPlaneCapabilitiesKHR;
+ #endif
+ 
+ PFN_vkDestroySurfaceKHR vkDestroySurfaceKHR;
+@@ -543,6 +548,11 @@ void VulkanLoadInstanceFunctions(VkInstance instance, const VulkanExtensions &en
+ #endif
+ #if defined(VK_USE_PLATFORM_DISPLAY_KHR)
+ 	LOAD_INSTANCE_FUNC(instance, vkCreateDisplayPlaneSurfaceKHR);
++	LOAD_INSTANCE_FUNC(instance, vkGetPhysicalDeviceDisplayPropertiesKHR);
++	LOAD_INSTANCE_FUNC(instance, vkGetPhysicalDeviceDisplayPlanePropertiesKHR);
++	LOAD_INSTANCE_FUNC(instance, vkGetDisplayModePropertiesKHR);
++	LOAD_INSTANCE_FUNC(instance, vkGetDisplayPlaneSupportedDisplaysKHR);
++	LOAD_INSTANCE_FUNC(instance, vkGetDisplayPlaneCapabilitiesKHR);
+ #endif
+ 
+ 	LOAD_INSTANCE_FUNC(instance, vkDestroySurfaceKHR);
+diff --git a/Common/GPU/Vulkan/VulkanLoader.h b/Common/GPU/Vulkan/VulkanLoader.h
+index c91c896a82..1eada1b30d 100644
+--- a/Common/GPU/Vulkan/VulkanLoader.h
++++ b/Common/GPU/Vulkan/VulkanLoader.h
+@@ -187,6 +187,11 @@ extern PFN_vkCreateWaylandSurfaceKHR vkCreateWaylandSurfaceKHR;
+ #endif
+ #if defined(VK_USE_PLATFORM_DISPLAY_KHR)
+ extern PFN_vkCreateDisplayPlaneSurfaceKHR vkCreateDisplayPlaneSurfaceKHR;
++extern PFN_vkGetPhysicalDeviceDisplayPropertiesKHR vkGetPhysicalDeviceDisplayPropertiesKHR;
++extern PFN_vkGetPhysicalDeviceDisplayPlanePropertiesKHR vkGetPhysicalDeviceDisplayPlanePropertiesKHR;
++extern PFN_vkGetDisplayModePropertiesKHR vkGetDisplayModePropertiesKHR;
++extern PFN_vkGetDisplayPlaneSupportedDisplaysKHR vkGetDisplayPlaneSupportedDisplaysKHR;
++extern PFN_vkGetDisplayPlaneCapabilitiesKHR vkGetDisplayPlaneCapabilitiesKHR;
+ #endif
+ 
+ extern PFN_vkDestroySurfaceKHR vkDestroySurfaceKHR;
+diff --git a/Common/GPU/Vulkan/VulkanQueueRunner.cpp b/Common/GPU/Vulkan/VulkanQueueRunner.cpp
+index 584600e45b..f5b8c6151c 100644
+--- a/Common/GPU/Vulkan/VulkanQueueRunner.cpp
++++ b/Common/GPU/Vulkan/VulkanQueueRunner.cpp
+@@ -1246,6 +1246,58 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
+ 	int lastStencilCompareMask = -1;
+ 	int lastStencilReference = -1;
+ 
++	bool descriptorSetValid = false;
++	VkPipelineLayout lastDescriptorLayout = VK_NULL_HANDLE;
++	VkDescriptorSet lastDescriptorSet = VK_NULL_HANDLE;
++	uint32_t lastNumUboOffsets = 0;
++	uint32_t lastUboOffsets[3]{};
++	auto bindDescriptorSet = [&](VkPipelineLayout layout, VkDescriptorSet set, uint32_t count, const uint32_t *offsets) {
++		_dbg_assert_(count <= 3);
++		bool matches = descriptorSetValid && lastDescriptorLayout == layout && lastDescriptorSet == set && lastNumUboOffsets == count;
++		for (uint32_t i = 0; matches && i < count; ++i) {
++			matches = lastUboOffsets[i] == offsets[i];
++		}
++		if (matches) {
++			return;
++		}
++		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, count, offsets);
++		lastDescriptorLayout = layout;
++		lastDescriptorSet = set;
++		lastNumUboOffsets = count;
++		for (uint32_t i = 0; i < count; ++i) {
++			lastUboOffsets[i] = offsets[i];
++		}
++		descriptorSetValid = true;
++	};
++
++	bool vertexBufferValid = false;
++	VkBuffer lastVertexBuffer = VK_NULL_HANDLE;
++	VkDeviceSize lastVertexOffset = 0;
++	auto bindVertexBuffer = [&](VkBuffer buffer, VkDeviceSize offset) {
++		if (vertexBufferValid && lastVertexBuffer == buffer && lastVertexOffset == offset) {
++			return;
++		}
++		vkCmdBindVertexBuffers(cmd, 0, 1, &buffer, &offset);
++		lastVertexBuffer = buffer;
++		lastVertexOffset = offset;
++		vertexBufferValid = true;
++	};
++
++	bool indexBufferValid = false;
++	VkBuffer lastIndexBuffer = VK_NULL_HANDLE;
++	VkDeviceSize lastIndexOffset = 0;
++	VkIndexType lastIndexType = VK_INDEX_TYPE_UINT16;
++	auto bindIndexBuffer = [&](VkBuffer buffer, VkDeviceSize offset, VkIndexType indexType) {
++		if (indexBufferValid && lastIndexBuffer == buffer && lastIndexOffset == offset && lastIndexType == indexType) {
++			return;
++		}
++		vkCmdBindIndexBuffer(cmd, buffer, offset, indexType);
++		lastIndexBuffer = buffer;
++		lastIndexOffset = offset;
++		lastIndexType = indexType;
++		indexBufferValid = true;
++	};
++
+ 	for (const auto &c : commands) {
+ 		switch (c.cmd) {
+ 		case VKRRenderCommand::REMOVED:
+@@ -1254,6 +1306,7 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
+ 		case VKRRenderCommand::BIND_PIPELINE:
+ 			if (c.pipeline.pipeline != lastPipeline) {
+ 				vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c.pipeline.pipeline);
++				descriptorSetValid = false;
+ 				lastPipeline = c.pipeline.pipeline;
+ 				// Reset dynamic state so it gets refreshed with the new pipeline.
+ 				lastStencilWriteMask = -1;
+@@ -1325,16 +1378,16 @@ void VulkanQueueRunner::PerformRenderPass(const VKRStep &step, VkCommandBuffer c
+ 			break;
+ 
+ 		case VKRRenderCommand::DRAW_INDEXED:
+-			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c.drawIndexed.pipelineLayout, 0, 1, &c.drawIndexed.ds, c.drawIndexed.numUboOffsets, c.drawIndexed.uboOffsets);
+-			vkCmdBindIndexBuffer(cmd, c.drawIndexed.ibuffer, c.drawIndexed.ioffset, c.drawIndexed.indexType);
+-			vkCmdBindVertexBuffers(cmd, 0, 1, &c.drawIndexed.vbuffer, &c.drawIndexed.voffset);
++			bindDescriptorSet(c.drawIndexed.pipelineLayout, c.drawIndexed.ds, c.drawIndexed.numUboOffsets, c.drawIndexed.uboOffsets);
++			bindIndexBuffer(c.drawIndexed.ibuffer, c.drawIndexed.ioffset, c.drawIndexed.indexType);
++			bindVertexBuffer(c.drawIndexed.vbuffer, c.drawIndexed.voffset);
+ 			vkCmdDrawIndexed(cmd, c.drawIndexed.count, c.drawIndexed.instances, 0, 0, 0);
+ 			break;
+ 
+ 		case VKRRenderCommand::DRAW:
+-			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c.draw.pipelineLayout, 0, 1, &c.draw.ds, c.draw.numUboOffsets, c.draw.uboOffsets);
++			bindDescriptorSet(c.draw.pipelineLayout, c.draw.ds, c.draw.numUboOffsets, c.draw.uboOffsets);
+ 			if (c.draw.vbuffer) {
+-				vkCmdBindVertexBuffers(cmd, 0, 1, &c.draw.vbuffer, &c.draw.voffset);
++				bindVertexBuffer(c.draw.vbuffer, c.draw.voffset);
+ 			}
+ 			vkCmdDraw(cmd, c.draw.count, 1, c.draw.offset, 0);
+ 			break;
+diff --git a/Core/Config.cpp b/Core/Config.cpp
+index 305098f47c..494ec3f295 100644
+--- a/Core/Config.cpp
++++ b/Core/Config.cpp
+@@ -867,6 +867,7 @@ static ConfigSetting graphicsSettings[] = {
+ #if defined(USING_WIN_UI)
+ 	ConfigSetting("RestartRequired", &g_Config.bRestartRequired, false, false),
+ #endif
++	ReportedConfigSetting("ForceMaxEmulatedFPS", &g_Config.iForceMaxEmulatedFPS, 0, true, true),
+ 
+ 	// Most low-performance (and many high performance) mobile GPUs do not support aniso anyway so defaulting to 4 is fine.
+ 	ConfigSetting("AnisotropyLevel", &g_Config.iAnisotropyLevel, 4, true, true),
+@@ -1435,9 +1436,9 @@ void Config::Load(const char *iniFileName, const char *controllerIniFilename) {
+ 	}
+ 
+ 	// Automatically silence secondary instances. Could be an option I guess, but meh.
+-	if (PPSSPP_ID > 1) {
+-		g_Config.iGlobalVolume = 0;
+-	}
++	//if (PPSSPP_ID > 1) {
++		//g_Config.iGlobalVolume = 0;
++	//}
+ 
+ 	// Automatically switch away from deprecated setting value.
+ 	if (iTexScalingLevel <= 0) {
+diff --git a/Core/Config.h b/Core/Config.h
+index 7bbbf27984..f31ca28053 100644
+--- a/Core/Config.h
++++ b/Core/Config.h
+@@ -204,6 +204,7 @@ struct Config {
+ 	bool bTexHardwareScaling;
+ 	int iFpsLimit1;
+ 	int iFpsLimit2;
++	int iForceMaxEmulatedFPS;
+ 	int iMaxRecent;
+ 	int iCurrentStateSlot;
+ 	int iRewindFlipFrequency;
+diff --git a/Core/Core.cpp b/Core/Core.cpp
+index b6af6456fd..3f9f49e542 100644
+--- a/Core/Core.cpp
++++ b/Core/Core.cpp
+@@ -169,8 +169,8 @@ bool UpdateScreenScale(int width, int height) {
+ 	g_dpi_scale_y = 96.0f / g_dpi;
+ #else
+ 	g_dpi = 96.0f;
+-	g_dpi_scale_x = 1.0f;
+-	g_dpi_scale_y = 1.0f;
++	g_dpi_scale_x = 1.40f;
++	g_dpi_scale_y = 1.40f;
+ #endif
+ 	g_dpi_scale_real_x = g_dpi_scale_x;
+ 	g_dpi_scale_real_y = g_dpi_scale_y;
+diff --git a/Core/HLE/sceDisplay.cpp b/Core/HLE/sceDisplay.cpp
+index 0f14f7169d..ff35de54a0 100644
+--- a/Core/HLE/sceDisplay.cpp
++++ b/Core/HLE/sceDisplay.cpp
+@@ -1011,8 +1011,13 @@ u32 sceDisplaySetFramebuf(u32 topaddr, int linesize, int pixelformat, int sync)
+ 	hleEatCycles(290);
+ 
+ 	s64 delayCycles = 0;
++
++	int MaxFPS = g_Config.iForceMaxEmulatedFPS;
++	if (MaxFPS == 0 && PSP_CoreParameter().compat.flags().ForceMax60FPS) {
++		MaxFPS = 60;
++	}
+ 	// Don't count transitions between display off and display on.
+-	if (topaddr != 0 && topaddr != framebuf.topaddr && framebuf.topaddr != 0 && PSP_CoreParameter().compat.flags().ForceMax60FPS) {
++	if (topaddr != 0 && topaddr != framebuf.topaddr && framebuf.topaddr != 0 && MaxFPS > 0) {
+ 		// sceDisplaySetFramebuf() isn't supposed to delay threads at all.  This is a hack.
+ 		// So let's only delay when it's more than 1ms.
+ 		const s64 FLIP_DELAY_CYCLES_MIN = usToCycles(1000);
+@@ -1036,7 +1041,7 @@ u32 sceDisplaySetFramebuf(u32 topaddr, int linesize, int pixelformat, int sync)
+ 		}
+ 
+ 		// 1001 to account for NTSC timing (59.94 fps.)
+-		u64 expected = msToCycles(1001) / 60 - LEEWAY_CYCLES_PER_FLIP;
++		u64 expected = msToCycles(1001) / MaxFPS - LEEWAY_CYCLES_PER_FLIP;
+ 		lastFlipCycles = now;
+ 		nextFlipCycles = std::max(lastFlipCycles, nextFlipCycles) + expected;
+ 	}
+diff --git a/Core/HW/MediaEngine.cpp b/Core/HW/MediaEngine.cpp
+index e845f5cadc..22bb88fd75 100644
+--- a/Core/HW/MediaEngine.cpp
++++ b/Core/HW/MediaEngine.cpp
+@@ -316,7 +316,7 @@ bool MediaEngine::openContext(bool keepReadPos) {
+ 	}
+ 	av_dict_free(&open_opt);
+ 
+-	if (!SetupStreams()) {
++	if (true) {
+ 		// Fallback to old behavior.  Reads too much and corrupts when game doesn't read fast enough.
+ 		// SetupStreams sometimes work for newer FFmpeg 3.1+ now, but sometimes framerate is missing.
+ 		WARN_LOG_REPORT_ONCE(setupStreams, ME, "Failed to read valid video stream data from header");
+diff --git a/Core/Instance.cpp b/Core/Instance.cpp
+index b8ecfd8d41..e09f8ba443 100644
+--- a/Core/Instance.cpp
++++ b/Core/Instance.cpp
+@@ -118,6 +118,11 @@ int GetInstancePeerCount() {
+ // Get current number of instance of PPSSPP running.
+ // Must be called only once during init.
+ void InitInstanceCounter() {
++	// This console runs one PPSSPP at a time. A counter left behind by an instance
++	// that was killed (the hotkey daemon does that) would make every later run "not
++	// the first instance": the Backend option greys out and settings stop saving.
++	PPSSPP_ID = 1;
++	return;
+ #if PPSSPP_PLATFORM(WINDOWS)
+ 	uint32_t BUF_SIZE = 4096;
+ 	SYSTEM_INFO sysInfo;
+diff --git a/SDL/SDLMain.cpp b/SDL/SDLMain.cpp
+index f0f74f979a..fe7610bd82 100644
+--- a/SDL/SDLMain.cpp
++++ b/SDL/SDLMain.cpp
+@@ -2,6 +2,7 @@
+ // This is quite messy due to platform-specific implementations and #ifdef's.
+ // If your platform is not supported, it is suggested to use Qt instead.
+ 
++#include <limits.h>
+ #include <unistd.h>
+ #include <pwd.h>
+ 
+@@ -63,6 +64,7 @@ GlobalUIState GetUIState();
+ static bool g_ToggleFullScreenNextFrame = false;
+ static int g_ToggleFullScreenType;
+ static int g_QuitRequested = 0;
++static bool g_RestartRequested = false;
+ 
+ static int g_DesktopWidth = 0;
+ static int g_DesktopHeight = 0;
+@@ -176,7 +178,8 @@ void System_SendMessage(const char *command, const char *parameter) {
+ 		// Do a clean exit
+ 		g_QuitRequested = true;
+ 	} else if (!strcmp(command, "graphics_restart")) {
+-		// Not sure how we best do this, but do a clean exit, better than being stuck in a bad state.
++		// Leave cleanly, then start again so the new graphics backend takes effect.
++		g_RestartRequested = true;
+ 		g_QuitRequested = true;
+ 	} else if (!strcmp(command, "setclipboardtext")) {
+ 		SDL_SetClipboardText(parameter);
+@@ -613,13 +616,13 @@ int main(int argc, char *argv[]) {
+ #endif
+ 
+ 	if (mode & SDL_WINDOW_FULLSCREEN_DESKTOP) {
+-		pixel_xres = g_DesktopWidth;
+-		pixel_yres = g_DesktopHeight;
++		pixel_xres = 320;
++		pixel_yres = 240;
+ 		g_Config.bFullScreen = true;
+ 	} else {
+ 		// set a sensible default resolution (2x)
+-		pixel_xres = 480 * 2 * set_scale;
+-		pixel_yres = 272 * 2 * set_scale;
++		pixel_xres = 320;
++		pixel_yres = 240;
+ 		if (portrait) {
+ 			std::swap(pixel_xres, pixel_yres);
+ 		}
+@@ -734,9 +737,7 @@ int main(int argc, char *argv[]) {
+ 		printf("Init from thread error: '%s'\n", error_message.c_str());
+ 	}
+ 
+-#ifdef MOBILE_DEVICE
+ 	SDL_ShowCursor(SDL_DISABLE);
+-#endif
+ 
+ 	if (!useEmuThread) {
+ 		NativeInitGraphics(graphicsContext);
+@@ -822,14 +823,7 @@ int main(int argc, char *argv[]) {
+ 					UpdateScreenScale(new_width, new_height);
+ 
+ 					// Set variable here in case fullscreen was toggled by hotkey
+-					g_Config.bFullScreen = fullscreen;
+-
+-					// Hide/Show cursor correctly toggling fullscreen
+-					if (lastUIState == UISTATE_INGAME && fullscreen && !g_Config.bShowTouchControls) {
+-						SDL_ShowCursor(SDL_DISABLE);
+-					} else if (lastUIState != UISTATE_INGAME || !fullscreen) {
+-						SDL_ShowCursor(SDL_ENABLE);
+-					}
++					g_Config.bFullScreen = fullscreen;					
+ 					break;
+ 				}
+ 
+@@ -1089,15 +1083,6 @@ int main(int argc, char *argv[]) {
+ 		}
+ 		if (g_QuitRequested)
+ 			break;
+-#if !defined(MOBILE_DEVICE)
+-		if (lastUIState != GetUIState()) {
+-			lastUIState = GetUIState();
+-			if (lastUIState == UISTATE_INGAME && g_Config.bFullScreen && !g_Config.bShowTouchControls)
+-				SDL_ShowCursor(SDL_DISABLE);
+-			if (lastUIState != UISTATE_INGAME || !g_Config.bFullScreen)
+-				SDL_ShowCursor(SDL_ENABLE);
+-		}
+-#endif
+ 
+ 		// Disabled by default, needs a workaround to map to psp keys.
+ 		if (g_Config.bMouseControl) {
+@@ -1181,6 +1166,14 @@ int main(int argc, char *argv[]) {
+ 		SDL_PauseAudioDevice(audioDev, 1);
+ 		SDL_CloseAudioDevice(audioDev);
+ 	}
++	// SDL_Quit restores a visible cursor; with the window still alive and holding
++	// the mouse focus, the KMSDRM driver puts it on the display's cursor plane
++	// and it stays there after exit (a Vulkan run then shows it). Destroy the
++	// window first.
++	if (window) {
++		SDL_DestroyWindow(window);
++		window = nullptr;
++	}
+ 	SDL_Quit();
+ #if PPSSPP_PLATFORM(RPI)
+ 	bcm_host_deinit();
+@@ -1191,5 +1184,18 @@ int main(int argc, char *argv[]) {
+ #ifdef HAVE_LIBNX
+ 	socketExit();
+ #endif
++	if (g_RestartRequested) {
++		// Exec the binary's real path rather than /proc/self/exe: the process would
++		// then be called "exe", and the console's hotkey daemon, which finds
++		// emulators by name, could no longer quit it.
++		char exe_path[PATH_MAX];
++		ssize_t exe_len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
++		char *exec_argv[] = { argv[0], nullptr };
++		if (exe_len > 0) {
++			exe_path[exe_len] = 0;
++			execv(exe_path, exec_argv);
++		}
++		execv("/proc/self/exe", exec_argv);
++	}
+ 	return 0;
+ }
+diff --git a/SDL/SDLVulkanGraphicsContext.cpp b/SDL/SDLVulkanGraphicsContext.cpp
+index 433f35b03f..41342f47dc 100644
+--- a/SDL/SDLVulkanGraphicsContext.cpp
++++ b/SDL/SDLVulkanGraphicsContext.cpp
+@@ -32,7 +32,7 @@ static uint32_t FlagsFromConfig() {
+ }
+ 
+ bool SDLVulkanGraphicsContext::Init(SDL_Window *&window, int x, int y, int mode, std::string *error_message) {
+-	window = SDL_CreateWindow("Initializing Vulkan...", x, y, pixel_xres, pixel_yres, mode);
++	window = SDL_CreateWindow("Initializing Vulkan...", x, y, pixel_xres, pixel_yres, mode | SDL_WINDOW_VULKAN);
+ 	if (!window) {
+ 		fprintf(stderr, "Error creating SDL window: %s\n", SDL_GetError());
+ 		exit(1);
+@@ -103,6 +103,12 @@ bool SDLVulkanGraphicsContext::Init(SDL_Window *&window, int x, int y, int mode,
+ 		vulkan_->InitSurface(WINDOWSYSTEM_METAL_EXT, makeWindowMetalCompatible(sys_info.info.uikit.window), nullptr);
+ 		break;
+ #endif
++#endif
++#if defined(VK_USE_PLATFORM_DISPLAY_KHR)
++	case SDL_SYSWM_KMSDRM:
++		// The display surface is created from the Vulkan display extensions, not from SDL.
++		vulkan_->InitSurface(WINDOWSYSTEM_DISPLAY, nullptr, nullptr);
++		break;
+ #endif
+ 	default:
+ 		fprintf(stderr, "Vulkan subsystem %d not supported\n", sys_info.subsystem);
+diff --git a/assets/gamecontrollerdb.txt b/assets/gamecontrollerdb.txt
+index 1d82831e88..cfded56bee 100644
+--- a/assets/gamecontrollerdb.txt
++++ b/assets/gamecontrollerdb.txt
+@@ -200,3 +200,12 @@ bd1200000000000015d0000000000000,Tomee SNES USB Controller,x:b3,a:b2,b:b1,y:b0,b
+ 05000000491900000204000000000000,PG-9118,platform:Linux,x:b76,a:b73,b:b74,y:b77,back:b83,start:b84,dpleft:h0.8,dpdown:h0.4,dpright:h0.2,dpup:h0.1,leftshoulder:b79,lefttrigger:b81,rightshoulder:b80,righttrigger:b82,leftstick:b86,rightstick:b87,leftx:a0,lefty:a1,rightx:a2,righty:a3,
+ 03000000d620000011a7000011010000,PowerA Nintendo Switch Wired Controller,a:b1,b:b2,x:b0,y:b3,back:b8,guide:b12,start:b9,leftshoulder:b4,rightshoulder:b5,leftstick:b10,rightstick:b11,dpup:h0.1,dpleft:h0.8,dpdown:h0.4,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:b6,righttrigger:b7,platform:Linux,
+ 050000004c050000e60c000000810000,Sony DualSense,a:b0,b:b1,back:b8,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b10,leftshoulder:b4,leftstick:b11,lefttrigger:a2,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b12,righttrigger:a5,rightx:a3,righty:a4,start:b9,x:b3,y:b2,platform:Linux,
++# rk3326 devices
++19000000030000000300000002030000,gameforce_gamepad,leftstick:b14,rightx:a3,leftshoulder:b4,start:b9,lefty:a0,dpup:b10,righty:a2,a:b1,b:b0,guide:b16,dpdown:b11,rightshoulder:b5,righttrigger:b7,rightstick:b15,dpright:b13,x:b2,back:b8,leftx:a1,y:b3,dpleft:b12,lefttrigger:b6,platform:Linux,
++190000004b4800000010000000010000,GO-Advance Gamepad,a:b1,b:b0,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,dpdown:b7,dpleft:b8,dpright:b9,dpup:b6,leftx:a0,lefty:a1,back:b10,lefttrigger:b12,righttrigger:b13,start:b15,platform:Linux,
++190000004b4800000010000001010000,GO-Advance Gamepad (rev 1.1),a:b1,b:b0,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,dpdown:b9,dpleft:b10,dpright:b11,dpup:b8,leftx:a0,lefty:a1,back:b12,leftstick:b13,lefttrigger:b14,rightstick:b16,righttrigger:b15,start:b17,platform:Linux,
++190000004b4800000011000000010000,GO-Super Gamepad,x:b2,a:b1,b:b0,y:b3,back:b12,start:b13,dpleft:b10,dpdown:b9,dpright:b11,dpup:b8,leftshoulder:b4,lefttrigger:b6,rightshoulder:b5,righttrigger:b7,leftstick:b14,rightstick:b15,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,
++03000000091200000031000011010000,OpenSimHardware OSH PB Controller,a:b1,b:b0,x:b3,y:b2,leftshoulder:b4,rightshoulder:b5,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,leftx:a0~,lefty:a1~,leftstick:b8,lefttrigger:b10,rightstick:b9,back:b7,start:b6,rightx:a2,righty:a3,righttrigger:b11,platform:Linux,
++# rk3566 and rk3399 devices
++190000004b4800000111000000010000,retrogame_joypad,a:b1,b:b0,x:b2,y:b3,back:b8,start:b9,rightstick:b12,leftstick:b11,dpleft:b15,dpdown:b14,dpright:b16,dpup:b13,leftshoulder:b4,lefttrigger:b6,rightshoulder:b5,righttrigger:b7,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,
++1900bb3e4b4800000011000000010000,GO-Super Gamepad,x:b2,a:b1,b:b0,y:b3,back:b12,start:b13,dpleft:b10,dpdown:b9,dpright:b11,dpup:b8,leftshoulder:b4,lefttrigger:b6,rightshoulder:b5,righttrigger:b7,leftstick:b14,rightstick:b15,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,
+diff --git a/ext/libzip/zip_name_locate.c b/ext/libzip/zip_name_locate.c
+index f7318ecede..6d17e87e71 100644
+--- a/ext/libzip/zip_name_locate.c
++++ b/ext/libzip/zip_name_locate.c
+@@ -32,13 +32,13 @@
+ */
+ 
+ 
++#include "zipint.h"
++
+ #include <string.h>
+ #ifdef HAVE_STRINGS_H
+ #include <strings.h>
+ #endif
+ 
+-#include "zipint.h"
+-
+ 
+ ZIP_EXTERN zip_int64_t
+ zip_name_locate(zip_t *za, const char *fname, zip_flags_t flags) {
+diff --git a/git-version.cmake b/git-version.cmake
+index efd4983b8c..714507bc78 100644
+--- a/git-version.cmake
++++ b/git-version.cmake
+@@ -3,7 +3,7 @@ set(GIT_VERSION "unknown")
+ set(GIT_VERSION_UPDATE "1")
+ 
+ find_package(Git)
+-if(GIT_FOUND AND EXISTS "${SOURCE_DIR}/.git/")
++if(GIT_FOUND AND EXISTS "${SOURCE_DIR}/.git")
+ 	execute_process(COMMAND ${GIT_EXECUTABLE} describe --always
+ 		WORKING_DIRECTORY ${SOURCE_DIR}
+ 		RESULT_VARIABLE exit_code

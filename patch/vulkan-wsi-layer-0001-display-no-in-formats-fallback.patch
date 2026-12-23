@@ -1,0 +1,20 @@
+Display backend: fall back to the plane's format list when the plane has no
+IN_FORMATS property. Older RK3326 kernels (Rockchip BSP VOP without
+format_modifiers) report DRM_CAP_ADDFB2_MODIFIERS but give no IN_FORMATS, which
+left the format list empty and made vkCreateSwapchainKHR fail with -3.
+
+diff --git a/wsi/display/drm_display.cpp b/wsi/display/drm_display.cpp
+index 1396e0a..4387f64 100644
+--- a/wsi/display/drm_display.cpp
++++ b/wsi/display/drm_display.cpp
+@@ -201,7 +201,9 @@ static bool fill_supported_formats_with_modifiers(uint32_t primary_plane_index,
+       }
+    }
+ 
+-   return true;
++   /* Planes without an IN_FORMATS property (e.g. the Rockchip BSP VOP driver, which still reports
++    * DRM_CAP_ADDFB2_MODIFIERS) give no formats here: let the caller fall back to the plane's format list. */
++   return !supported_formats.empty();
+ }
+ 
+ std::optional<drm_display> drm_display::make_display(const util::allocator &allocator, const char *drm_device)

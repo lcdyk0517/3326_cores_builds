@@ -1,0 +1,23 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d899b4b..089c0c5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2,6 +2,18 @@
+ cmake_minimum_required(VERSION 3.16)
+ project(DSperate VERSION 1.0.0 LANGUAGES C CXX)
+ 
++# std::thread needs -lpthread on glibc < 2.34 (older cross sysroots, e.g. the
++# GCC 8/9 RK3326 SDKs); newer glibc folds pthread into libc, which is why the
++# targets never linked it explicitly. Link Threads into every target.
++find_package(Threads)
++link_libraries(Threads::Threads)
++
++# GCC < 10 keeps std::filesystem in the separate libstdc++fs.a; merged into
++# libstdc++ proper from GCC 10 on.
++if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 10)
++  link_libraries(stdc++fs)
++endif()
++
+ set(CMAKE_CXX_STANDARD 17)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+ set(CMAKE_CXX_EXTENSIONS OFF)

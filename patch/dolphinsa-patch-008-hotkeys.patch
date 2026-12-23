@@ -1,0 +1,204 @@
+Hotkey button on the GameCube pad and hotkey combos in the DRM platform: Start quits, L/R load/save
+state, Up/Down change the state slot, Left/Right change the speed limit, X toggles the FPS counter.
+The pad is polled at about 60 Hz, since every read evaluates the whole controller mapping.
+Start+Select quits directly from the binary, since a loader-launched process cannot be
+stopped by name.
+
+diff --git a/Source/Core/Core/HW/GCPadEmu.cpp b/Source/Core/Core/HW/GCPadEmu.cpp
+index dff7965..81d7058 100644
+--- a/Source/Core/Core/HW/GCPadEmu.cpp
++++ b/Source/Core/Core/HW/GCPadEmu.cpp
+@@ -24,6 +24,7 @@ static const u16 button_bitmasks[] = {
+     PAD_BUTTON_Y,
+     PAD_TRIGGER_Z,
+     PAD_BUTTON_START,
++    PAD_BUTTON_HOTKEY,
+     0  // MIC HAX
+ };
+ 
+@@ -48,6 +49,8 @@ GCPad::GCPad(const unsigned int index) : m_index(index)
+   }
+   // i18n: The START/PAUSE button on GameCube controllers
+   m_buttons->AddInput(Translatability::Translate, START_BUTTON, _trans("START"));
++  // i18n: The hotkey button used by the NoGUI/DRM frontend for shortcuts
++  m_buttons->AddInput(Translatability::Translate, HOTKEY_BUTTON, _trans("HOTKEY"));
+ 
+   // sticks
+   groups.emplace_back(m_main_stick = new ControllerEmu::OctagonAnalogStick(
+diff --git a/Source/Core/Core/HW/GCPadEmu.h b/Source/Core/Core/HW/GCPadEmu.h
+index 906f775..f666709 100644
+--- a/Source/Core/Core/HW/GCPadEmu.h
++++ b/Source/Core/Core/HW/GCPadEmu.h
+@@ -70,6 +70,7 @@ public:
+   static constexpr const char* Y_BUTTON = "Y";
+   static constexpr const char* Z_BUTTON = "Z";
+   static constexpr const char* START_BUTTON = "Start";
++  static constexpr const char* HOTKEY_BUTTON = "Hotkey";
+ 
+   // Special Triforce buttons
+   static constexpr const char* TEST_BUTTON = _trans("Test");
+diff --git a/Source/Core/DolphinNoGUI/PlatformDRM.cpp b/Source/Core/DolphinNoGUI/PlatformDRM.cpp
+index 919fc7d..79b2c4b 100644
+--- a/Source/Core/DolphinNoGUI/PlatformDRM.cpp
++++ b/Source/Core/DolphinNoGUI/PlatformDRM.cpp
+@@ -7,17 +7,26 @@
+ 
+ #include "Common/Config/Config.h"
+ #include "Common/MsgHandler.h"
++#include "Core/Config/GraphicsSettings.h"
++#include "Core/Config/MainSettings.h"
+ #include "Core/ConfigManager.h"
+ #include "Core/Core.h"
++#include "Core/HW/GCPad.h"
++#include "Core/State.h"
+ #include "Core/System.h"
++#include "InputCommon/GCPadStatus.h"
++#include "VideoCommon/OnScreenDisplay.h"
+ 
+ #include <climits>
++#include <cmath>
+ #include <cstdio>
+ #include <thread>
+ 
+ #include <fcntl.h>
+ #include <sys/types.h>
+ 
++#include <fmt/format.h>
++
+ namespace
+ {
+ class PlatformDRM : public Platform
+@@ -36,11 +45,121 @@ void PlatformDRM::SetTitle(const std::string& string)
+ 
+ void PlatformDRM::MainLoop()
+ {
++  const auto show_emulation_speed = []() {
++    const float emulation_speed = Config::Get(Config::MAIN_EMULATION_SPEED);
++    OSD::AddMessage(emulation_speed <= 0 ?
++                        "Speed Limit: Unlimited" :
++                        fmt::format("Speed Limit: {}%", std::lround(emulation_speed * 100.f)));
++  };
++
++  // Reading the pad evaluates every input expression of the controller mapping, so the
++  // hotkeys are polled at about 60 Hz instead of on every 1 ms iteration of this loop.
++  constexpr int HOTKEY_POLL_INTERVAL = 16;
++  int hotkey_poll_countdown = 0;
++
+   while (IsRunning())
+   {
++    static int hotkey = 0;
++    static int slot = 0;
++    static int fps = 0;
++
+     UpdateRunningFlag();
+     Core::HostDispatchJobs(Core::System::GetInstance());
+ 
++    if (--hotkey_poll_countdown <= 0 && Pad::IsInitialized())
++    {
++      hotkey_poll_countdown = HOTKEY_POLL_INTERVAL;
++      const GCPadStatus x = Pad::GetStatus(0);
++
++      // Start+Select quits regardless of press order. Nothing outside the binary can
++      // stop a loader-launched process on ArkOS, so the combo is handled here.
++      const bool start_held = (x.button & PAD_BUTTON_START) == PAD_BUTTON_START;
++      const bool select_held = (x.button & PAD_BUTTON_HOTKEY) == PAD_BUTTON_HOTKEY;
++      if (start_held && select_held)
++      {
++        // UpdateRunningFlag() at the top of the loop turns this into a graceful stop.
++        RequestShutdown();
++        hotkey_poll_countdown = HOTKEY_POLL_INTERVAL;
++        continue;
++      }
++
++      if ((x.button & PAD_BUTTON_HOTKEY) == PAD_BUTTON_HOTKEY)  // hotkey held
++      {
++        if (hotkey == 1)
++          hotkey = 2;
++      }
++      else
++      {
++        hotkey = 1;  // assure hotkey is released between actions
++      }
++
++      if (hotkey == 2)  // hotkey combo active
++      {
++        if ((x.button & PAD_BUTTON_START) == PAD_BUTTON_START)
++        {
++          RequestShutdown();
++          hotkey = 0;
++        }
++        if ((x.button & PAD_TRIGGER_L) == PAD_TRIGGER_L)
++        {
++          State::Load(Core::System::GetInstance(), slot);
++          hotkey = 0;
++        }
++        if ((x.button & PAD_TRIGGER_R) == PAD_TRIGGER_R)
++        {
++          State::Save(Core::System::GetInstance(), slot);
++          hotkey = 0;
++        }
++        if ((x.button & PAD_BUTTON_DOWN) == PAD_BUTTON_DOWN)
++        {
++          if (slot > 0)
++            slot--;
++          Core::DisplayMessage(fmt::format("Slot {} selected", slot), 4000);
++          hotkey = 0;
++        }
++        if ((x.button & PAD_BUTTON_UP) == PAD_BUTTON_UP)
++        {
++          if (slot < 10)
++            slot++;
++          Core::DisplayMessage(fmt::format("Slot {} selected", slot), 4000);
++          hotkey = 0;
++        }
++        if ((x.button & PAD_BUTTON_RIGHT) == PAD_BUTTON_RIGHT)
++        {
++          auto speed = Config::Get(Config::MAIN_EMULATION_SPEED) + 0.1;
++          speed = (speed >= 0.95 && speed <= 1.05) ? 1.0 : speed;
++          Config::SetCurrent(Config::MAIN_EMULATION_SPEED, speed);
++          show_emulation_speed();
++          hotkey = 0;
++        }
++        if ((x.button & PAD_BUTTON_LEFT) == PAD_BUTTON_LEFT)
++        {
++          auto speed = Config::Get(Config::MAIN_EMULATION_SPEED) - 0.1;
++          if (speed > 0)
++          {
++            speed = (speed >= 0.95 && speed <= 1.05) ? 1.0 : speed;
++            Config::SetCurrent(Config::MAIN_EMULATION_SPEED, speed);
++          }
++          show_emulation_speed();
++          hotkey = 0;
++        }
++        if ((x.button & PAD_BUTTON_X) == PAD_BUTTON_X)
++        {
++          if (fps == 0)
++          {
++            Config::SetCurrent(Config::GFX_SHOW_FPS, false);
++            fps = 1;
++          }
++          else
++          {
++            Config::SetCurrent(Config::GFX_SHOW_FPS, true);
++            fps = 0;
++          }
++          hotkey = 0;
++        }
++      }
++    }
++
+     // TODO: Is this sleep appropriate?
+     std::this_thread::sleep_for(std::chrono::milliseconds(1));
+   }
+diff --git a/Source/Core/InputCommon/GCPadStatus.h b/Source/Core/InputCommon/GCPadStatus.h
+index e126654..91973e9 100644
+--- a/Source/Core/InputCommon/GCPadStatus.h
++++ b/Source/Core/InputCommon/GCPadStatus.h
+@@ -26,6 +26,7 @@ enum PadButton
+   PAD_BUTTON_X = 0x0400,
+   PAD_BUTTON_Y = 0x0800,
+   PAD_BUTTON_START = 0x1000,
++  PAD_BUTTON_HOTKEY = 0x2000,
+ };
+ 
+ enum SwitchButton

@@ -1,0 +1,52 @@
+diff --git a/source/emojiconversion.cpp b/source/emojiconversion.cpp
+index 759a568..56bb00b 100644
+--- a/source/emojiconversion.cpp
++++ b/source/emojiconversion.cpp
+@@ -30,7 +30,7 @@
+ 
+ 
+ std::string_view charset::to_utf8[256];
+-std::u32string_view charset::to_utf32[256];
++u32view charset::to_utf32[256];
+ 
+ static uint8_t multibyte_start[256];
+ static std::map<std::string, uint8_t> to_pico8;
+@@ -63,7 +63,7 @@ std::regex charset::static_init()
+         size_t len32 = p32[1] == 0xfe0f ? 2 : 1;
+         size_t len8 = ((0xe5000000 >> ((*p8 >> 3) & 0x1e)) & 3) + len32 * len32;
+         to_utf8[i] = std::string_view(p8, len8);
+-        to_utf32[i] = std::u32string_view(p32, len32);
++        to_utf32[i] = u32view(p32, len32);
+         to_pico8[std::string(p8, len8)] = i;
+ 
+         // Build a regex that lets us do faster (maybe?) UTF-8 conversions
+diff --git a/source/emojiconversion.h b/source/emojiconversion.h
+index 4ad3049..b71bfad 100644
+--- a/source/emojiconversion.h
++++ b/source/emojiconversion.h
+@@ -1,6 +1,16 @@
+ #include <string>
+ #include <regex>
+ 
++// GCC 8.3 does not fully support std::u32string_view
++struct u32view {
++    const char32_t* data = nullptr;
++    size_t size = 0;
++    u32view() = default;
++    u32view(const char32_t* d, size_t s) : data(d), size(s) {}
++    const char32_t* begin() const { return data; }
++    const char32_t* end() const { return data + size; }
++};
++
+ struct charset
+ {
+     // Convert between UTF-8 strings and 8-bit PICO-8 strings
+@@ -8,7 +18,7 @@ struct charset
+     static std::string pico8_to_utf8(std::string const &str);
+ 
+     // Map 8-bit PICO-8 characters to UTF-32 codepoints
+-    static std::u32string_view to_utf32[256];
++    static u32view to_utf32[256];
+ 
+     // Map 8-bit PICO-8 characters to UTF-8 string views
+     static std::string_view to_utf8[256];

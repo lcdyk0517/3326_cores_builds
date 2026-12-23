@@ -1,0 +1,34 @@
+RK3326 defaults: don't round fmadd products exactly (AccurateFmadds, ~10% of the CPU thread on a
+Cortex-A35, never done by older Dolphin versions), and expand lines and points in the vertex shader
+instead of Mali's emulated geometry shaders.
+
+diff --git a/Source/Core/Core/Config/GraphicsSettings.cpp b/Source/Core/Core/Config/GraphicsSettings.cpp
+index f91b87e..9075147 100644
+--- a/Source/Core/Core/Config/GraphicsSettings.cpp
++++ b/Source/Core/Core/Config/GraphicsSettings.cpp
+@@ -114,8 +114,9 @@ const Info<int> GFX_SHADER_PRECOMPILER_THREADS{
+     {System::GFX, "Settings", "ShaderPrecompilerThreads"}, -1};
+ const Info<bool> GFX_SAVE_TEXTURE_CACHE_TO_STATE{
+     {System::GFX, "Settings", "SaveTextureCacheToState"}, true};
++// On by default for Mali: its geometry shaders are emulated, and Arm advises against them.
+ const Info<bool> GFX_PREFER_VS_FOR_LINE_POINT_EXPANSION{
+-    {System::GFX, "Settings", "PreferVSForLinePointExpansion"}, false};
++    {System::GFX, "Settings", "PreferVSForLinePointExpansion"}, true};
+ const Info<bool> GFX_CPU_CULL{{System::GFX, "Settings", "CPUCull"}, false};
+ 
+ const Info<TriState> GFX_MTL_MANUALLY_UPLOAD_BUFFERS{
+diff --git a/Source/Core/Core/Config/MainSettings.cpp b/Source/Core/Core/Config/MainSettings.cpp
+index 06bb536..6d925c0 100644
+--- a/Source/Core/Core/Config/MainSettings.cpp
++++ b/Source/Core/Core/Config/MainSettings.cpp
+@@ -228,7 +228,9 @@ const Info<bool> MAIN_DIVIDE_BY_ZERO_EXCEPTIONS{{System::Main, "Core", "DivByZer
+                                                 false};
+ const Info<bool> MAIN_FPRF{{System::Main, "Core", "FPRF"}, false};
+ const Info<bool> MAIN_ACCURATE_NANS{{System::Main, "Core", "AccurateNaNs"}, false};
+-const Info<bool> MAIN_ACCURATE_FMADDS{{System::Main, "Core", "AccurateFmadds"}, true};
++// Off by default on RK3326: rounding the fmadd products exactly costs about 10% of the CPU
++// thread on a Cortex-A35, and older Dolphin versions never did it.
++const Info<bool> MAIN_ACCURATE_FMADDS{{System::Main, "Core", "AccurateFmadds"}, false};
+ const Info<bool> MAIN_DISABLE_ICACHE{{System::Main, "Core", "DisableICache"}, false};
+ const Info<float> MAIN_EMULATION_SPEED{{System::Main, "Core", "EmulationSpeed"}, 1.0f};
+ #if defined(ANDROID)

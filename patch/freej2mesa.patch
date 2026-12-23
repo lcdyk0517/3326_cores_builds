@@ -1,0 +1,176 @@
+diff --git a/cpp/native/Makefile.m3g.arm32 b/cpp/native/Makefile.m3g.arm32
+index d391df3..18273bd 100644
+--- a/cpp/native/Makefile.m3g.arm32
++++ b/cpp/native/Makefile.m3g.arm32
+@@ -1,6 +1,4 @@
+ # 定义编译器和编译选项  
+-C_COMPILER = arm-linux-gnueabihf-gcc
+-CPP_COMPILER = arm-linux-gnueabihf-g++
+ #-DM3G_TARGET_ANDROID  -DM3G_DEBUG -DM3G_NATIVE_LOADER -DM3G_NGL_CONTEXT_API -DDO_SOMETHING
+ CFLAGS = -O3 -fno-strict-aliasing  -DM3G_GL_ES_1_1 -DM3G_TARGET_GENERIC -DM3G_MAX_GL_CONTEXTS=1 -DM3G_MAX_GL_SURFACES=1 -fPIC -marm -mtune=cortex-a7 -march=armv7ve+simd -mfpu=neon-vfpv4 -mfloat-abi=hard -I./m3g/inc -I./include -I./include/linux 
+   
+@@ -15,17 +13,17 @@ TARGET = libm3g.so
+ 
+ # 编译规则  
+ %.o: %.c  
+-	$(C_COMPILER) $(CFLAGS)   -c $< -o $@  
++	$(CC) $(CFLAGS)   -c $< -o $@  
+   
+ %.o: %.cpp  
+-	$(CPP_COMPILER) $(CFLAGS)  -c $< -o $@
++	$(CXX) $(CFLAGS)  -c $< -o $@
+   
+ # 默认目标  
+ all: $(TARGET)  
+   
+ # 链接生成动态链接库  
+ $(TARGET): $(OBJS1)  $(OBJS2)  
+-	$(CPP_COMPILER) -shared -o $(TARGET) $(OBJS1)  $(OBJS2)   -L./lib -lEGL -lGLESv1_CM -lz
++	$(CXX) -shared -o $(TARGET) $(OBJS1)  $(OBJS2)   -L./lib -lEGL -lGLESv1_CM -lz
+   
+ 
+   
+diff --git a/cpp/native/Makefile.m3g.arm64 b/cpp/native/Makefile.m3g.arm64
+index 5d07e2e..9ed502c 100644
+--- a/cpp/native/Makefile.m3g.arm64
++++ b/cpp/native/Makefile.m3g.arm64
+@@ -1,6 +1,4 @@
+ # 定义编译器和编译选项  
+-C_COMPILER = aarch64-none-linux-gnu-gcc
+-CPP_COMPILER = aarch64-none-linux-gnu-g++
+ #  -DDO_SOMETHING -DM3G_TARGET_ANDROID
+ CFLAGS =  -DUSE_GBM  -DM3G_TARGET_GENERIC -DM3G_GL_ES_1_1 -fPIC -O3 -fno-strict-aliasing -march=armv8-a+crc -mtune=cortex-a53 -I./m3g/inc -I./include -I./include/linux 
+   
+@@ -15,17 +13,17 @@ TARGET = libm3g.so
+ 
+ # 编译规则  
+ %.o: %.c  
+-	$(C_COMPILER) $(CFLAGS)   -c $< -o $@  
++	$(CC) $(CFLAGS)   -c $< -o $@  
+   
+ %.o: %.cpp  
+-	$(CPP_COMPILER) $(CFLAGS)  -c $< -o $@   
++	$(CXX) $(CFLAGS)  -c $< -o $@   
+   
+ # 默认目标  
+ all: $(TARGET)  
+   
+ # 链接生成动态链接库  -lEGL -lGLESv1_CM -Wl,--no-undefined -Wl,--unresolved-symbols=ignore-in-shared-libs
+ $(TARGET): $(OBJS1)  $(OBJS2)  
+-	$(CPP_COMPILER) -shared -o $(TARGET) $(OBJS1)  $(OBJS2)  -lz -lmali 
++	$(CXX) -shared -o $(TARGET) $(OBJS1)  $(OBJS2)  -lz -lmali 
+  
+   
+ # 清理目标文件和库  
+diff --git a/cpp/native/Makefile.micro3d.arm32 b/cpp/native/Makefile.micro3d.arm32
+index 8ec734b..40ed842 100644
+--- a/cpp/native/Makefile.micro3d.arm32
++++ b/cpp/native/Makefile.micro3d.arm32
+@@ -1,6 +1,4 @@
+ # 定义编译器和编译选项  
+-C_COMPILER = arm-linux-gnueabihf-gcc
+-CPP_COMPILER = arm-linux-gnueabihf-g++
+ CFLAGS = -O3 -fno-strict-aliasing -fPIC -marm -mtune=cortex-a7 -march=armv7ve+simd -mfpu=neon-vfpv4 -mfloat-abi=hard -I./micro3d/inc -I./include -I./include/linux 
+   
+ # 定义源文件和目标文件  
+@@ -12,14 +10,14 @@ OBJS1 = $(SRCS1:%.cpp=%.o)
+ TARGET = libmicro3d.so 
+ 
+ %.o: %.cpp  
+-	$(CPP_COMPILER) $(CFLAGS)  -c $< -o $@   
++	$(CXX) $(CFLAGS)  -c $< -o $@   
+   
+ # 默认目标  
+ all: $(TARGET)  
+   
+ # 链接生成动态链接库  
+ $(TARGET): $(OBJS1)
+-	$(CPP_COMPILER) -shared -o $(TARGET) $(OBJS1)   -lGLESv2 -lEGL
++	$(CXX) -shared -o $(TARGET) $(OBJS1)   -lGLESv2 -lEGL
+   
+   
+ # 清理目标文件和库  
+diff --git a/cpp/native/Makefile.micro3d.arm64 b/cpp/native/Makefile.micro3d.arm64
+index b36610a..bdaa28c 100644
+--- a/cpp/native/Makefile.micro3d.arm64
++++ b/cpp/native/Makefile.micro3d.arm64
+@@ -1,6 +1,4 @@
+ # 定义编译器和编译选项  
+-C_COMPILER = aarch64-none-linux-gnu-gcc
+-CPP_COMPILER = aarch64-none-linux-gnu-g++
+ CFLAGS = -DUSE_GBM -fPIC -O3 -fno-strict-aliasing -march=armv8-a+crc -mtune=cortex-a53 -I./micro3d/inc -I./include -I./include/linux 
+   
+ # 定义源文件和目标文件  
+@@ -12,14 +10,14 @@ OBJS1 = $(SRCS1:%.cpp=%.o)
+ TARGET = libmicro3d.so 
+ 
+ %.o: %.cpp  
+-	$(CPP_COMPILER) $(CFLAGS)  -c $< -o $@   
++	$(CXX) $(CFLAGS)  -c $< -o $@   
+   
+ # 默认目标  
+ all: $(TARGET)  
+   
+ # 链接生成动态链接库  
+ $(TARGET): $(OBJS1)
+-	$(CPP_COMPILER) -shared -o $(TARGET) $(OBJS1)   -lmali
++	$(CXX) -shared -o $(TARGET) $(OBJS1)   -lmali
+   
+   
+ # 清理目标文件和库  
+diff --git a/cpp/native/Makefile.sdlmixer.arm32 b/cpp/native/Makefile.sdlmixer.arm32
+index ad6d422..8e88205 100644
+--- a/cpp/native/Makefile.sdlmixer.arm32
++++ b/cpp/native/Makefile.sdlmixer.arm32
+@@ -1,6 +1,4 @@
+ # 定义编译器和编译选项  
+-C_COMPILER = arm-linux-gnueabihf-gcc
+-CPP_COMPILER = arm-linux-gnueabihf-g++
+ CFLAGS =  -O3 -fno-strict-aliasing -fPIC -marm -mtune=cortex-a7 -march=armv7ve+simd -mfpu=neon-vfpv4 -mfloat-abi=hard -I./sdlmixer -I./include -I./include/linux
+   
+ # 定义源文件和目标文件  
+@@ -12,14 +10,14 @@ OBJS1 = $(SRCS1:%.cpp=%.o)
+ TARGET = libaudio.so
+ 
+ %.o: %.cpp
+-	$(CPP_COMPILER) $(CFLAGS)  -c $< -o $@   
++	$(CXX) $(CFLAGS)  -c $< -o $@   
+   
+ # 默认目标  
+ all: $(TARGET)  
+   
+ # 链接生成动态链接库  
+ $(TARGET): $(OBJS1)
+-	$(CPP_COMPILER) -shared -o $(TARGET) $(OBJS1)   -lSDL2 -lSDL2_mixer  
++	$(CXX) -shared -o $(TARGET) $(OBJS1)   -lSDL2 -lSDL2_mixer  
+ 
+   
+   
+diff --git a/cpp/native/Makefile.sdlmixer.arm64 b/cpp/native/Makefile.sdlmixer.arm64
+index bf59b69..dc59e01 100644
+--- a/cpp/native/Makefile.sdlmixer.arm64
++++ b/cpp/native/Makefile.sdlmixer.arm64
+@@ -1,6 +1,4 @@
+ # 定义编译器和编译选项  
+-C_COMPILER = aarch64-none-linux-gnu-gcc
+-CPP_COMPILER = aarch64-none-linux-gnu-g++
+ CFLAGS =  -fPIC -O3 -fno-strict-aliasing -march=armv8-a+crc -mtune=cortex-a53 -I./sdlmixer -I./include -I./include/linux
+   
+ # 定义源文件和目标文件  
+@@ -12,14 +10,14 @@ OBJS1 = $(SRCS1:%.cpp=%.o)
+ TARGET = libaudio.so
+ 
+ %.o: %.cpp
+-	$(CPP_COMPILER) $(CFLAGS)  -c $< -o $@   
++	$(CXX) $(CFLAGS)  -c $< -o $@   
+   
+ # 默认目标  
+ all: $(TARGET)  
+   
+ # 链接生成动态链接库  
+ $(TARGET): $(OBJS1)
+-	$(CPP_COMPILER) -shared -o $(TARGET) $(OBJS1)   -lSDL2 -lSDL2_mixer  
++	$(CXX) -shared -o $(TARGET) $(OBJS1)   -lSDL2 -lSDL2_mixer  
+ 
+   
+   

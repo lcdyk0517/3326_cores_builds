@@ -1,0 +1,20 @@
+#!/bin/sh
+# Meson cross C++ compiler for the 3326 malisx2 build. Uses the 3326 SDK aarch64
+# sysroot (glibc 2.28) by default; -L is only added when linking so Meson's
+# -Werror=unused-command-line-argument checks pass.
+S=${MALISX2_SYSROOT:-/home/lcdyk/libretro/rk3326-sdk-proper/gcc-aarch64/aarch64-linux-gnu/libc}
+GD=${MALISX2_GCC_INSTALL_DIR:-/home/lcdyk/libretro/rk3326-sdk-proper/gcc-aarch64-9.2/lib/gcc/aarch64-none-linux-gnu/9.2.1}
+TR=$S/usr/lib/aarch64-linux-gnu
+LINK=1
+for a in "$@"; do
+    case "$a" in
+        -c|-E|-S|-M|-MM|-MD|-MMD|-MG) LINK=0 ;;
+    esac
+done
+if [ "$LINK" = 1 ]; then
+    exec clang++ --target=aarch64-linux-gnu --sysroot=$S --gcc-install-dir=$GD \
+        -B$TR/ -L$TR/ -I$S/usr/include "$@"
+else
+    exec clang++ --target=aarch64-linux-gnu --sysroot=$S --gcc-install-dir=$GD \
+        -B$TR/ -I$S/usr/include "$@"
+fi

@@ -1,0 +1,187 @@
+From e514684c62a600b4fd969b697fc5d6b5cd15beff Mon Sep 17 00:00:00 2001
+From: lcdyk0517 <lcdyk0517@qq.com>
+Date: Thu, 30 Jul 2026 10:17:01 +0800
+Subject: [PATCH] feat: add RK3326 build targets + complete Simplified Chinese
+ translations
+
+- Add rk3326 platform (Cortex-A35, aarch64) with GCC 9.2.1
+- Add rk3326-armhf platform (Cortex-A7, armhf 32-bit) with NEON + GCC 7.5.0
+- RK3326_SDK uses relative path ../rk3326-sdk, overridable via env var
+- Complete all NULL entries in Simplified Chinese (CHS) core option translations
+- Add missing quicknes_audio_samplerate option to CHS
+- Replace curly quotes with CJK brackets for cross-compiler compatibility
+- Update CORE_VERSION to ArkOS4Clone
+---
+ Makefile                              | 40 +++++++++++++++
+ libretro/libretro.cpp                 |  2 +-
+ libretro/libretro_core_options_intl.h | 70 +++++++++++++++++----------
+ 3 files changed, 86 insertions(+), 26 deletions(-)
+
+diff --git a/Makefile b/Makefile
+index 3e18f65..c4319e0 100644
+--- a/Makefile
++++ b/Makefile
+@@ -374,6 +374,44 @@ else ifeq ($(platform), miyoo)
+ 	PLATFORM_DEFINES += -O3 -fomit-frame-pointer -march=armv5te -mtune=arm926ej-s -ffast-math
+ 	CXXFLAGS += -fno-rtti -fno-exceptions
+ 
++# RK3326 (Cortex-A35, aarch64)
++else ifeq ($(platform), rk3326)
++	TARGET := $(TARGET_NAME)_libretro.so
++	CC ?= aarch64-linux-gnu-gcc
++	CXX ?= aarch64-linux-gnu-g++
++	AR ?= aarch64-linux-gnu-ar
++	fpic := -fPIC
++	SHARED := -shared -Wl,-version-script=link.T -Wl,-no-undefined
++	PLATFORM_DEFINES := -DNO_UNALIGNED_ACCESS
++	PLATFORM_DEFINES += -O3 -fomit-frame-pointer -ffast-math
++	PLATFORM_DEFINES += -mcpu=cortex-a35 -mtune=cortex-a35
++	PLATFORM_DEFINES += -ftree-vectorize -ftree-loop-vectorize
++	PLATFORM_DEFINES += -fipa-pta -fno-signaling-nans -fno-math-errno
++	PLATFORM_DEFINES += -fmerge-all-constants -fmodulo-sched -fmodulo-sched-allow-regmoves
++	PLATFORM_DEFINES += -floop-nest-optimize
++	PLATFORM_DEFINES += -DARM
++	CXXFLAGS += -fno-rtti -fno-exceptions
++
++# RK3326 (Cortex-A7, armhf, 32-bit)
++else ifeq ($(platform), rk3326-armhf)
++	TARGET := $(TARGET_NAME)_libretro.so
++	CC ?= arm-linux-gnueabihf-gcc
++	CXX ?= arm-linux-gnueabihf-g++
++	AR ?= arm-linux-gnueabihf-ar
++	fpic := -fPIC
++	SHARED := -shared -Wl,-version-script=link.T -Wl,-no-undefined
++	PLATFORM_DEFINES := -DNO_UNALIGNED_ACCESS
++	PLATFORM_DEFINES += -O3 -fomit-frame-pointer -ffast-math
++	PLATFORM_DEFINES += -mtune=cortex-a35
++	PLATFORM_DEFINES += -mfpu=neon-vfpv4 -mfloat-abi=hard
++	PLATFORM_DEFINES += -ftree-vectorize -ftree-loop-vectorize -ftree-loop-distribute-patterns
++	PLATFORM_DEFINES += -funsafe-math-optimizations -fno-trapping-math -ffinite-math-only -fno-signed-zeros -fassociative-math -freciprocal-math
++	PLATFORM_DEFINES += -fipa-pta -fno-signaling-nans -fno-math-errno
++	PLATFORM_DEFINES += -fmerge-all-constants -fmodulo-sched -fmodulo-sched-allow-regmoves
++	PLATFORM_DEFINES += -DARM -DUSE_NEON
++	CXXFLAGS += -fno-rtti -fno-exceptions
++	HAVE_NEON = 1
++
+ # Windows MSVC 2017 all architectures
+ else ifneq (,$(findstring windows_msvc2017,$(platform)))
+ 
+diff --git a/libretro/libretro.cpp b/libretro/libretro.cpp
+index 1d8c7f3..9d9ef8a 100644
+--- a/libretro/libretro.cpp
++++ b/libretro/libretro.cpp
+@@ -20,7 +20,7 @@
+ 
+ #include "libretro_core_options.h"
+ 
+-#define CORE_VERSION "1.0-WIP"
++#define CORE_VERSION "ArkOS4Clone"
+ 
+ // Aspect ratio is computed as an exact integer numerator:denominator in
+ // get_aspect_ratio(); see there. The only floating point is the single division
+diff --git a/libretro/libretro_core_options_intl.h b/libretro/libretro_core_options_intl.h
+index 2632916..a090d98 100644
+--- a/libretro/libretro_core_options_intl.h
++++ b/libretro/libretro_core_options_intl.h
+@@ -745,15 +745,15 @@ struct retro_core_options_v2 options_ca = {
+ /* RETRO_LANGUAGE_CHS */
+ 
+ #define QUICKNES_ASPECT_RATIO_PAR_LABEL_CHS "纵横比"
+-#define QUICKNES_ASPECT_RATIO_PAR_INFO_0_CHS NULL
++#define QUICKNES_ASPECT_RATIO_PAR_INFO_0_CHS "仅当 RetroArch 的视频设置中宽高比设为「核心提供」时生效。"
+ #define OPTION_VAL_PAR_CHS NULL
+ #define OPTION_VAL_4_3_CHS NULL
+-#define QUICKNES_USE_OVERSCAN_H_LABEL_CHS NULL
+-#define QUICKNES_USE_OVERSCAN_H_INFO_0_CHS NULL
+-#define QUICKNES_USE_OVERSCAN_V_LABEL_CHS NULL
+-#define QUICKNES_USE_OVERSCAN_V_INFO_0_CHS NULL
++#define QUICKNES_USE_OVERSCAN_H_LABEL_CHS "显示水平过扫描"
++#define QUICKNES_USE_OVERSCAN_H_INFO_0_CHS "禁用此选项可裁剪（水平方向上）可能存在的随机瑕疵视频输出，这些输出通常会被标准清晰度电视机屏幕边缘的边框遮挡。"
++#define QUICKNES_USE_OVERSCAN_V_LABEL_CHS "显示垂直过扫描"
++#define QUICKNES_USE_OVERSCAN_V_INFO_0_CHS "禁用此选项可裁剪（垂直方向上）可能存在的随机瑕疵视频输出，这些输出通常会被标准清晰度电视机屏幕边缘的边框遮挡。"
+ #define QUICKNES_PALETTE_LABEL_CHS "色板"
+-#define QUICKNES_PALETTE_INFO_0_CHS NULL
++#define QUICKNES_PALETTE_INFO_0_CHS "指定 NES 输出 NTSC 视频信号解码时使用的调色板。"
+ #define OPTION_VAL_DEFAULT_CHS "默认值"
+ #define OPTION_VAL_ASQREALC_CHS NULL
+ #define OPTION_VAL_NINTENDO_VC_CHS NULL
+@@ -771,30 +771,33 @@ struct retro_core_options_v2 options_ca = {
+ #define OPTION_VAL_NES_CLASSIC_FBX_FS_CHS NULL
+ #define OPTION_VAL_NESCAP_CHS NULL
+ #define OPTION_VAL_WAVEBEAM_CHS NULL
+-#define QUICKNES_NO_SPRITE_LIMIT_LABEL_CHS NULL
+-#define QUICKNES_NO_SPRITE_LIMIT_INFO_0_CHS NULL
+-#define QUICKNES_AUDIO_NONLINEAR_LABEL_CHS NULL
+-#define QUICKNES_AUDIO_NONLINEAR_INFO_0_CHS NULL
+-#define OPTION_VAL_NONLINEAR_CHS NULL
++#define QUICKNES_NO_SPRITE_LIMIT_LABEL_CHS "无精灵图限制"
++#define QUICKNES_NO_SPRITE_LIMIT_INFO_0_CHS "移除每条扫描线 8 个精灵图的硬件限制。这可以减少闪烁，但可能导致视觉异常，因为某些游戏利用此硬件限制来产生特殊效果。"
++#define QUICKNES_AUDIO_SAMPLERATE_LABEL_CHS "音频采样率（提示）"
++#define QUICKNES_AUDIO_SAMPLERATE_INFO_0_CHS "NES 没有基于采样的音频硬件；声音是实时合成的，因此没有固定的输出采样率。选择核心渲染音频时使用的采样率。更高的采样率可减少扩展芯片音频（VRC6、VRC7、Namco 163）中的混叠，并减少前端重采样造成的低通「涂抹」效果，但会略微增加性能开销。「自动」会选择与前端目标输出采样率最接近的支持采样率。输出采样率不影响即时存档或联机游戏。"
++#define OPTION_VAL_AUTO_CHS "自动"
++#define QUICKNES_AUDIO_NONLINEAR_LABEL_CHS "音频模式"
++#define QUICKNES_AUDIO_NONLINEAR_INFO_0_CHS "配置音频模拟方式。「非线性」模拟 NES APU 的非线性声道混合。「线性」使用精度较低的近似算法，音质降低但可在低端硬件上提升性能。「立体声声像」通过声像定位和混响效果为 NES 单声道输出增添深度。"
++#define OPTION_VAL_NONLINEAR_CHS "非线性"
+ #define OPTION_VAL_LINEAR_CHS "线性"
+-#define OPTION_VAL_STEREO_PANNING_CHS NULL
+-#define QUICKNES_AUDIO_EQ_LABEL_CHS NULL
+-#define QUICKNES_AUDIO_EQ_INFO_0_CHS NULL
+-#define OPTION_VAL_FAMICOM_CHS NULL
+-#define OPTION_VAL_TV_CHS NULL
++#define OPTION_VAL_STEREO_PANNING_CHS "立体声声像"
++#define QUICKNES_AUDIO_EQ_LABEL_CHS "音频均衡器预设"
++#define QUICKNES_AUDIO_EQ_INFO_0_CHS "使用自定义均衡器预设调整音频频率分量之间的平衡。"
++#define OPTION_VAL_FAMICOM_CHS "红白机"
++#define OPTION_VAL_TV_CHS "电视"
+ #define OPTION_VAL_FLAT_CHS "扁平"
+-#define OPTION_VAL_CRISP_CHS "快速"
+-#define OPTION_VAL_TINNY_CHS NULL
+-#define QUICKNES_TURBO_ENABLE_LABEL_CHS NULL
+-#define QUICKNES_TURBO_ENABLE_INFO_0_CHS NULL
++#define OPTION_VAL_CRISP_CHS "清脆"
++#define OPTION_VAL_TINNY_CHS "尖细"
++#define QUICKNES_TURBO_ENABLE_LABEL_CHS "连发功能"
++#define QUICKNES_TURBO_ENABLE_INFO_0_CHS "启用 Turbo A 和 Turbo B 连发按键功能。"
+ #define OPTION_VAL_NONE_CHS "无"
+ #define OPTION_VAL_PLAYER_1_CHS "玩家甲"
+ #define OPTION_VAL_PLAYER_2_CHS "玩家乙"
+-#define OPTION_VAL_BOTH_CHS NULL
+-#define QUICKNES_TURBO_PULSE_WIDTH_LABEL_CHS NULL
+-#define QUICKNES_TURBO_PULSE_WIDTH_INFO_0_CHS NULL
+-#define QUICKNES_UP_DOWN_ALLOWED_LABEL_CHS NULL
+-#define QUICKNES_UP_DOWN_ALLOWED_INFO_0_CHS NULL
++#define OPTION_VAL_BOTH_CHS "玩家甲和乙"
++#define QUICKNES_TURBO_PULSE_WIDTH_LABEL_CHS "连发脉冲宽度（帧数）"
++#define QUICKNES_TURBO_PULSE_WIDTH_INFO_0_CHS "指定按住 Turbo A 和 Turbo B 按键时输入「脉冲」的宽度和间隔（以帧为单位）。例如，默认值「3」对应 (60/(3+3)) = 10 Hz 的连发频率（每秒 10 次按键）。"
++#define QUICKNES_UP_DOWN_ALLOWED_LABEL_CHS "允许相反方向"
++#define QUICKNES_UP_DOWN_ALLOWED_INFO_0_CHS "启用此选项将允许同时按下 / 快速交替 / 同时按住左右（或上下）方向键。这可能导致基于移动的游戏异常。"
+ 
+ struct retro_core_option_v2_category option_cats_chs[] = {
+    { NULL, NULL, NULL },
+@@ -887,6 +890,23 @@ struct retro_core_option_v2_definition option_defs_chs[] = {
+       },
+       "disabled",
+    },
++   {
++      "quicknes_audio_samplerate",
++      QUICKNES_AUDIO_SAMPLERATE_LABEL_CHS,
++      NULL,
++      QUICKNES_AUDIO_SAMPLERATE_INFO_0_CHS,
++      NULL,
++      NULL,
++      {
++         { "auto",  OPTION_VAL_AUTO_CHS },
++         { "32000", "32 kHz" },
++         { "44100", "44.1 kHz" },
++         { "48000", "48 kHz" },
++         { "96000", "96 kHz" },
++         { NULL, NULL },
++      },
++      "auto",
++   },
+    {
+       "quicknes_audio_nonlinear",
+       QUICKNES_AUDIO_NONLINEAR_LABEL_CHS,
+-- 
+2.53.0
+

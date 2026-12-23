@@ -1,0 +1,10 @@
+#!/bin/sh
+if [ "${1:-}" = "--rk3326-old-sdk" ]; then
+    shift
+    exec /usr/bin/clang++ --target=aarch64-linux-gnu \
+        --sysroot=/home/lcdyk/libretro/rk3326-sdk-proper/gcc-aarch64/aarch64-linux-gnu/libc \
+        --gcc-install-dir=/home/lcdyk/libretro/rk3326-sdk-proper/gcc-aarch64-9.2/lib/gcc/aarch64-none-linux-gnu/9.2.1 \
+        --ld-path=/usr/lib/llvm-21/bin/ld.lld \
+        "$@" -mcpu=cortex-a35+crc+crypto -mtune=cortex-a35 -fno-plt -mno-outline-atomics
+fi
+exec /home/lcdyk/sdl2_xbuild/bin/ac-clang++ "$@" -mcpu=cortex-a35+crc+crypto -mtune=cortex-a35 -fno-plt -mno-outline-atomics

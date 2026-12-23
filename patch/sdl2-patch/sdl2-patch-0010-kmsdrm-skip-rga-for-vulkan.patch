@@ -1,0 +1,40 @@
+--- a/src/video/kmsdrm/SDL_kmsdrmvideo.c
++++ b/src/video/kmsdrm/SDL_kmsdrmvideo.c
+@@ -1522,13 +1522,18 @@
+     /*********************************************************************/
+     SDL_free(window->driverdata);
+     window->driverdata = NULL;
++    /* Only a GL window started the RGA (see KMSDRM_CreateWindow()); its prime fds are > 0. */
++    if (viddata->rga_buffer_prime_fds[0] > 0) {
+         for (int i = 0; i < RGA_BUFFERS_MAX; ++i) {
+             close(viddata->rga_buffer_prime_fds[i]);
+-        }
+-        if (src_info.fd) {
+-            close(src_info.fd);
++            viddata->rga_buffer_prime_fds[i] = 0;
+         }
+         c_RkRgaDeInit();
++    }
++    if (src_info.fd > 0) {
++        close(src_info.fd);
++    }
++    src_info.fd = -1;
+ }
+ 
+ /**********************************************************************/
+@@ -1669,8 +1674,14 @@
+     SDL_SetMouseFocus(window);
+     SDL_SetKeyboardFocus(window);
+ 
++    /* A Vulkan window presents on its own and gets no GBM device (KMSDRM_GBMInit() is skipped
++       for it), which KMSDRM_InitRotateBuffer() needs. Only a GL window gets the RGA rotation. */
++    if (!viddata->vulkan_mode) {
+         data = (SDL_DisplayData *) SDL_GetDisplayForWindow(window)->driverdata;
+-        KMSDRM_InitRotateBuffer(_this, data->mode.hdisplay, data->mode.vdisplay);
++        if (data) {
++            KMSDRM_InitRotateBuffer(_this, data->mode.hdisplay, data->mode.vdisplay);
++        }
++    }
+   
+     /* Tell the app that the window has moved to top-left. */
+     {

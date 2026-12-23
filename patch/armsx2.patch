@@ -1,0 +1,661 @@
+diff --git a/pcsx2-sdl/Main.cpp b/pcsx2-sdl/Main.cpp
+index 4543475036..90842f9ac6 100644
+--- a/pcsx2-sdl/Main.cpp
++++ b/pcsx2-sdl/Main.cpp
+@@ -29,16 +29,20 @@
+ #include <chrono>
+ #include <condition_variable>
+ #include <csignal>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <fstream>
+ #include <deque>
+ #include <functional>
+ #include <memory>
+ #include <mutex>
+ #include <optional>
++#include <span>
+ #include <string>
+ #include <string_view>
+ #include <thread>
++#include <unordered_map>
+ #include <utility>
+ #include <vector>
+ 
+@@ -61,6 +65,7 @@
+ #include "common/FileSystem.h"
+ #include "common/Path.h"
+ #include "common/ProgressCallback.h"
++#include "common/SettingsInterface.h"
+ #include "common/StringUtil.h"
+ #include "common/Threading.h"
+ 
+@@ -168,6 +173,246 @@ static bool s_gamelist_blocked = false; // a game is booting or running, or we a
+ static bool s_gamelist_rescan_after_vm = false; // a scan was cut short or refused while blocked
+ static std::atomic<bool> s_gamelist_cancel{false};
+ 
++//////////////////////////////////////////////////////////////////////////
++#ifndef ARMSX2_BUILD_TAG
++#define ARMSX2_BUILD_TAG ""
++#endif
++
++// Translations + fonts
++//////////////////////////////////////////////////////////////////////////
++
++// The Qt frontend gets its strings from a QTranslator over the compiled .qm files.
++// This frontend has no Qt, so read the same lupdate .ts source (deployed under
++// resources/translations) into a flat map and answer Host::Translate* from it.
++// Host caches the results per string itself, so the map is only hit once each.
++static std::unordered_map<std::string, std::string> s_translations;
++static std::span<const u8> s_latin_font_data;
++static std::vector<u8> s_cjk_font_data;
++
++static void DecodeXmlEntities(std::string& str)
++{
++	static constexpr std::pair<std::string_view, char> entities[] = {
++		{"&amp;", '&'}, {"&lt;", '<'}, {"&gt;", '>'}, {"&quot;", '"'}, {"&apos;", '\''}};
++	for (const auto& [entity, ch] : entities)
++	{
++		for (size_t pos = str.find(entity); pos != std::string::npos; pos = str.find(entity, pos + 1))
++			str.replace(pos, entity.size(), 1, ch);
++	}
++}
++
++static std::string_view FindTagText(const std::string_view block, const std::string_view open, const std::string_view close)
++{
++	const size_t begin = block.find(open);
++	if (begin == std::string_view::npos)
++		return {};
++	const size_t start = begin + open.size();
++	const size_t end = block.find(close, start);
++	if (end == std::string_view::npos)
++		return {};
++	return block.substr(start, end - start);
++}
++
++static void ParseTranslationFile(std::string_view xml)
++{
++	size_t pos = 0;
++	while ((pos = xml.find("<context>", pos)) != std::string_view::npos)
++	{
++		const size_t context_end = xml.find("</context>", pos);
++		if (context_end == std::string_view::npos)
++			break;
++		const std::string_view context_block = xml.substr(pos, context_end - pos);
++
++		std::string context(FindTagText(context_block, "<name>", "</name>"));
++		DecodeXmlEntities(context);
++
++		size_t msg_pos = 0;
++		while ((msg_pos = context_block.find("<message", msg_pos)) != std::string_view::npos)
++		{
++			const size_t msg_end = context_block.find("</message>", msg_pos);
++			if (msg_end == std::string_view::npos)
++				break;
++			const std::string_view message = context_block.substr(msg_pos, msg_end - msg_pos);
++			msg_pos = msg_end + 10;
++
++			// Plural forms need numerus selection; the strings this frontend shows
++			// are all singular, so leave those untranslated rather than guess a form.
++			if (message.find("numerus=\"yes\"") != std::string_view::npos)
++				continue;
++
++			const std::string_view source = FindTagText(message, "<source>", "</source>");
++			const size_t translation_tag = message.find("<translation");
++			if (source.empty() || translation_tag == std::string_view::npos)
++				continue;
++			const size_t translation_open_end = message.find('>', translation_tag);
++			if (translation_open_end == std::string_view::npos ||
++				message[translation_open_end - 1] == '/')
++				continue;
++			const size_t translation_end = message.find("</translation>", translation_open_end);
++			if (translation_end == std::string_view::npos)
++				continue;
++
++			std::string source_str(source);
++			std::string translation_str(message.substr(translation_open_end + 1,
++				translation_end - translation_open_end - 1));
++			DecodeXmlEntities(source_str);
++			DecodeXmlEntities(translation_str);
++			if (!translation_str.empty())
++				s_translations[context + '\x1f' + source_str] = std::move(translation_str);
++		}
++
++		pos = context_end + 10;
++	}
++}
++
++static bool LoadTranslations(const std::string& language)
++{
++	s_translations.clear();
++	if (language.empty() || language == "en" || language.starts_with("en-"))
++		return false;
++
++	auto try_load = [](const std::string& lang) {
++		const std::string name = fmt::format("pcsx2-qt_{}.ts", lang);
++		const std::string path =
++			EmuFolders::GetOverridableResourcePath(fmt::format("translations" FS_OSPATH_SEPARATOR_STR "{}", name));
++		std::optional<std::vector<u8>> data = FileSystem::ReadBinaryFile(path.c_str());
++		if (!data.has_value() && !EmuFolders::Resources.empty())
++		{
++			data = FileSystem::ReadBinaryFile(
++				Path::Combine(Path::Combine(EmuFolders::Resources, "translations"), name).c_str());
++		}
++		if (!data.has_value() || data->empty())
++			return false;
++		ParseTranslationFile(std::string_view(reinterpret_cast<const char*>(data->data()), data->size()));
++		return !s_translations.empty();
++	};
++
++	if (try_load(language))
++		return true;
++	const size_t dash = language.find('-');
++	if (dash != std::string::npos && try_load(language.substr(0, dash)))
++		return true;
++	return false;
++}
++
++static std::string NormaliseLocaleTag(std::string locale)
++{
++	std::replace(locale.begin(), locale.end(), '_', '-');
++	const size_t dot = locale.find('.');
++	if (dot != std::string::npos)
++		locale.erase(dot);
++	return locale;
++}
++
++// dArkOS: the handheld launcher exports ARMSX2_LANGUAGE from ES, but starting
++// the binary directly has no env: read ES's Language setting so the UI still
++// follows ES instead of the UI/Language stored in PCSX2.ini.
++static std::string EsLanguage()
++{
++	std::ifstream f("/home/ark/.emulationstation/es_settings.cfg");
++	std::string line;
++	while (std::getline(f, line))
++	{
++		const size_t n = line.find("name=\"Language\" value=\"");
++		if (n == std::string::npos)
++			continue;
++		const size_t a = n + std::strlen("name=\"Language\" value=\"");
++		const size_t b = line.find('"', a);
++		if (b == std::string::npos)
++			continue;
++		return line.compare(a, b - a, "zh-CN") == 0 ? "zh-CN" : "en";
++	}
++	return {};
++}
++
++static std::string DetermineUILanguage(const SettingsInterface* si)
++{
++	if (const char* env = std::getenv("ARMSX2_LANGUAGE"); env && *env)
++		return NormaliseLocaleTag(env);
++
++	if (const std::string es = EsLanguage(); !es.empty())
++		return es;
++
++	std::string language;
++	if (si && si->GetStringValue("UI", "Language", &language) && !language.empty() && language != "system")
++		return NormaliseLocaleTag(language);
++
++	for (const char* var : {"LC_ALL", "LC_MESSAGES", "LANG"})
++	{
++		const char* value = std::getenv(var);
++		if (!value || !*value)
++			continue;
++		const std::string normalised = NormaliseLocaleTag(value);
++		if (normalised == "C" || normalised == "POSIX")
++			continue;
++		return normalised;
++	}
++	return {};
++}
++
++static bool LoadCjkFont(std::vector<u8>& dest)
++{
++	static constexpr const char* file_names[] = {
++		"NotoSansSC-Regular.ttf",
++		"NotoSansTC-Regular.ttf",
++		"wqy-microhei.ttc",
++		"wqy-microhei.ttf",
++	};
++
++	for (const char* file_name : file_names)
++	{
++		const std::string path = EmuFolders::GetOverridableResourcePath(
++			fmt::format("fonts" FS_OSPATH_SEPARATOR_STR "{}", file_name));
++		std::optional<std::vector<u8>> data = FileSystem::ReadBinaryFile(path.c_str());
++		if (data.has_value() && !data->empty())
++		{
++			dest = std::move(data.value());
++			Console.WriteLnFmt("Using CJK font '{}'.", file_name);
++			return true;
++		}
++	}
++
++	// dArkOS ships the WenQuanYi font for its own UI; use it when the resource
++	// directory predates our copy.
++	const std::string system_font = "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc";
++	std::optional<std::vector<u8>> data = FileSystem::ReadBinaryFile(system_font.c_str());
++	if (data.has_value() && !data->empty())
++	{
++		dest = std::move(data.value());
++		Console.WriteLnFmt("Using CJK font '{}'.", system_font);
++		return true;
++	}
++	return false;
++}
++
++static void SetupFonts(const std::string& language)
++{
++	std::vector<ImGuiManager::FontInfo> fonts;
++
++	ImGuiManager::FontInfo latin{};
++	latin.data = s_latin_font_data;
++	latin.exclude_ranges = {};
++	latin.face_name = nullptr;
++	latin.is_emoji_font = false;
++	fonts.push_back(latin);
++
++	const bool wants_cjk = language.starts_with("zh") || language.starts_with("ja") || language.starts_with("ko");
++	if (wants_cjk && LoadCjkFont(s_cjk_font_data))
++	{
++		ImGuiManager::FontInfo cjk{};
++		cjk.data = std::span<const u8>(s_cjk_font_data.data(), s_cjk_font_data.size());
++		cjk.exclude_ranges = {};
++		cjk.face_name = nullptr;
++		cjk.is_emoji_font = false;
++		fonts.push_back(cjk);
++	}
++	else if (wants_cjk)
++	{
++		Console.Warning("No CJK font found for the selected language; text may be incomplete.");
++	}
++
++	ImGuiManager::SetFonts(std::move(fonts));
++}
++
+ //////////////////////////////////////////////////////////////////////////
+ // Settings + lifecycle
+ //////////////////////////////////////////////////////////////////////////
+@@ -187,25 +432,18 @@ bool Pcsx2SDL::InitializeConfig()
+ 		return false;
+ 	}
+ 
+-	// Load Roboto for OSD / FullscreenUI (font is bundled in resources).
++	// Load Roboto for OSD / FullscreenUI (font is bundled in resources). The CJK
++	// merge font, if the selected language needs one, is added once the INI has
++	// told us which language that is.
+ 	{
+ 		const std::string roboto_path =
+ 			EmuFolders::GetOverridableResourcePath("fonts" FS_OSPATH_SEPARATOR_STR "Roboto-Regular.ttf");
+-		const auto roboto_data = FileSystem::MapBinaryFileForRead(roboto_path.c_str());
+-		if (roboto_data.empty())
++		s_latin_font_data = FileSystem::MapBinaryFileForRead(roboto_path.c_str());
++		if (s_latin_font_data.empty())
+ 		{
+ 			Console.ErrorFmt("Failed to load font file '{}'.", roboto_path);
+ 			return false;
+ 		}
+-
+-		std::vector<ImGuiManager::FontInfo> fonts;
+-		ImGuiManager::FontInfo fi{};
+-		fi.data = roboto_data;
+-		fi.exclude_ranges = {};
+-		fi.face_name = nullptr;
+-		fi.is_emoji_font = false;
+-		fonts.push_back(fi);
+-		ImGuiManager::SetFonts(std::move(fonts));
+ 	}
+ 
+ 	// Open / create the persistent INI at $XDG_CONFIG_HOME/PCSX2/PCSX2.ini.
+@@ -222,6 +460,16 @@ bool Pcsx2SDL::InitializeConfig()
+ 		VMManager::SetDefaultSettings(*s_base_settings, true, true, true, true, true);
+ 	}
+ 
++	// UI language: ARMSX2_LANGUAGE (set by the handheld launcher from the ES
++	// language), else UI/Language, else the process locale. Translations and the
++	// matching font set have to be in place before anything asks for a string.
++	const std::string ui_language = DetermineUILanguage(s_base_settings.get());
++	if (LoadTranslations(ui_language))
++		Console.WriteLnFmt("Loaded {} translation strings for '{}'.", s_translations.size(), ui_language);
++	else if (!ui_language.empty() && !ui_language.starts_with("en"))
++		Console.WarningFmt("No translation file found for '{}'; using English.", ui_language);
++	SetupFonts(ui_language);
++
+ 	// A file from before a default changed is moved to the new default once; the Save below writes it. A file just
+ 	// made by SetDefaultSettings() is already marked.
+ 	VMManager::Internal::MigrateSettings(*s_base_settings);
+@@ -251,6 +499,69 @@ bool Pcsx2SDL::InitializeConfig()
+ 			s_base_settings->SetStringValue("SPU2/Output", "OutputModule", "sdl");
+ 		if (!s_base_settings->ContainsValue("EmuCore/GS", "FullscreenMode"))
+ 			s_base_settings->SetBoolValue("EmuCore/GS", "FullscreenMode", true);
++
++		// The stock Pad1 defaults are keyboard-only, which a handheld does not have.
++		// Point DualShock pad 1 at the first SDL gamepad unless the user already did.
++		bool has_sdl_binding = false;
++		for (const auto& [key, value] : s_base_settings->GetKeyValueList("Pad1"))
++		{
++			if (value.starts_with("SDL-"))
++			{
++				has_sdl_binding = true;
++				break;
++			}
++		}
++		if (!has_sdl_binding)
++		{
++			static constexpr const char* s_pad_defaults[][2] = {
++				{"Up", "SDL-0/DPadUp"},
++				{"Down", "SDL-0/DPadDown"},
++				{"Left", "SDL-0/DPadLeft"},
++				{"Right", "SDL-0/DPadRight"},
++				{"Triangle", "SDL-0/FaceNorth"},
++				{"Circle", "SDL-0/FaceEast"},
++				{"Cross", "SDL-0/FaceSouth"},
++				{"Square", "SDL-0/FaceWest"},
++				{"Select", "SDL-0/Back"},
++				{"Start", "SDL-0/Start"},
++				{"L1", "SDL-0/LeftShoulder"},
++				{"R1", "SDL-0/RightShoulder"},
++				{"L2", "SDL-0/FullLeftTrigger"},
++				{"R2", "SDL-0/FullRightTrigger"},
++				{"L3", "SDL-0/LeftStick"},
++				{"R3", "SDL-0/RightStick"},
++				{"LUp", "SDL-0/-LeftY"},
++				{"LDown", "SDL-0/+LeftY"},
++				{"LLeft", "SDL-0/-LeftX"},
++				{"LRight", "SDL-0/+LeftX"},
++				{"RUp", "SDL-0/-RightY"},
++				{"RDown", "SDL-0/+RightY"},
++				{"RLeft", "SDL-0/-RightX"},
++				{"RRight", "SDL-0/+RightX"},
++				{"LargeMotor", "SDL-0/LargeMotor"},
++				{"SmallMotor", "SDL-0/SmallMotor"},
++			};
++			for (const auto& [key, value] : s_pad_defaults)
++				s_base_settings->SetStringValue("Pad1", key, value);
++			s_base_settings->SetFloatValue("Pad1", "Deadzone", 0.1f);
++		}
++
++		// Handheld hotkey combos, through PCSX2's own hotkey system so they stay
++		// user-editable: Select+X opens the in-game/pause menu, Start+Select quits
++		// the game (Shut Down VM → clean exit back to ES). Only overwrite the
++		// keyboard defaults; a binding the user has already moved to SDL stays.
++		for (const auto& [key, combo] : std::initializer_list<std::pair<const char*, const char*>>{
++				 {"OpenPauseMenu", "SDL-0/Back & SDL-0/FaceWest"},
++				 {"QuitApplication", "SDL-0/Start & SDL-0/Back"},
++			 })
++		{
++			std::string existing;
++			if (!s_base_settings->GetStringValue("Hotkeys", key, &existing) ||
++				existing.find("SDL-") == std::string::npos)
++			{
++				s_base_settings->SetStringValue("Hotkeys", key, combo);
++			}
++		}
+ 	}
+ 
+ 	// Persist any first-run defaults so the user can hand-edit
+@@ -272,7 +583,7 @@ bool Pcsx2SDL::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
+ 
+ 		if (ARG("--help") || ARG("-h"))
+ 		{
+-			std::fprintf(stderr, "PCSX2 SDL frontend %s\n", GIT_REV);
++			std::fprintf(stderr, "PCSX2 SDL frontend %s%s\n", GIT_REV, ARMSX2_BUILD_TAG);
+ 			std::fprintf(stderr, "Usage: %s [options] <iso-path>\n\n", argv[0]);
+ 			std::fprintf(stderr, "  --fullscreen-mode WxH    Request a specific display mode\n");
+ 			std::fprintf(stderr, "                           (default: monitor's preferred mode)\n");
+@@ -287,7 +598,7 @@ bool Pcsx2SDL::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
+ 		}
+ 		if (ARG("--version"))
+ 		{
+-			std::fprintf(stderr, "PCSX2 SDL frontend %s\n", GIT_REV);
++			std::fprintf(stderr, "PCSX2 SDL frontend %s%s\n", GIT_REV, ARMSX2_BUILD_TAG);
+ 			return false;
+ 		}
+ 		if (ARG_PARAM("--fullscreen-mode"))
+@@ -409,13 +720,13 @@ static std::optional<u8> ReadConnectorPanelRotation(int fd, u32 connector_id)
+ 	props.obj_id = connector_id;
+ 	props.obj_type = DRM_MODE_OBJECT_CONNECTOR;
+ 	if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0)
+-		return 0;
++		return std::nullopt;
+ 	std::vector<u32> ids(props.count_props);
+ 	std::vector<u64> values(props.count_props);
+ 	props.props_ptr = reinterpret_cast<uintptr_t>(ids.data());
+ 	props.prop_values_ptr = reinterpret_cast<uintptr_t>(values.data());
+ 	if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0)
+-		return 0;
++		return std::nullopt;
+ 
+ 	for (size_t i = 0; i < std::min<size_t>(ids.size(), props.count_props); i++)
+ 	{
+@@ -428,7 +739,7 @@ static std::optional<u8> ReadConnectorPanelRotation(int fd, u32 connector_id)
+ 		prop.enum_blob_ptr = reinterpret_cast<uintptr_t>(enums.data());
+ 		prop.count_values = 0;
+ 		if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &prop) != 0)
+-			return 0;
++			return std::nullopt;
+ 
+ 		// The names are the interface (drm_connector.c). "Left Side Up": the panel's left edge is at the top of
+ 		// the case, so the picture turns a quarter counter-clockwise on it.
+@@ -448,6 +759,47 @@ static std::optional<u8> ReadConnectorPanelRotation(int fd, u32 connector_id)
+ 		}
+ 		return 0;
+ 	}
++	// No property: many older vendor kernels (RK3326 5.10, for one) never grew one for their DSI panel.
++	return std::nullopt;
++}
++
++// Fallbacks for kernels that do not expose the connector's "panel orientation" property:
++// ARMSX2_PANEL_ROTATION=<degrees> override, then ArkOS's console_detect, then the
++// fbcon=rotate:N boot argument, which is how such images describe the same turn.
++static u8 ReadPanelRotationFallback()
++{
++	if (const char* env = std::getenv("ARMSX2_PANEL_ROTATION"); env && *env)
++	{
++		const int deg = StringUtil::FromChars<int>(env).value_or(-1);
++		if (deg >= 0 && deg % 90 == 0 && deg < 360)
++			return static_cast<u8>(deg / 90);
++	}
++
++	if (FILE* fp = popen("console_detect -o 2>/dev/null", "r"))
++	{
++		char buf[16] = {};
++		const bool got = std::fgets(buf, sizeof(buf), fp) != nullptr;
++		pclose(fp);
++		const int deg = got ? StringUtil::FromChars<int>(buf).value_or(-1) : -1;
++		if (deg > 0 && deg % 90 == 0 && deg < 360)
++			return static_cast<u8>(deg / 90);
++	}
++
++	if (FILE* fp = std::fopen("/proc/cmdline", "r"))
++	{
++		char buf[1024] = {};
++		const size_t n = std::fread(buf, 1, sizeof(buf) - 1, fp);
++		fclose(fp);
++		const std::string_view cmdline(buf, n);
++		constexpr std::string_view key = "fbcon=rotate:";
++		const size_t pos = cmdline.find(key);
++		if (pos != std::string_view::npos && pos + key.size() < cmdline.size())
++		{
++			const char c = cmdline[pos + key.size()];
++			if (c >= '0' && c <= '3')
++				return static_cast<u8>(c - '0');
++		}
++	}
+ 	return 0;
+ }
+ 
+@@ -475,7 +827,7 @@ static u8 ReadDRMPanelRotation()
+ 			res.count_connectors = static_cast<u32>(connectors.size());
+ 			if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) == 0)
+ 			{
+-				for (size_t i = 0; i < std::min<size_t>(connectors.size(), res.count_connectors) && !rotation; i++)
++				for (size_t i = 0; i < std::min<size_t>(connectors.size(), res.count_connectors) && !rotation.has_value(); i++)
+ 					rotation = ReadConnectorPanelRotation(fd, connectors[i]);
+ 			}
+ 		}
+@@ -484,7 +836,11 @@ static u8 ReadDRMPanelRotation()
+ 		if (rotation.has_value())
+ 			return rotation.value();
+ 	}
+-	return 0;
++
++	const u8 fallback = ReadPanelRotationFallback();
++	if (fallback != 0)
++		Console.WriteLnFmt("DRM: no panel orientation property; using {} degrees from the fallback.", fallback * 90u);
++	return fallback;
+ }
+ #endif
+ 
+@@ -1049,20 +1405,34 @@ int Host::LocaleSensitiveCompare(std::string_view lhs, std::string_view rhs)
+ s32 Host::Internal::GetTranslatedStringImpl(
+ 	const std::string_view context, const std::string_view msg, char* tbuf, size_t tbuf_space)
+ {
+-	if (msg.size() > tbuf_space)
+-		return -1;
+-	if (msg.empty())
+-		return 0;
++	std::string_view text = msg;
++	if (!s_translations.empty())
++	{
++		thread_local std::string key;
++		key.clear();
++		key.append(context.data(), context.size());
++		key.push_back('\x1f');
++		key.append(msg.data(), msg.size());
++
++		const auto it = s_translations.find(key);
++		if (it != s_translations.end())
++			text = it->second;
++	}
+ 
+-	std::memcpy(tbuf, msg.data(), msg.size());
+-	return static_cast<s32>(msg.size());
++	// No translation falls back to the source string. The cache only treats a
++	// negative result as "does not fit" (it clears itself and retries), so
++	// returning -1 for a missing entry would abort the whole UI.
++	if (text.size() > tbuf_space)
++		return -1;
++	std::memcpy(tbuf, text.data(), text.size());
++	return static_cast<s32>(text.size());
+ }
+ 
+ std::string Host::TranslatePluralToString(const char* context, const char* msg, const char* disambiguation, int count)
+ {
+ 	TinyString count_str = TinyString::from_format("{}", count);
+ 
+-	std::string ret(msg);
++	std::string ret = Host::TranslateToString(context, msg);
+ 	for (;;)
+ 	{
+ 		std::string::size_type pos = ret.find("%n");
+@@ -1254,7 +1624,7 @@ int main(int argc, char* argv[])
+ 	{
+ 		if (!std::strcmp(argv[i], "--help") || !std::strcmp(argv[i], "-h"))
+ 		{
+-			std::fprintf(stderr, "PCSX2 SDL frontend %s\n", GIT_REV);
++			std::fprintf(stderr, "PCSX2 SDL frontend %s%s\n", GIT_REV, ARMSX2_BUILD_TAG);
+ 			std::fprintf(stderr, "Usage: %s [options] <iso-path>\n\n", argv[0]);
+ 			std::fprintf(stderr, "  --fullscreen-mode WxH    Request a specific display mode\n");
+ 			std::fprintf(stderr, "                           (default: monitor's preferred mode)\n");
+@@ -1269,7 +1639,7 @@ int main(int argc, char* argv[])
+ 		}
+ 		if (!std::strcmp(argv[i], "--version"))
+ 		{
+-			std::fprintf(stderr, "PCSX2 SDL frontend %s\n", GIT_REV);
++			std::fprintf(stderr, "PCSX2 SDL frontend %s%s\n", GIT_REV, ARMSX2_BUILD_TAG);
+ 			return EXIT_SUCCESS;
+ 		}
+ 	}
+diff --git a/pcsx2/ImGui/ImGuiFullscreen.cpp b/pcsx2/ImGui/ImGuiFullscreen.cpp
+index b3d4bcfa70..7f77e914bf 100644
+--- a/pcsx2/ImGui/ImGuiFullscreen.cpp
++++ b/pcsx2/ImGui/ImGuiFullscreen.cpp
+@@ -73,6 +73,10 @@ namespace ImGuiFullscreen
+ 	float g_rcp_layout_scale = 1.0f;
+ 	float g_layout_padding_left = 0.0f;
+ 	float g_layout_padding_top = 0.0f;
++	// Extra vertical scale for menu row heights, fonts and headings on screens
++	// narrower than 16:9: the horizontal fit shrinks the layout there, which
++	// leaves the rows/titles comparatively small. 1.0 on 16:9 and wider.
++	float g_vertical_scale = 1.0f;
+ 
+ 	ImVec4 UIBackgroundColor;
+ 	ImVec4 UIBackgroundTextColor;
+@@ -646,6 +650,7 @@ bool ImGuiFullscreen::UpdateLayoutScale()
+ 	const float screen_height = std::max(io.DisplaySize.y, 1.0f);
+ 	const float screen_ratio = screen_width / screen_height;
+ 	const float old_scale = g_layout_scale;
++	const float old_vertical_scale = g_vertical_scale;
+ 
+ 	if (screen_ratio > LAYOUT_RATIO)
+ 	{
+@@ -662,16 +667,26 @@ bool ImGuiFullscreen::UpdateLayoutScale()
+ 		g_layout_padding_left = 0.0f;
+ 	}
+ 
++	// On screens narrower than 16:9 the width fit above makes everything
++	// relatively smaller vertically. Compensate menu rows, fonts and headings
++	// from the available height, so panels like 4:3 handhelds stay readable.
++	g_vertical_scale = std::clamp((screen_height / LAYOUT_SCREEN_HEIGHT) / g_layout_scale, 1.0f, 1.6f);
++
+ 	g_rcp_layout_scale = 1.0f / g_layout_scale;
+ 
+-	return g_layout_scale != old_scale;
++	return (g_layout_scale != old_scale) || (g_vertical_scale != old_vertical_scale);
++}
++
++float ImGuiFullscreen::GetVerticalScale()
++{
++	return g_vertical_scale;
+ }
+ 
+ void ImGuiFullscreen::UpdateFontScale()
+ {
+ 	g_standard_font.second = ImGuiManager::GetFontSizeStandard();
+-	g_medium_font.second = ImGuiFullscreen::LayoutScale(ImGuiFullscreen::LAYOUT_MEDIUM_FONT_SIZE);
+-	g_large_font.second = ImGuiFullscreen::LayoutScale(ImGuiFullscreen::LAYOUT_LARGE_FONT_SIZE);
++	g_medium_font.second = ImGuiFullscreen::LayoutScale(ImGuiFullscreen::LAYOUT_MEDIUM_FONT_SIZE * g_vertical_scale);
++	g_large_font.second = ImGuiFullscreen::LayoutScale(ImGuiFullscreen::LAYOUT_LARGE_FONT_SIZE * g_vertical_scale);
+ }
+ 
+ ImRect ImGuiFullscreen::CenterImage(const ImVec2& fit_size, const ImVec2& image_size, bool fill)
+@@ -1241,7 +1256,8 @@ void ImGuiFullscreen::GetMenuButtonFrameBounds(float height, ImVec2* pos, ImVec2
+ {
+ 	ImGuiWindow* window = ImGui::GetCurrentWindow();
+ 	*pos = window->DC.CursorPos;
+-	*size = ImVec2(ImGui::GetContentRegionAvail().x, LayoutScale(height) + ImGui::GetStyle().FramePadding.y * 2.0f);
++	*size = ImVec2(ImGui::GetContentRegionAvail().x,
++		LayoutScale(height * g_vertical_scale) + ImGui::GetStyle().FramePadding.y * 2.0f);
+ }
+ 
+ void ImGuiFullscreen::DrawMenuButtonFrame(const ImVec2& p_min, const ImVec2& p_max, ImU32 fill_col,
+diff --git a/pcsx2/ImGui/ImGuiFullscreen.h b/pcsx2/ImGui/ImGuiFullscreen.h
+index 6ee09af8ff..eeb16a2767 100644
+--- a/pcsx2/ImGui/ImGuiFullscreen.h
++++ b/pcsx2/ImGui/ImGuiFullscreen.h
+@@ -103,6 +103,9 @@ namespace ImGuiFullscreen
+ 	bool UpdateLayoutScale();
+ 	void UpdateFontScale();
+ 
++	/// Extra vertical scale used on screens narrower than 16:9 (1.0 otherwise).
++	float GetVerticalScale();
++
+ 	/// Shuts down, optionally clearing all state (including notifications).
+ 	void Shutdown(bool clear_state);
+ 
+diff --git a/pcsx2/ImGui/ImGuiManager.cpp b/pcsx2/ImGui/ImGuiManager.cpp
+index d1654a4904..e0f937ef91 100644
+--- a/pcsx2/ImGui/ImGuiManager.cpp
++++ b/pcsx2/ImGui/ImGuiManager.cpp
+@@ -1220,7 +1220,7 @@ ImFont* ImGuiManager::GetOSDFont()
+ 
+ float ImGuiManager::GetFontSizeStandard()
+ {
+-	return std::ceil(12.0f * s_global_scale);
++	return std::ceil(12.0f * s_global_scale * ImGuiFullscreen::GetVerticalScale());
+ }
+ 
+ float ImGuiManager::GetFontSizeMedium()

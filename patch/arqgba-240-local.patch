@@ -1,0 +1,478 @@
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+index 888b318..6f36479 100644
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -97,6 +97,7 @@ static struct {
+ } passed;
+ static retro_set_rumble_state_t setRumble;
+ static bool rumbling;
++static bool rumbleSetting = true;
+ int threadedVideo;
+ // Threaded Video off draws a frame's lines together, from the same log, on this thread.
+ static bool batchedVideo;
+@@ -422,6 +423,9 @@ void showMessage(const char* message) {
+ }
+ 
+ static void updateRumble(bool on) {
++	if (!rumbleSetting) {
++		on = false;
++	}
+ 	if (on != rumbling && setRumble) {
+ 		setRumble(0, RETRO_RUMBLE_STRONG, on ? 0xFFFF : 0);
+ 		setRumble(0, RETRO_RUMBLE_WEAK, on ? 0xFFFF : 0);
+@@ -982,6 +986,14 @@ static void hookLayers(void) {
+ }
+ 
+ static void readOptions(void) {
++	bool const rumbleOn = !optionIs(environment, "arq_gba_rumble", "disabled");
++	if (rumbleOn != rumbleSetting) {
++		rumbleSetting = rumbleOn;
++		if (!rumbleOn) {
++			ezRumbleReset();
++			updateRumble(false);
++		}
++	}
+ 	replaySwitch = !optionIs(environment, "arq_gba_action_replay_switch", "off");
+ 	applyGenieCodes();
+ 	// In netplay the button only comes from the controller, which every device sees alike; the menu's
+@@ -3663,8 +3675,10 @@ static bool loadAdvance(const struct retro_game_info* game, const struct retro_g
+ 	showOptions();
+ 	announceMemory();
+ 	ereaderStart();
++	const char* const rumbleValue = optionValue(environment, "arq_gba_rumble");
++	rumbleSetting = !(rumbleValue && !strcmp(rumbleValue, "disabled"));
+ 	struct retro_rumble_interface rumble = { NULL };
+-	setRumble = gba->gpio.devices & HW_RUMBLE && environment(RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE, &rumble) ? rumble.set_rumble_state : NULL;
++	setRumble = environment(RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE, &rumble) ? rumble.set_rumble_state : NULL;
+ 	rumbling = false;
+ 	return true;
+ }
+@@ -5190,7 +5204,8 @@ static void runAdvancesFrame(void) {
+ 	}
+ 	readSensors(keys[0]);
+ 	runAdvances();
+-	updateRumble(gba->gpio.rumble);
++	ezRumbleFrame();
++	updateRumble(gba->gpio.rumble || ezRumbleActive());
+ 	if (cheats.count || cheats.patchCount) {
+ 		cheatsApply(&cheats, gba);
+ 	}
+@@ -5343,7 +5358,8 @@ static void runOneAdvance(void) {
+ 		sendOneAdvanceSound();
+ 		return;
+ 	}
+-	updateRumble(gba->gpio.rumble);
++	ezRumbleFrame();
++	updateRumble(gba->gpio.rumble || ezRumbleActive());
+ 	if (cheats.count || cheats.patchCount) {
+ 		cheatsApply(&cheats, gba);
+ 	}
+diff --git a/libretro/options.c b/libretro/options.c
+index 5d7eef0..6fd77dc 100644
+--- a/libretro/options.c
++++ b/libretro/options.c
+@@ -296,6 +296,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
+ 	  "Frames per turbo press: X/Y for A/B, and L2/R2 for L/R in GBA games when L2/R2 Action is Turbo L/R.",
+ 	  NULL, "input",
+ 	  { { NULL, NULL } }, "4" },
++	{ "arq_gba_rumble", "Rumble", NULL,
++	  "Rumbles the controller when a cartridge's motor runs (Game Boy Color rumble cartridges and "
++	  "EZ-Flash rumble). Off: the motor does nothing.",
++	  NULL, "input", { { "enabled", "On" }, { "disabled", "Off" }, { NULL, NULL } }, "enabled" },
+ 	{ "arq_gba_l2_r2", "L2/R2 Action", NULL,
+ 	  "Choose the triggers' action. Off disables trigger fast-forward and turbo. L3 and link screen-layout "
+ 	  "controls remain available. Turbo L/R applies to GBA games. Fast-forward is unavailable in netplay.",
+@@ -508,8 +512,198 @@ static struct retro_core_option_v2_category optionCategories[] = {
+ 	{ NULL, NULL, NULL },
+ };
+ 
++static const struct {
++	const char* key;
++	const char* label;
++	const char* info;
++} zhCategories[] = {
++	{ "system", "系统", "游戏运行的主机、BIOS 与 CPU。" },
++	{ "system_clock", "系统：时钟", "卡带时钟，适用于记录时间的游戏。联机时每位玩家的时钟选项必须相同。" },
++	{ "system_performance", "系统：性能", "线程、跳帧及其他在慢速设备上提速的方式。" },
++	{ "video", "画面", "分辨率、颜色与 Game Boy 的屏幕。" },
++	{ "video_lcd", "画面：LCD 效果", "这些效果由 CPU 绘制；arqGBA 的 LCD 着色器预设可以让 GPU 绘制全部效果。" },
++	{ "audio", "音频", "声音的滤波方式。" },
++	{ "input", "操作", "左摇杆、连发、重启按键与卡带传感器。" },
++	{ "input_sensors", "操作：传感器", "体感与光线传感器卡带。" },
++	{ "link", "联机", "一起游玩：联机模式，以及联机的玩家人数、连接、画面与控制。" },
++	{ "link_players", "联机：玩家", "主机数量与玩家 2 的游戏。" },
++	{ "link_connection", "联机：连接", "联机线、无线适配器、四分插与 GameCube。" },
++	{ "link_screens", "联机：画面与手柄", "各主机的画面如何显示，以及手柄如何在主机间移动。" },
++	{ "media", "媒体与存档", "备份、载入与发送存档，以及存档位置。" },
++	{ "media_cartridges", "媒体与存档：卡带", "作弊卡及其顶层游戏，以及 Mega Duck 笔记本的卡带。" },
++	{ "advanced", "高级", "用于提取画面和音乐的图层开关与声道静音开关。" },
++	{ NULL, NULL, NULL },
++};
++
++// The options in Chinese: the frontend takes them as its menu's language when its User Language
++// is Chinese, and the English above otherwise.
++static const struct {
++	const char* key;
++	const char* label;
++	const char* info;
++} zhOptions[] = {
++	{ "arq_gba_skip_bios", "跳过 BIOS 开场", "启动游戏时跳过 BIOS 开场动画。" },
++	{ "arq_gba_bios", "BIOS", "系统目录下的 gba_bios.bin，否则使用 arqGBA 自带。重启后生效。" },
++	{ "arq_gba_cpu_clock", "CPU 时钟", "让主机 CPU 更快：减少卡顿，游戏速度与音乐保持不变。" },
++	{ "arq_gba_cpu_clock_boot", "启动时 CPU 时钟", "100%：BIOS 开场或启动 logo 按原速运行，进入游戏后再应用 CPU 时钟。CPU 时钟：从开机起生效。" },
++	{ "arq_gba_cpu_core", "CPU 模拟", "重编译器：最快。解释器：逐条执行指令，时序和结果相同且不生成代码，速度较慢，用于不允许生成代码的系统。" },
++	{ "arq_gba_low_memory", "低内存模式", "按需从文件读取游戏，而不是全部载入，适合内存不足的设备。请使用解压后的游戏：压缩包内的游戏会丢失补丁。打开游戏时生效。" },
++	{ "arq_gba_clock_source", "时钟来源", "实时：设备时间。游戏时间：游戏内时钟，仅在游戏运行时走动。" },
++	{ "arq_gba_clock_speed", "时钟速度", "游戏时间相对主机时间的流逝速度。" },
++	{ "arq_gba_clock_days", "时钟偏移：天", "将时钟向前或向后调整。向后可能导致每日事件暂停，直到时间追上。" },
++	{ "arq_gba_clock_hours", "时钟偏移：小时", "按时调整时钟。" },
++	{ "arq_gba_clock_reset_allowed", "允许重置时钟", "显示“重置时钟”。重置后自动关闭。" },
++	{ "arq_gba_clock_reset", "重置时钟", "GB：像电池耗尽一样清除时钟，检查时间的游戏会重新询问。GBA：恢复为设备时间，偏移归零。" },
++	{ "arq_gba_gb_model", "Game Boy 机型", "运行 GB 游戏的主机。在 GBA 上 L/R 可拉伸画面。重启后生效。" },
++	{ "arq_gba_gb_boot_rom", "Game Boy 启动 ROM", "启动 logo：任天堂启动 ROM（无则用 arqGBA 的）、arqGBA 自带或不用。重启后生效。" },
++	{ "arq_gba_megaduck_laptop", "Mega Duck 笔记本", "通过联机口模拟 Super QuiQue / Super Junior 的键盘、时钟、打印机与语音。自动：适用于其系统 ROM 与 .md0 卡带。重启后生效。" },
++	{ "arq_gba_megaduck_printer", "笔记本打印机", "打印内容以图片保存到存档目录。重启后生效。" },
++	{ "arq_gba_megaduck_speech", "笔记本语音", "从系统目录的 megaduck_laptop_speech_spanish_1.wav 到 _6（或 _german_）播放语音。重启后生效。" },
++	{ "arq_gba_megaduck_slot", "笔记本卡带", "从笔记本程序目录选择插在卡槽中的卡带，需要时由笔记本运行。重启后生效。" },
++	{ "arq_gba_action_replay_game", "顶层游戏", "插在作弊卡（Action Replay、Game Genie、Xploder、CodeBreaker）上的游戏，从旁边列表选择，最近玩过的在前。“最近玩过”选择存档最新的游戏。返回游戏时生效，游戏会重新开始。" },
++	{ "arq_gba_game_genie_code_1", "Game Genie 代码 1", "从 RetroArch 金手指库选择的代码，键入 Game Genie 代码界面的空位（两段式代码占两格）。重启后生效。没有金手指库？在线更新 > 更新金手指，然后重新载入游戏。" },
++	{ "arq_gba_game_genie_code_2", "Game Genie 代码 2", "从 RetroArch 金手指库选择的代码，键入 Game Genie 代码界面的空位（两段式代码占两格）。重启后生效。没有金手指库？在线更新 > 更新金手指，然后重新载入游戏。" },
++	{ "arq_gba_game_genie_code_3", "Game Genie 代码 3", "从 RetroArch 金手指库选择的代码，键入 Game Genie 代码界面的空位（两段式代码占两格）。重启后生效。没有金手指库？在线更新 > 更新金手指，然后重新载入游戏。" },
++	{ "arq_gba_cheat_import", "从 RetroArch 导入金手指", "把 RetroArch 金手指库中顶层游戏的代码加入作弊卡列表（跳过已有的），以关闭状态加入，然后重启。需要选择数值的代码（代码中的 XX、YY 或 ??）按 0 加入，请在作弊卡的代码列表中修改。联机时不可用。" },
++	{ "arq_gba_cheat_restore", "作弊卡重置", "恢复出厂：清空列表，但保留每个游戏的主码（Advance 的代码和导入需要它）。彻底清空：清空全部。重置为 Dump：恢复其 ROM 文件。返回游戏时生效，游戏会重新开始。联机时不可用。" },
++	{ "arq_gba_action_replay_press", "打开作弊卡菜单", "关闭此菜单时按一次 Game Boy 作弊卡的按钮，打开它的游戏内菜单（Action Replay 或 Xploder）。" },
++	{ "arq_gba_action_replay_hold", "按住 Action Replay 按钮", "开启时按住 GBA Action Replay 的按钮：用于仅按住时有效的代码，以及减速（游戏暂停直到关闭）。游戏开始时自动关闭。" },
++	{ "arq_gba_action_replay_press_mode", "作弊卡按键模式", "摇杆按键如何操作 GBA Action Replay 的按钮：切换：按一次保持到再按一次；按住：仅在按住时有效。" },
++	{ "arq_gba_action_replay_switch", "Action Replay 开关", "Game Boy Action Replay 的开关。开：开机时显示其菜单，代码和按钮生效。关：游戏单独运行，使用已写入的代码（部分游戏需要如此）。" },
++	{ "arq_gba_action_replay_button", "作弊卡按键", "用哪个摇杆按键作为作弊卡的按钮。Game Boy：打开其菜单。GBA：按住按钮（见“作弊卡按键模式”）。关闭时两个按键保持原用途。" },
++	{ "arq_gba_threaded_video", "多线程视频", "在第二个 CPU 核心上绘制以提升速度。“自动”在多核设备上开启。“延迟一帧”更快但画面落后一帧。使用 HD 仿射背景时关闭。" },
++	{ "arq_gba_threaded_audio", "多线程音频", "在另一个 CPU 核心上混音以提升速度，声音不变。" },
++	{ "arq_gba_video_threads", "视频线程数", "多线程视频的绘制线程数。两个线程分担各行：多数游戏更快，少数更慢，且多占一个 CPU 核心。" },
++	{ "arq_gba_color_correction", "GBA 色彩校正", "按 GBA 屏幕的显示效果使用更暗、更柔和的颜色。略微降低速度。" },
++	{ "arq_gba_hd_affine", "HD 仿射背景", "以 2 倍到 8 倍分辨率绘制旋转和缩放背景（赛道、世界地图、透视地面），类似 bsnes 的 HD Mode 7。影响速度；5 倍以上需要高性能电脑。在 RetroArch 中，超过 4 倍（32 位 ARM 为 2 倍）在下次启动游戏时生效。会关闭多线程视频。联机时不可用；LCD 缩放开启时隐藏。" },
++	{ "arq_gba_gb_color_correction", "GB 色彩校正", "校正 Game Boy 屏幕颜色。" },
++	{ "arq_gba_gb_screen", "Game Boy 屏幕", "初代 Game Boy 的颜色：灰阶，或初代机型、Pocket 或 Light（背光）的颜色。" },
++	{ "arq_gba_gb_contrast", "Game Boy 对比度", "初代 Game Boy 的对比度旋钮。右摇杆调节，R3 重置为 50%。" },
++	{ "arq_gba_gb_advance_border", "GBA 上的 GB：边框", "在 Advance 机型上：只显示游戏，或显示带黑色边框的游戏。" },
++	{ "arq_gba_gb_advance_panel", "GBA 上的 GB：屏幕", "在 Advance 机型上：使用 Advance 屏幕或 Color 屏幕的颜色与效果。" },
++	{ "arq_gba_frame_skip", "跳帧", "跳帧以保持速度：“自动”在声音即将不足时跳帧，或每显示一帧后跳过的帧数。联机时不可用。" },
++	{ "arq_gba_fast_forward_skip", "快进跳帧", "快进时跳过前端不会显示的帧以提升速度。仅 GBA；联机时不可用。" },
++	{ "arq_gba_layer_selection", "图层选择", "显示用于隐藏背景、窗口或精灵的开关，便于提取素材。只改变画面，不影响联机、预运行和即时存档。" },
++	{ "arq_gba_layer_bg0", "背景 0", "哪个背景是场地、景物或状态栏，因游戏而异。" },
++	{ "arq_gba_layer_bg1", "背景 1", NULL },
++	{ "arq_gba_layer_bg2", "背景 2", "在位图模式下，画面就是背景 2。" },
++	{ "arq_gba_layer_bg3", "背景 3", NULL },
++	{ "arq_gba_layer_gb_background", "背景", NULL },
++	{ "arq_gba_layer_gb_window", "窗口", "通常是背景上的状态栏或菜单。" },
++	{ "arq_gba_layer_sprites", "精灵", "角色、敌人和子弹。" },
++	{ "arq_gba_lcd_effects", "LCD 效果", "模拟 LCD 像素网格、残影等效果（由 CPU 绘制）。" },
++	{ "arq_gba_lcd_ghosting", "LCD 残影", "模拟 LCD 响应延迟产生的残影。" },
++	{ "arq_gba_lcd_interleave", "隔行", "模拟隔行扫描的行交错。" },
++	{ "arq_gba_lcd_grid", "LCD 缩放", "放大绘制画面，为像素间隙、LCD 子像素和像素阴影留出空间。“适配屏幕”使用屏幕自身尺寸。会关闭 HD 仿射背景。在 RetroArch 中，超过 4 倍（32 位 ARM 为 2 倍）在下次启动游戏时生效。" },
++	{ "arq_gba_lcd_screen", "画面尺寸", "“适配屏幕”的绘制尺寸，用于像素级完美输出。“自动”：窗口或屏幕尺寸，否则 1280x720。" },
++	{ "arq_gba_lcd_width_hundreds", "自定义宽度（百位）", "自定义宽度：百位。" },
++	{ "arq_gba_lcd_width_tens", "自定义宽度（十位）", "自定义宽度：十位。" },
++	{ "arq_gba_lcd_width_ones", "自定义宽度（个位）", "自定义宽度：个位。屏幕横向像素数为偶数。" },
++	{ "arq_gba_lcd_height_hundreds", "自定义高度（百位）", "自定义高度：百位。" },
++	{ "arq_gba_lcd_height_tens", "自定义高度（十位）", "自定义高度：十位。" },
++	{ "arq_gba_lcd_height_ones", "自定义高度（个位）", "自定义高度：个位。屏幕纵向像素数为偶数。" },
++	{ "arq_gba_lcd_gaps", "像素间隙", "屏幕像素之间的间隙。使用 arqGBA 的 LCD 着色器时请关闭。" },
++	{ "arq_gba_lcd_subpixels", "LCD 子像素", "子像素的着色方式。" },
++	{ "arq_gba_lcd_shadow", "GB 像素阴影", "Game Boy 像素的阴影效果。" },
++	{ "arq_gba_lcd_shadow_distance", "GB 像素阴影距离", "阴影的偏移距离。" },
++	{ "arq_gba_lcd_threads", "LCD 效果线程数", "绘制 LCD 效果的线程数量。" },
++	{ "arq_gba_gba_audio_output", "GBA 音频输出", "扬声器或耳机：主机的真实输出，位深较低，并有电容切掉低频（扬声器约 200 Hz 以下，耳机 70 Hz 以下）。在 GBA 上玩 Game Boy 游戏时同样适用。关闭：完整位深和低频。联机时每位玩家都使用主机的位深。" },
++	{ "arq_gba_gb_audio_filter", "GB 音频滤波", "让 Game Boy 声音保持居中的电容。精确：各机型自身的电容（Pocket 和 Color 切掉更多低频；在 GBA 上用“GBA 音频输出”的）。仅去偏移：所有机型都用初代的。" },
++	{ "arq_gba_low_pass_filter", "低通滤波", "低通滤波器的强度。" },
++	{ "arq_gba_channel_selection", "声道选择", "显示每个声道的开关，便于提取音乐。只改变声音，不影响联机、预运行和即时存档。" },
++	{ "arq_gba_channel_pulse1", "方波 1", "Game Boy 与 GBA 共用的音调声道。" },
++	{ "arq_gba_channel_pulse2", "方波 2", NULL },
++	{ "arq_gba_channel_wave", "波形", NULL },
++	{ "arq_gba_channel_noise", "噪声", NULL },
++	{ "arq_gba_channel_direct_a", "直接声音 A", "GBA 的采样声道，多数游戏的音乐由它播放。" },
++	{ "arq_gba_channel_direct_b", "直接声音 B", NULL },
++	{ "arq_gba_left_stick_dpad", "左摇杆作十字键", "左摇杆同时按下十字键，除非它用于倾斜体感卡带。关闭：游戏忽略左摇杆，仅用于倾斜。" },
++	{ "arq_gba_turbo_period", "连发按键间隔", "每次连发的帧数间隔：X/Y 对应 A/B；GBA 游戏中 L2/R2 设为 Turbo L/R 时对应 L/R。" },
++	{ "arq_gba_l2_r2", "L2 与 R2", "快进：按住快进。快进切换：按一次开始，再按一次停止，适合没有摇杆按键的设备。Turbo L/R（GBA 游戏）：改为连发 L 和 R。联机时没有快进。" },
++	{ "arq_gba_l3_button", "L3 按键", "快进切换：按一次开始，再按一次停止。软复位：按住半秒按下 A + B + Select + Start。L3 已用于重启或切换手柄组合、或作弊卡按钮时，保持其用途。" },
++	{ "arq_gba_gb_tilt", "体感倾斜", "用什么倾斜体感卡带；L 可甩动 Game Boy 的。设备体感使用设备自身的传感器，没有传感器及联机时使用左摇杆。" },
++	{ "arq_gba_motion_rotation", "设备体感方向", "调整体感方向。" },
++	{ "arq_gba_solar_sensor", "光线传感器", "模拟光线传感器（如《我们的太阳》）。" },
++	{ "arq_gba_restart_buttons", "重启组合键", "按住一秒重启该玩家的主机。Select + Start 也可能退出 RetroArch。" },
++	{ "arq_gba_link_mode", "联机模式", "单机、联机线与无线适配器等模式。" },
++	{ "arq_gba_shared_controls", "共享操作", "多个画面共享同一手柄。" },
++	{ "arq_gba_link_players", "玩家人数", "联机的主机数量。" },
++	{ "arq_gba_player2_game", "玩家 2 的游戏", "第二台主机运行的游戏。" },
++	{ "arq_gba_link_cartridge", "玩家 1 的卡带", "玩家 1 使用的卡带。" },
++	{ "arq_gba_link_port", "GBA 联机口", "模拟 GBA 联机口。" },
++	{ "arq_gba_gb_link_port", "GB 联机口", "模拟 Game Boy 联机口。" },
++	{ "arq_gba_gb_link_timing", "GB 联机时序", "Game Boy 联机时序。" },
++	{ "arq_gba_gb_printer", "GB 打印机", "模拟 Game Boy 打印机。" },
++	{ "arq_gba_gamecube_address", "Dolphin 地址", "与 Dolphin 联动的地址。" },
++	{ "arq_gba_link_screens", "画面布局", "联机画面的排列方式。" },
++	{ "arq_gba_link_l2", "L2 按键", "非联机时 L2 快进或切换布局；联机时总是切换布局。" },
++	{ "arq_gba_r2_follows", "画面布局控制", "控制画面布局的按键。" },
++	{ "arq_gba_switch_controller", "切换手柄组合", "切换当前控制画面的组合键。" },
++	{ "arq_gba_player_numbers", "显示玩家编号", "在画面上显示玩家编号。" },
++	{ "arq_gba_send_save", "发送存档", "把存档发送给其他玩家。" },
++	{ "arq_gba_receive_into", "接收存档到", "接收存档的目标位置。" },
++	{ "arq_gba_back_up_save", "备份存档", "备份当前存档。" },
++	{ "arq_gba_load_save", "载入存档", "载入已备份的存档。" },
++	{ "arq_gba_load_into", "载入存档到", "从哪个备份载入。" },
++	{ "arq_gba_keep_progress", "保留联机进度", "联机结束后保留进度。" },
++	{ "arq_gba_new_save", "新玩家存档", "新玩家存档的存放方式。" },
++	{ "arq_gba_player1_saves", "玩家 1 存档目录", "玩家 1 的存档位置。" },
++	{ "arq_gba_keep_saves", "保留备份数", "保留的备份数量。" },
++	{ "arq_gba_list_saves", "列出备份数", "菜单中列出的备份数量。" },
++	{ "arq_gba_safe_saves", "安全存档", "使用更安全的存档写入方式。" },
++	{ "arq_gba_fast_flash_saves", "快速闪存存档", "跳过任天堂 Flash 存档代码中每字节的超时，存档时不再拖慢游戏。存档内容完全相同。下次载入起生效；联机时每位玩家的设置必须相同。" },
++	{ "arq_gba_rumble", "震动", "卡带马达运行时震动手柄（GBC 震动卡带与 EZ-Flash 震动）。关闭后马达不动作。" },
++	{ "arq_gba_batched_drawing", "批量绘制", "关闭线程视频时，把一帧的多行一起绘制而不是逐行绘制。弱 CPU 的复杂场景更快，其他场景略慢；画面相同。高清仿射背景或联机时不可用。" },
++	{ NULL, NULL, NULL },
++};
++
+ static struct retro_core_options_v2 optionsV2 = { optionCategories, optionDefinitions };
+ 
++// The Chinese copies, remade whenever the frontend is given the options: the frontend takes either
++// these or the English ones, by its User Language.
++static struct retro_core_option_v2_category zhCategoryDefs[COUNT(optionCategories)];
++static struct retro_core_option_v2_definition zhDefinitionDefs[COUNT(optionDefinitions)];
++static struct retro_core_options_v2 optionsZh = { zhCategoryDefs, zhDefinitionDefs };
++static struct retro_core_options_v2_intl optionsIntl = { &optionsV2, NULL };
++static bool intlTaken;
++
++static void translateOptions(void) {
++	memcpy(zhCategoryDefs, optionCategories, sizeof(zhCategoryDefs));
++	memcpy(zhDefinitionDefs, optionDefinitions, sizeof(zhDefinitionDefs));
++	for (size_t i = 0; zhCategories[i].key; ++i) {
++		for (size_t j = 0; zhCategoryDefs[j].key; ++j) {
++			if (!strcmp(zhCategories[i].key, zhCategoryDefs[j].key)) {
++				zhCategoryDefs[j].desc = zhCategories[i].label;
++				zhCategoryDefs[j].info = zhCategories[i].info;
++				break;
++			}
++		}
++	}
++	for (size_t i = 0; zhOptions[i].key; ++i) {
++		for (size_t j = 0; zhDefinitionDefs[j].key; ++j) {
++			if (!strcmp(zhOptions[i].key, zhDefinitionDefs[j].key)) {
++				zhDefinitionDefs[j].desc = zhOptions[i].label;
++				zhDefinitionDefs[j].info = zhOptions[i].info;
++				break;
++			}
++		}
++	}
++	unsigned language = 0;
++	optionsIntl.local = environment(RETRO_ENVIRONMENT_GET_LANGUAGE, &language) &&
++		(language == RETRO_LANGUAGE_CHINESE_SIMPLIFIED || language == RETRO_LANGUAGE_CHINESE_TRADITIONAL) ? &optionsZh : NULL;
++}
++
++// Gives the frontend the options, English or with the Chinese beside them.
++static void optionsSend(retro_environment_t callback) {
++	translateOptions();
++	if (optionsIntl.local && callback(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL, &optionsIntl)) {
++		intlTaken = true;
++	} else {
++		intlTaken = false;
++		callback(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2, &optionsV2);
++	}
++}
++
+ // A cheat cartridge or a Mega Duck plays alone, whatever Link Mode says.
+ bool togetherWanted(void) {
+ 	const char* value = optionValue(environment, "arq_gba_link_mode");
+@@ -552,7 +746,7 @@ bool showOptions(void) {
+ 		l2->values[0].label = fastLabel;
+ 		l2->values[1].label = layoutLabel;
+ 		if (coreOptions) {
+-			environment(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2, coreOptions);
++			optionsSend(environment);
+ 			optionsShownSet = false;
+ 		}
+ 	}
+@@ -635,6 +829,7 @@ bool showOptions(void) {
+ 		{ "arq_gba_game_genie_code_3", gameGenieLoaded && genieCheatCount() },
+ 		{ "arq_gba_action_replay_switch", actionReplayLoaded && !gameGenieLoaded && !xploderLoaded && !advance },
+ 		{ "arq_gba_l2_r2", true },
++		{ "arq_gba_rumble", true },
+ 		{ "arq_gba_action_replay_press", actionReplayLoaded && !gameGenieLoaded && !advance },
+ 		{ "arq_gba_action_replay_hold", replayHasButton() && advance },
+ 		{ "arq_gba_action_replay_press_mode", replayHasButton() && advance },
+@@ -688,7 +883,7 @@ bool showOptions(void) {
+ // Sets the options again after a list of choices changed. That shows every option, so they are
+ // hidden again.
+ void setOptions(void) {
+-	environment(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2, coreOptions);
++	optionsSend(environment);
+ 	optionsShownSet = false;
+ 	showOptions();
+ }
+@@ -702,6 +897,10 @@ bool giveOptions(retro_environment_t callback) {
+ 	if (!optionsGive(callback, &optionsV2)) {
+ 		return false;
+ 	}
++	translateOptions();
++	if (optionsIntl.local) {
++		intlTaken = callback(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL, &optionsIntl);
++	}
+ 	coreOptions = &optionsV2;
+ 	struct retro_core_options_update_display_callback display = { showOptions };
+ 	callback(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_UPDATE_DISPLAY_CALLBACK, &display);
+diff --git a/src/bus.c b/src/bus.c
+index 45b5a15..70cbee9 100644
+--- a/src/bus.c
++++ b/src/bus.c
+@@ -141,6 +141,9 @@ uint32_t busRead(struct GBA* gba, uint32_t address, int size, bool seq) {
+ 
+ // A data write by the CPU, likewise.
+ void busWrite(struct GBA* gba, uint32_t address, uint32_t value, int size, bool seq) {
++	if (address >= 0x08000000 && address < 0x0E000000) {
++		ezRumbleWrite(gba, address, value);
++	}
+ 	if (gba->idleProbing) {
+ 		jitIdleWrite(gba, address, value, size);
+ 	}
+diff --git a/src/cart/gpio.c b/src/cart/gpio.c
+index 8979c69..6530eca 100644
+--- a/src/cart/gpio.c
++++ b/src/cart/gpio.c
+@@ -236,6 +236,115 @@ static void rumbleReadPins(struct GBA* gba) {
+ 	gba->gpio.rumble = !!(gba->gpio.pinState & 8);
+ }
+ 
++// EZ-Flash rumble: the cartridge unlocks its motor with writes to registers in the ROM area. The
++// sequence is the one mGBA and gpsp-mod use. A pulse stays on for 200 ms (12 frames); a continuous
++// command stays on until the game turns it off.
++enum {
++	EZ_RUMBLE_NONE,
++	EZ_RUMBLE_START_1,
++	EZ_RUMBLE_START_2,
++	EZ_RUMBLE_START_3,
++	EZ_RUMBLE_START_4,
++	EZ_RUMBLE_DATA,
++	EZ_RUMBLE_DATA_3IN1,
++	EZ_RUMBLE_COMMIT,
++};
++static int ezRumbleState;
++static int ezRumbleCommit;
++static int ezRumbleFrames;
++static bool ezRumbleOn;
++
++#define EZ_RUMBLE_DELAY_FRAMES 12
++
++void ezRumbleReset(void) {
++	ezRumbleState = EZ_RUMBLE_NONE;
++	ezRumbleCommit = 0;
++	ezRumbleFrames = 0;
++	ezRumbleOn = false;
++}
++
++bool ezRumbleActive(void) {
++	return ezRumbleOn;
++}
++
++void ezRumbleFrame(void) {
++	if (ezRumbleFrames > 0 && --ezRumbleFrames == 0) {
++		ezRumbleOn = false;
++	}
++}
++
++void ezRumbleWrite(struct GBA* gba, uint32_t address, uint32_t value) {
++	(void) gba;
++	if (ezRumbleState == EZ_RUMBLE_NONE) {
++		if (address == 0x09FE0000 && (value & 0xFFFF) == 0xD200) {
++			ezRumbleState = EZ_RUMBLE_START_1;
++		} else if (address == 0x09E20000 && (value & 0xFF) == 0x08) {
++			ezRumbleCommit = 0;
++			ezRumbleState = EZ_RUMBLE_DATA_3IN1;
++		} else if (address == 0x08001000 && (value & 0xFF) == 0) {
++			ezRumbleOn = true;
++			ezRumbleFrames = EZ_RUMBLE_DELAY_FRAMES;
++			ezRumbleState = EZ_RUMBLE_NONE;
++		}
++		return;
++	}
++	switch (ezRumbleState) {
++	case EZ_RUMBLE_START_1:
++		ezRumbleState = (address == 0x08000000 && (value & 0xFFFF) == 0x1500) ? EZ_RUMBLE_START_2 : EZ_RUMBLE_NONE;
++		break;
++	case EZ_RUMBLE_START_2:
++		ezRumbleState = (address == 0x08020000 && (value & 0xFFFF) == 0xD200) ? EZ_RUMBLE_START_3 : EZ_RUMBLE_NONE;
++		break;
++	case EZ_RUMBLE_START_3:
++		ezRumbleState = (address == 0x08040000 && (value & 0xFFFF) == 0x1500) ? EZ_RUMBLE_START_4 : EZ_RUMBLE_NONE;
++		break;
++	case EZ_RUMBLE_START_4:
++		if (address == 0x09E20000) {
++			uint8_t v = (uint8_t) value;
++			if (v == 0xF1) {
++				ezRumbleState = EZ_RUMBLE_DATA;
++			} else if (v == 7) {
++				ezRumbleCommit = 1;
++				ezRumbleState = EZ_RUMBLE_DATA_3IN1;
++			} else if (v == 8) {
++				ezRumbleCommit = 0;
++				ezRumbleState = EZ_RUMBLE_DATA_3IN1;
++			} else {
++				ezRumbleState = EZ_RUMBLE_NONE;
++			}
++		} else {
++			ezRumbleState = EZ_RUMBLE_NONE;
++		}
++		break;
++	case EZ_RUMBLE_DATA:
++	case EZ_RUMBLE_DATA_3IN1:
++		if (address == 0x09FC0000 && (value & 0xFFFF) == 0x1500) {
++			if (ezRumbleState == EZ_RUMBLE_DATA_3IN1) {
++				ezRumbleOn = true;
++				ezRumbleFrames = ezRumbleCommit == 1 ? 0 : EZ_RUMBLE_DELAY_FRAMES;
++				ezRumbleState = EZ_RUMBLE_NONE;
++			} else {
++				ezRumbleState = EZ_RUMBLE_COMMIT;
++			}
++		} else {
++			ezRumbleState = EZ_RUMBLE_NONE;
++		}
++		break;
++	case EZ_RUMBLE_COMMIT:
++		if (address == 0x08001000) {
++			uint8_t v = (uint8_t) value;
++			ezRumbleCommit = v == 2 ? 1 : 0;
++			ezRumbleOn = true;
++			ezRumbleFrames = ezRumbleCommit == 1 ? 0 : EZ_RUMBLE_DELAY_FRAMES;
++		}
++		ezRumbleState = EZ_RUMBLE_NONE;
++		break;
++	default:
++		ezRumbleState = EZ_RUMBLE_NONE;
++		break;
++	}
++}
++
+ // The light sensor (the 2003 action role-playing game's): pin 1 resets a counter that pin 0 clocks,
+ // and pin 3 reads high once the count reaches the light's reading, so brighter light answers
+ // sooner. Pin 2 selects another chip.
+@@ -333,6 +442,7 @@ void gpioSetDevices(struct GBA* gba, int devices) {
+ 	hw->tiltY = 0xFFF;
+ 	hw->tiltState = 0;
+ 	hw->rumble = false;
++	ezRumbleReset();
+ }
+ 
+ // All pins are inputs, and the clock is idle.
+diff --git a/src/gba.h b/src/gba.h
+index f6c26f8..4c4c541 100644
+--- a/src/gba.h
++++ b/src/gba.h
+@@ -1286,6 +1286,11 @@ void gpioWrite(struct GBA*, uint32_t address, uint16_t value);
+ // The tilt sensor, mapped into the save memory's addresses; offset is the address's low 24 bits.
+ uint8_t gpioTiltRead(struct GBA*, uint32_t offset);
+ void gpioTiltWrite(struct GBA*, uint32_t offset, uint8_t value);
++// EZ-Flash cartridge rumble, from writes to its registers in the ROM area.
++void ezRumbleReset(void);
++void ezRumbleWrite(struct GBA*, uint32_t address, uint32_t value);
++void ezRumbleFrame(void);
++bool ezRumbleActive(void);
+ 
+ // sio.c
+ void sioInit(struct GBA*);

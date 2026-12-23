@@ -1,0 +1,173 @@
+diff --git a/Makefile.libretro b/Makefile.libretro
+index b29fba0..dfc3fab 100644
+--- a/Makefile.libretro
++++ b/Makefile.libretro
+@@ -228,6 +228,48 @@ else ifeq ($(platform), classic_armv8_a35)
+ 	CFLAGS += -march=armv8-a
+ 	LDFLAGS += -static-libgcc -static-libstdc++
+ 
++# RK3326 (Cortex-A35, aarch64)
++else ifeq ($(platform), rk3326)
++	TARGET := $(TARGET_NAME)_libretro.so
++	fpic := -fPIC
++	SHARED := -shared -Wl,--version-script=$(LIBRETRO_DIR)/link.T -Wl,--no-undefined -fPIC
++	CC ?= aarch64-linux-gnu-gcc
++	CXX ?= aarch64-linux-gnu-g++
++	AR ?= aarch64-linux-gnu-ar
++	CFLAGS += -O3 -fomit-frame-pointer -ffast-math
++	CFLAGS += -mcpu=cortex-a35 -mtune=cortex-a35
++	CFLAGS += -ftree-vectorize -ftree-loop-vectorize
++	CFLAGS += -fipa-pta -fno-signaling-nans -fno-math-errno
++	CFLAGS += -fmerge-all-constants
++	CXXFLAGS += $(CFLAGS)
++	CPPFLAGS += $(CFLAGS)
++	ASFLAGS += $(CFLAGS)
++
++# RK3326 (Cortex-A7, armhf, 32-bit, NEON)
++else ifeq ($(platform), rk3326-armhf)
++	TARGET := $(TARGET_NAME)_libretro.so
++	fpic := -fPIC
++	SHARED := -shared -Wl,--version-script=$(LIBRETRO_DIR)/link.T -Wl,--no-undefined -fPIC
++	CC ?= arm-linux-gnueabihf-gcc
++	CXX ?= arm-linux-gnueabihf-g++
++	AR ?= arm-linux-gnueabihf-ar
++	CFLAGS += -O3 -fomit-frame-pointer -ffast-math
++	CFLAGS += -mtune=cortex-a35
++	CFLAGS += -mfpu=neon-vfpv4 -mfloat-abi=hard
++	CFLAGS += -ftree-vectorize -ftree-loop-vectorize -ftree-loop-distribute-patterns
++	CFLAGS += -funsafe-math-optimizations -fno-trapping-math -ffinite-math-only -fno-signed-zeros -fassociative-math -freciprocal-math
++	CFLAGS += -fipa-pta -fno-signaling-nans -fno-math-errno
++	CFLAGS += -fmerge-all-constants
++	CXXFLAGS += $(CFLAGS)
++	CPPFLAGS += $(CFLAGS)
++	ASFLAGS += $(CFLAGS)
++	HAVE_NEON = 1
++	ARCH = arm
++	BUILTIN_GPU = neon
++	USE_DYNAREC = 1
++	TILED_RENDERING=1
++	EXT    ?= so
++
+ # OS X
+ else ifeq ($(platform), osx)
+ 	EXT    ?= dylib
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+index 24a697f..46ca18c 100644
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -165,7 +165,7 @@ void retro_get_system_info(struct retro_system_info *info)
+ #ifndef GIT_VERSION
+ #define GIT_VERSION ""
+ #endif
+-   info->library_version  = "v1.0.2" GIT_VERSION;
++   info->library_version  = "ArkOS4Clone" GIT_VERSION;
+    info->library_name     = "VBA Next";
+    info->block_extract    = false;
+ }
+diff --git a/libretro/libretro_core_options.h b/libretro/libretro_core_options.h
+index e67b497..62a3469 100644
+--- a/libretro/libretro_core_options.h
++++ b/libretro/libretro_core_options.h
+@@ -170,7 +170,7 @@ struct retro_core_option_definition *option_defs_intl[RETRO_LANGUAGE_LAST] = {
+    NULL,           /* RETRO_LANGUAGE_RUSSIAN */
+    NULL,           /* RETRO_LANGUAGE_KOREAN */
+    NULL,           /* RETRO_LANGUAGE_CHINESE_TRADITIONAL */
+-   NULL,           /* RETRO_LANGUAGE_CHINESE_SIMPLIFIED */
++   option_defs_chs,           /* RETRO_LANGUAGE_CHINESE_SIMPLIFIED */
+    NULL,           /* RETRO_LANGUAGE_ESPERANTO */
+    NULL,           /* RETRO_LANGUAGE_POLISH */
+    NULL,           /* RETRO_LANGUAGE_VIETNAMESE */
+diff --git a/libretro/libretro_core_options_intl.h b/libretro/libretro_core_options_intl.h
+index 705cfd2..bae2796 100644
+--- a/libretro/libretro_core_options_intl.h
++++ b/libretro/libretro_core_options_intl.h
+@@ -61,6 +61,89 @@ extern "C" {
+ 
+ /* RETRO_LANGUAGE_CHINESE_SIMPLIFIED */
+ 
++struct retro_core_option_definition option_defs_chs[] = {
++   {
++      "vbanext_bios",
++      "使用 BIOS（需重启）",
++      "使用 RetroArch 系统目录中的 BIOS 文件。",
++      {
++         { "enabled",  "启用" },
++         { "disabled", "禁用" },
++         { NULL, NULL},
++      },
++      "enabled"
++   },
++   {
++      "vbanext_rtc",
++      "实时时钟（需重启）",
++      "控制实时时钟模拟。「自动」使用每 ROM 的覆盖列表。「启用」强制对所有 ROM 开启 RTC（适用于需要 RTC 但无匹配覆盖的 ROM Hack）。「禁用」强制关闭 RTC，覆盖列表无效。",
++      {
++         { "auto",     "自动" },
++         { "enabled",  "启用" },
++         { "disabled", "禁用" },
++         { NULL, NULL},
++      },
++      "auto"
++   },
++#ifdef USE_FRAME_SKIP
++   {
++      "vbanext_frameskip",
++      "跳帧",
++      "",
++      {
++         { "0",         "禁用" },
++         { "1/3",       NULL },
++         { "1/2",       NULL },
++         { "1",         NULL },
++         { "2",         NULL },
++         { "3",         NULL },
++         { "4",         NULL },
++         { NULL, NULL},
++      },
++      "0"
++   },
++#endif
++#ifdef THREADED_RENDERER
++   {
++      "vbanext_threaded_renderer",
++      "多线程渲染器",
++      "在单独的线程上运行渲染器。在多核设备上可提升性能，但可能引入轻微的输入延迟或画面撕裂。",
++      {
++         { "enabled",  "启用" },
++         { "disabled", "禁用" },
++         { NULL, NULL},
++      },
++      "disabled"
++   },
++#endif
++   {
++      "vbanext_turboenable",
++      "连发开关",
++      "启用或禁用 A/B 按键的连发功能。",
++      {
++         { "disabled", "禁用" },
++         { "enabled",  "启用" },
++         { NULL, NULL},
++      },
++      "disabled"
++   },
++   {
++      "vbanext_turbodelay",
++      "连发延迟",
++      "设置连发按键的重复间隔（帧数）。",
++      {
++         { "1",  NULL },
++         { "2",  NULL },
++         { "3",  NULL },
++         { "4",  NULL },
++         { "5",  NULL },
++         { NULL, NULL},
++      },
++      "3"
++   },
++   { NULL, NULL, NULL, {{0}}, NULL },
++};
++
+ /* RETRO_LANGUAGE_ESPERANTO */
+ 
+ /* RETRO_LANGUAGE_POLISH */

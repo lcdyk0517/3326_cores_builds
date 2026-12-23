@@ -1,0 +1,13 @@
+diff --git a/Makefile.libretro b/Makefile.libretro
+index df6a6da..8835ef5 100644
+--- a/Makefile.libretro
++++ b/Makefile.libretro
+@@ -571,7 +571,7 @@ else ifeq ($(platform), classic_armv8_a35)
+ 	ARCH = arm
+ 	BUILTIN_GPU = neon
+ 	DYNAREC = ari64
+-	LDFLAGS += -static-libgcc -static-libstdc++ -fPIC
++	LDFLAGS += -fPIC
+ 	USE_LIBRETRO_VFS = 0
+ 
+ #######################################

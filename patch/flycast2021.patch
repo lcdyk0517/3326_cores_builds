@@ -1,0 +1,30 @@
+diff --git a/Makefile b/Makefile
+index 01d99c3..dde70bf 100644
+--- a/Makefile
++++ b/Makefile
+@@ -290,7 +290,7 @@ else ifeq ($(platform), classic_armv8_a35)
+ 	-fmerge-all-constants -ffast-math -funroll-all-loops \
+ 	-marm -mcpu=cortex-a35 -mfpu=neon-fp-armv8 -mfloat-abi=hard
+ 	CXXFLAGS += $(CFLAGS)
+-	ASFLAGS += $(CFLAGS)
++	ASFLAGS += $(CFLAGS) -c
+ 	LDFLAGS += -marm -mcpu=cortex-a35 -mfpu=neon-fp-armv8 -mfloat-abi=hard -Ofast -flto -fuse-linker-plugin
+ 	PLATFORM_EXT := unix
+ 	WITH_DYNAREC = arm
+diff --git a/core/build.h b/core/build.h
+index 88f5fd3..8851bc5 100644
+--- a/core/build.h
++++ b/core/build.h
+@@ -231,7 +231,11 @@
+ #endif
+ 
+ #ifndef FEAT_AREC
+-	#if HOST_CPU == CPU_ARM || HOST_CPU == CPU_ARM64
++	// ARM32: the AICA ARM7 recompiler entry glue (arm_compilecode /
++	// arm_mainloop) only exists for ARM64 and x86 in this tree, so enabling
++	// FEAT_AREC here breaks the link at dlopen. The AICA CPU falls back to
++	// the vbaARM interpreter on 32-bit hosts.
++	#if HOST_CPU == CPU_ARM64
+ 		#define FEAT_AREC DYNAREC_JIT
+ 	#else
+ 		#define FEAT_AREC DYNAREC_NONE

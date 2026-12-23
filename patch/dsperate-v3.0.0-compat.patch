@@ -1,0 +1,80 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ecd4ca4..dad0a8b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2,6 +2,18 @@
+ cmake_minimum_required(VERSION 3.16)
+ project(DSperate VERSION 1.0.0 LANGUAGES C CXX)
+ 
++# std::thread needs -lpthread on glibc < 2.34 (older cross sysroots, e.g. the
++# GCC 8/9 RK3326 SDKs); newer glibc folds pthread into libc, which is why the
++# targets never linked it explicitly. Link Threads into every target.
++find_package(Threads)
++link_libraries(Threads::Threads)
++
++# GCC < 10 keeps std::filesystem in the separate libstdc++fs.a; merged into
++# libstdc++ proper from GCC 10 on.
++if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 10)
++  link_libraries(stdc++fs)
++endif()
++
+ set(CMAKE_CXX_STANDARD 17)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+ set(CMAKE_CXX_EXTENSIONS OFF)
+@@ -102,7 +114,14 @@ file(WRITE "${CMAKE_BINARY_DIR}/pgo-fingerprint" "${_ds_pgo_fingerprint}\n")
+ # A different checkout path only trips GCC's location checksum (a warning);
+ # the counts still apply. Only control-flow mismatches drop a profile.
+ if(DSPERATE_PGO STREQUAL "generate")
+-  add_compile_options(-fprofile-generate=${DSPERATE_PGO_DIR} -fprofile-prefix-path=${CMAKE_BINARY_DIR} -fprofile-update=atomic)
++  # GCC < 9 has no -fprofile-prefix-path; omitting it only changes the .gcda
++  # file names, and both phases run from this same source tree so they agree.
++  include(CheckCXXCompilerFlag)
++  check_cxx_compiler_flag("-fprofile-prefix-path=/tmp" DS_HAS_PROFILE_PREFIX_PATH)
++  add_compile_options(-fprofile-generate=${DSPERATE_PGO_DIR} -fprofile-update=atomic)
++  if(DS_HAS_PROFILE_PREFIX_PATH)
++    add_compile_options(-fprofile-prefix-path=${CMAKE_BINARY_DIR})
++  endif()
+   add_link_options(-fprofile-generate=${DSPERATE_PGO_DIR})
+ elseif(DSPERATE_PGO STREQUAL "use")
+   if(NOT EXISTS "${DSPERATE_PGO_DIR}/MANIFEST")
+@@ -113,7 +132,10 @@ elseif(DSPERATE_PGO STREQUAL "use")
+   if(NOT _ds_pgo_manifest STREQUAL _ds_pgo_fingerprint)
+     message(FATAL_ERROR "PGO profile in ${DSPERATE_PGO_DIR} was made for a different compiler or flags (fingerprint ${_ds_pgo_manifest}, this build ${_ds_pgo_fingerprint}); run tools/pgo_refresh.sh, or build with -DDSPERATE_PGO=OFF")
+   endif()
+-  add_compile_options(-fprofile-use=${DSPERATE_PGO_DIR} -fprofile-prefix-path=${CMAKE_BINARY_DIR} -fprofile-correction)
++  add_compile_options(-fprofile-use=${DSPERATE_PGO_DIR} -fprofile-correction)
++  if(DS_HAS_PROFILE_PREFIX_PATH)
++    add_compile_options(-fprofile-prefix-path=${CMAKE_BINARY_DIR})
++  endif()
+   if(DSPERATE_PGO_STRICT)
+     add_compile_options(-Wno-error=coverage-mismatch)
+   else()
+diff --git a/src/net/slirp/glib/glib.h b/src/net/slirp/glib/glib.h
+index 4973c5b..a9f9c83 100644
+--- a/src/net/slirp/glib/glib.h
++++ b/src/net/slirp/glib/glib.h
+@@ -50,6 +50,24 @@ typedef uint64_t guint64;
+ 
+ typedef gchar **GStrv;
+ 
++/* Big-endian byte-order converters (guint16/32 and gint16/32 variants),
++ * as used by slirp/stream.c. Targets are little-endian (AArch64/ARM),
++ * so TO_BE and FROM_BE are both plain byte swaps. */
++#define GUINT16_SWAP_LE_BE(x) ((guint16)((((guint16)(x) & 0x00ffU) << 8) | \
++                                         (((guint16)(x) & 0xff00U) >> 8)))
++#define GUINT32_SWAP_LE_BE(x) ((guint32)((((guint32)(x) & 0x000000ffUL) << 24) | \
++                                         (((guint32)(x) & 0x0000ff00UL) << 8)  | \
++                                         (((guint32)(x) & 0x00ff0000UL) >> 8)  | \
++                                         (((guint32)(x) & 0xff000000UL) >> 24)))
++#define GUINT16_TO_BE(x)   GUINT16_SWAP_LE_BE(x)
++#define GUINT16_FROM_BE(x) GUINT16_SWAP_LE_BE(x)
++#define GUINT32_TO_BE(x)   GUINT32_SWAP_LE_BE(x)
++#define GUINT32_FROM_BE(x) GUINT32_SWAP_LE_BE(x)
++#define GINT16_TO_BE(x)    ((gint16)GUINT16_SWAP_LE_BE(x))
++#define GINT16_FROM_BE(x)  ((gint16)GUINT16_SWAP_LE_BE(x))
++#define GINT32_TO_BE(x)    ((gint32)GUINT32_SWAP_LE_BE(x))
++#define GINT32_FROM_BE(x)  ((gint32)GUINT32_SWAP_LE_BE(x))
++
+ #ifndef TRUE
+ #define TRUE 1
+ #endif

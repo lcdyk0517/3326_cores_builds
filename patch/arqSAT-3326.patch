@@ -1,0 +1,146 @@
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -305,6 +305,134 @@
+ };
+ static struct retro_core_options_v2 options = { categories, optionDefinitions };
+ 
++// The options in Chinese: the frontend takes them as its menu's language when its User Language is
++// Chinese, and the English ones above otherwise.
++static const struct {
++	const char* key;
++	const char* label;
++	const char* info;
++} zhCategories[] = {
++	{ "system", "系统", "主机：运行模式、区域与 BIOS。" },
++	{ "system_performance", "系统：性能", "以精确度或延迟换取速度。" },
++	{ "video", "画面", "显示的画面。" },
++	{ "input", "操作", "手柄。" },
++	{ "media", "媒体与存档", "光盘、卡带插槽、备份内存与存档文件。" },
++	{ NULL, NULL, NULL },
++};
++
++static const struct {
++	const char* key;
++	const char* label;
++	const char* info;
++} zhOptions[] = {
++	{ "arq_sat_mode", "模式",
++	  "精确：遵循硬件的时序。均衡与快速会放宽时序以提速。Turbo 不精确：会舍弃其他模式保留的时序。下次启动游戏时生效。" },
++	{ "arq_sat_region", "主机区域", "自动：取自光盘。下次启动游戏时生效。" },
++	{ "arq_sat_bios", "BIOS",
++	  "自动：使用系统目录下的 BIOS 文件，没有则用 arqSAT 自带的开放 BIOS。下次启动游戏时生效。" },
++	{ "arq_sat_fast_boot", "快速启动", "跳过开放 BIOS 的开场。下次启动游戏时生效。" },
++	{ "arq_sat_language", "BIOS 语言", "启动游戏时设置，时钟取自主机。" },
++	{ "arq_sat_video_delay", "画面延迟",
++	  "1 帧：每幅画面延后一帧显示，CPU 无需等待背景绘制完成：背景繁重时更快，但多一帧延迟。仅软件渲染器。" },
++	{ "arq_sat_renderer", "渲染器",
++	  "软件：全部由 CPU 绘制。OpenGL 与 Vulkan 还会用 GPU 按下方分辨率绘制精灵与多边形；除旋转背景外的背景保持自身分辨率。下次启动游戏时生效。" },
++	{ "arq_sat_resolution", "分辨率",
++	  "OpenGL 与 Vulkan 渲染器绘制精灵与多边形时为主机分辨率的倍数。下次启动游戏时生效。" },
++	{ "arq_sat_soft_resolution", "软件分辨率",
++	  "软件渲染器绘制精灵与多边形时为主机分辨率的倍数。高于 1x 会大幅增加 CPU 开销。下次启动游戏时生效。" },
++	{ "arq_sat_rbg_resolution", "旋转背景分辨率",
++	  "画面放大时，旋转背景（转动缩放的场地、天空与墙壁）按主机分辨率的倍数绘制，最多与画面相同。1x 直接放大；更高更清晰但更耗 CPU。" },
++	{ "arq_sat_widescreen", "宽屏",
++	  "开启后，对 arqSAT 有宽屏代码的游戏扩大视野：3D 部分画得更窄，画面以 16:9 显示，因此 2D 部分看起来被拉伸。其他游戏保持 4:3。下次启动游戏时生效。" },
++	{ "arq_sat_h_overscan", "水平过扫描", "显示：保留画面两侧黑边；裁掉：切除黑边。" },
++	{ "arq_sat_h_blend", "水平混合", "混合相邻像素，使抖动更柔和。" },
++	{ "arq_sat_deinterlace", "去隔行",
++	  "用于隔行的高分辨率画面。编织：两场一起显示，清晰但运动处有梳齿；Bob：只显示最新一场并把行加倍；混合：混合两场。" },
++	{ "arq_sat_first_line", "首行（NTSC）", "60 Hz 画面显示的最上一行。" },
++	{ "arq_sat_last_line", "末行（NTSC）", "60 Hz 画面显示的最下一行。" },
++	{ "arq_sat_first_line_pal", "首行（PAL）", "50 Hz 画面显示的最上一行。" },
++	{ "arq_sat_last_line_pal", "末行（PAL）", "50 Hz 画面显示的最下一行。" },
++	{ "arq_sat_mesh", "透明网格",
++	  "开启后，网格精灵与多边形（常见于阴影和半透明部分）叠在其他精灵或多边形上时以半透明绘制，不用棋盘格。叠在背景上仍为棋盘格。" },
++	{ "arq_sat_tessellation", "四边形细分",
++	  "OpenGL 与 Vulkan 渲染器细分变形精灵与多边形的精细程度。关闭：各以两个三角形绘制，最快，但变形的纹理沿对角线弯曲。高：大尺寸时更接近土星。" },
++	{ "arq_sat_fine_shading", "精细着色",
++	  "开启后，多边形与精灵的着色级数比土星更细，没有色带。OpenGL 与 Vulkan 渲染器在 2x 及以上；2x 时下次启动游戏生效。" },
++	{ "arq_sat_wireframe", "线框",
++	  "开启后，多边形、变形精灵以及小于大部分屏幕的精灵以轮廓绘制。VDP1 绘制轮廓耗时更少，部分游戏运行会略有不同。" },
++	{ "arq_sat_rotate", "屏幕旋转", "旋转画面，适合需要竖屏游玩的游戏。" },
++	{ "arq_sat_multitap_1", "四分插（端口 1）", "第一个端口接六名玩家。下次启动游戏时生效。" },
++	{ "arq_sat_multitap_2", "四分插（端口 2）", "第二个端口接六名玩家。下次启动游戏时生效。" },
++	{ "arq_sat_3dpad_mode", "3D 手柄模式",
++	  "3D 控制手柄启动时的模式；Select 键切换。部分游戏只有在启动时开启模拟模式才能识别。" },
++	{ "arq_sat_deadzone", "摇杆死区", "摇杆移动多远才开始生效。" },
++	{ "arq_sat_mouse_sensitivity", "鼠标灵敏度", NULL },
++	{ "arq_sat_gun_input", "光枪输入", "光枪：使用前端的 light gun；触摸屏：按触摸位置瞄准。" },
++	{ "arq_sat_crosshair", "光枪准星", "在每支光枪的指向处显示准星，颜色对应玩家。软件渲染器。" },
++	{ "arq_sat_midframe_input", "帧中输入",
++	  "开启后，每帧垂直消隐期间再次读取手柄，如 Mednafen：部分游戏延迟略低。" },
++	{ "arq_sat_archives", "压缩包",
++	  "读取 .zip 或 .7z 中光盘的方式。就地：按原样从压缩包读取（.7z 或其中的 CHD 会进入内存）。内存：空间不足时拒绝该光盘；压缩内存约少用四分之一。下次启动游戏时生效。" },
++	{ "arq_sat_cd_block", "CD 模块",
++	  "高级：模拟 CD 模块。低级：运行 CD 模块自带固件，更接近实机但慢得多；需要系统目录下的 cdb105.bin、cdb106.bin 或 ygr022.bin，或 mame/bios 中的 MAME satcdb.zip。下次启动游戏时生效。" },
++	{ "arq_sat_cart", "卡带",
++	  "自动：为游戏提供已知需要的卡带，否则为备份内存。下次启动游戏时生效。" },
++	{ "arq_sat_backup_size", "备份卡带容量",
++	  "备份内存卡带的容量。每种容量使用各自文件。下次启动游戏时生效。" },
++	{ "arq_sat_shared_system", "共享主机内存",
++	  "开启后，主机自带的备份内存统一保存在存档目录的 arqSAT.bkr 中，而不是各游戏的存档文件。下次启动游戏时生效。" },
++	{ "arq_sat_shared_cart", "共享卡带内存",
++	  "开启后，备份卡带统一保存在存档目录的 arqSAT.bcr 中，而不是每个游戏一份。下次启动游戏时生效。" },
++	{ "arq_sat_export_saves", "导出存档",
++	  "开启后，存档变化时把 .BUP 文件写入存档目录的 arqSAT/Export。" },
++	{ "arq_sat_import_saves", "导入存档",
++	  "开启后，启动游戏时把存档目录 arqSAT/Import 中名称尚未在备份内存里的 .BUP 存档加入：主机内存，满时加入卡带。" },
++	{ NULL, NULL, NULL },
++};
++
++// The Chinese copies, remade whenever the frontend is given the options: the frontend takes either
++// these or the English ones, by its User Language.
++static struct retro_core_option_v2_category zhCategoryDefs[sizeof(categories) / sizeof(categories[0])];
++static struct retro_core_option_v2_definition zhDefinitionDefs[sizeof(optionDefinitions) / sizeof(optionDefinitions[0])];
++static struct retro_core_options_v2 optionsZh = { zhCategoryDefs, zhDefinitionDefs };
++static struct retro_core_options_v2_intl optionsIntl = { &options, NULL };
++
++static void translateOptions(retro_environment_t cb)
++{
++	memcpy(zhCategoryDefs, categories, sizeof(zhCategoryDefs));
++	memcpy(zhDefinitionDefs, optionDefinitions, sizeof(zhDefinitionDefs));
++	for (size_t i = 0; zhCategories[i].key; ++i) {
++		for (size_t j = 0; zhCategoryDefs[j].key; ++j) {
++			if (!strcmp(zhCategories[i].key, zhCategoryDefs[j].key)) {
++				zhCategoryDefs[j].desc = zhCategories[i].label;
++				zhCategoryDefs[j].info = zhCategories[i].info;
++				break;
++			}
++		}
++	}
++	for (size_t i = 0; zhOptions[i].key; ++i) {
++		for (size_t j = 0; zhDefinitionDefs[j].key; ++j) {
++			if (!strcmp(zhOptions[i].key, zhDefinitionDefs[j].key)) {
++				zhDefinitionDefs[j].desc = zhOptions[i].label;
++				zhDefinitionDefs[j].info = zhOptions[i].info;
++				break;
++			}
++		}
++	}
++	unsigned language = 0;
++	optionsIntl.local = cb(RETRO_ENVIRONMENT_GET_LANGUAGE, &language) &&
++		(language == RETRO_LANGUAGE_CHINESE_SIMPLIFIED || language == RETRO_LANGUAGE_CHINESE_TRADITIONAL) ? &optionsZh : NULL;
++}
++
++// Gives the frontend the options, English or with the Chinese beside them.
++static void optionsGiveLocal(retro_environment_t cb)
++{
++	translateOptions(cb);
++	if (optionsGive(cb, &options) && optionsIntl.local) {
++		cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL, &optionsIntl);
++	}
++}
++
+ // A line option's choices: from to to.
+ static void lineChoices(const char* key, int from, int to)
+ {
+@@ -360,7 +488,7 @@
+ 		{ 0, 0, 0, 0, NULL },
+ 	};
+ 	cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (void*) desc);
+-	optionsGive(cb, &options);
++	optionsGiveLocal(cb);
+ }
+ 
+ void retro_set_video_refresh(retro_video_refresh_t cb) { video_cb = cb; }

@@ -1,0 +1,360 @@
+Full-screen panel rotation for Vulkan over DRM/KMS. The game and the ImGui OSD
+are drawn upright into a landscape offscreen backbuffer; the final present pass
+rotates that whole frame into the panel native (portrait) mode, so the FPS
+overlay rotates with the game. Rotation is read from console_detect -o (0/90/
+180/270) and disabled when HDMI is connected.
+
+diff --git a/Source/Core/VideoBackends/Vulkan/VKGfx.cpp b/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
+index c88e422..4bb4e18 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
++++ b/Source/Core/VideoBackends/Vulkan/VKGfx.cpp
+@@ -22,6 +22,7 @@
+ 
+ #include "VideoCommon/DriverDetails.h"
+ #include "VideoCommon/FramebufferManager.h"
++#include "VideoCommon/PostProcessing.h"
+ #include "VideoCommon/Present.h"
+ #include "VideoCommon/RenderState.h"
+ #include "VideoCommon/VideoConfig.h"
+@@ -227,6 +228,12 @@ bool VKGfx::BindBackbuffer(const ClearColor& clear_color)
+   CheckForSurfaceChange();
+   CheckForSurfaceResize();
+ 
++  // The resize callbacks don't fire for the initial surface, so make sure the
++  // landscape offscreen backbuffer (and presenter size) exist on the first frame.
++  const int panel_rotation = VideoCommon::GetPanelRotationDegrees();
++  if ((panel_rotation == 90 || panel_rotation == 270) && !m_backbuffer_framebuffer)
++    OnSwapChainResized();
++
+   // Check for exclusive fullscreen request.
+   if (m_swap_chain->GetCurrentFullscreenState() != m_swap_chain->GetNextFullscreenState() &&
+       !m_swap_chain->SetFullscreenState(m_swap_chain->GetNextFullscreenState()))
+@@ -301,8 +308,11 @@ bool VKGfx::BindBackbuffer(const ClearColor& clear_color)
+   m_swap_chain->GetCurrentTexture()->OverrideImageLayout(VK_IMAGE_LAYOUT_UNDEFINED);
+   m_swap_chain->GetCurrentTexture()->TransitionToLayout(
+       g_command_buffer_mgr->GetCurrentCommandBuffer(), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+-  SetAndClearFramebuffer(m_swap_chain->GetCurrentFramebuffer(),
+-                         ClearColor{{0.0f, 0.0f, 0.0f, 1.0f}});
++  if (m_backbuffer_framebuffer)
++    SetAndClearFramebuffer(m_backbuffer_framebuffer.get(), ClearColor{{0.0f, 0.0f, 0.0f, 1.0f}});
++  else
++    SetAndClearFramebuffer(m_swap_chain->GetCurrentFramebuffer(),
++                           ClearColor{{0.0f, 0.0f, 0.0f, 1.0f}});
+   return true;
+ }
+ 
+@@ -311,6 +321,22 @@ void VKGfx::PresentBackbuffer()
+   // End drawing to backbuffer
+   StateTracker::GetInstance()->EndRenderPass();
+ 
++  if (m_backbuffer_framebuffer && m_swap_chain->IsCurrentImageValid())
++  {
++    // Game + OSD were drawn upright into the landscape offscreen backbuffer.
++    // Turn the whole frame into the panel's native orientation here.
++    static_cast<VKTexture*>(m_backbuffer_texture.get())
++        ->TransitionToLayout(g_command_buffer_mgr->GetCurrentCommandBuffer(),
++                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++    SetFramebuffer(m_swap_chain->GetCurrentFramebuffer());
++    const MathUtil::Rectangle<int> dst{0, 0, static_cast<int>(m_swap_chain->GetWidth()),
++                                       static_cast<int>(m_swap_chain->GetHeight())};
++    const MathUtil::Rectangle<int> src = m_backbuffer_texture->GetRect();
++    g_presenter->GetPostProcessor()->BlitFromTexture(dst, src, m_backbuffer_texture.get(), -1,
++                                                     VideoCommon::GetPanelRotationDegrees());
++    StateTracker::GetInstance()->EndRenderPass();
++  }
++
+   if (m_swap_chain->IsCurrentImageValid())
+   {
+     // Transition the backbuffer to PRESENT_SRC to ensure all commands drawing
+@@ -430,7 +456,34 @@ void VKGfx::OnConfigChanged(u32 bits)
+ 
+ void VKGfx::OnSwapChainResized()
+ {
+-  g_presenter->SetBackbuffer(m_swap_chain->GetWidth(), m_swap_chain->GetHeight());
++  int width = static_cast<int>(m_swap_chain->GetWidth());
++  int height = static_cast<int>(m_swap_chain->GetHeight());
++
++  // A panel mounted rotated is a landscape screen from the UI's point of view;
++  // the final present pass turns the image into the native (portrait) mode.
++  const int rotation = VideoCommon::GetPanelRotationDegrees();
++  if (rotation == 90 || rotation == 270)
++    std::swap(width, height);
++
++  g_presenter->SetBackbuffer(width, height);
++
++  if (rotation == 90 || rotation == 270)
++  {
++    if (!m_backbuffer_texture || m_backbuffer_texture->GetWidth() != static_cast<u32>(width) ||
++        m_backbuffer_texture->GetHeight() != static_cast<u32>(height))
++    {
++      const TextureConfig config(static_cast<u32>(width), static_cast<u32>(height), 1, 1, 1,
++                                 m_swap_chain->GetTextureFormat(), AbstractTextureFlag_RenderTarget,
++                                 AbstractTextureType::Texture_2DArray);
++      m_backbuffer_texture = CreateTexture(config, "Rotated present backbuffer");
++      m_backbuffer_framebuffer = CreateFramebuffer(m_backbuffer_texture.get(), nullptr, {});
++    }
++  }
++  else
++  {
++    m_backbuffer_framebuffer.reset();
++    m_backbuffer_texture.reset();
++  }
+ }
+ 
+ void VKGfx::BindFramebuffer(VKFramebuffer* fb)
+diff --git a/Source/Core/VideoBackends/Vulkan/VKGfx.h b/Source/Core/VideoBackends/Vulkan/VKGfx.h
+index e044bf5..5252c12 100644
+--- a/Source/Core/VideoBackends/Vulkan/VKGfx.h
++++ b/Source/Core/VideoBackends/Vulkan/VKGfx.h
+@@ -99,6 +99,11 @@ private:
+   std::unique_ptr<SwapChain> m_swap_chain;
+   float m_backbuffer_scale;
+ 
++  // On a rotated panel the swapchain is portrait; game + OSD render into this
++  // landscape offscreen backbuffer and a final rotated blit fills the swapchain.
++  std::unique_ptr<AbstractTexture> m_backbuffer_texture;
++  std::unique_ptr<AbstractFramebuffer> m_backbuffer_framebuffer;
++
+   // Keep a copy of sampler states to avoid cache lookups every draw
+   std::array<SamplerState, VideoCommon::MAX_PIXEL_SHADER_SAMPLERS> m_sampler_states = {};
+ };
+diff --git a/Source/Core/VideoCommon/PostProcessing.cpp b/Source/Core/VideoCommon/PostProcessing.cpp
+index b4e80e4..4f9bc45 100644
+--- a/Source/Core/VideoCommon/PostProcessing.cpp
++++ b/Source/Core/VideoCommon/PostProcessing.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "VideoCommon/PostProcessing.h"
+ 
++#include <cstdio>
++#include <cstring>
+ #include <sstream>
+ #include <string>
+ #include <string_view>
+@@ -33,6 +35,59 @@
+ 
+ namespace VideoCommon
+ {
++static int DetectPanelRotationDegrees()
++{
++  static const int s_rotation = [] {
++    int degrees = 0;
++    if (FILE* p = popen("/usr/local/bin/console_detect -o", "r"))
++    {
++      if (std::fscanf(p, "%d", &degrees) != 1)
++        degrees = 0;
++      pclose(p);
++    }
++    if (degrees != 90 && degrees != 180 && degrees != 270)
++      degrees = 0;
++
++    // HDMI output is not rotated; only the internal panel is mounted rotated.
++    const char* hdmi_paths[] = {
++        "/sys/class/drm/card0-HDMI-A-1/status",
++        "/sys/class/drm/card1-HDMI-A-1/status",
++    };
++    for (const char* path : hdmi_paths)
++    {
++      FILE* h = std::fopen(path, "r");
++      if (!h)
++        continue;
++      char status[32] = {};
++      const bool read_status = std::fgets(status, sizeof(status), h) != nullptr;
++      std::fclose(h);
++      if (read_status && std::strncmp(status, "connected", 9) == 0)
++        return 0;
++    }
++
++    // Older miniloong units do not report a rotation from console_detect.
++    if (degrees == 0)
++    {
++      FILE* f = std::fopen("/home/ark/.config/.DEVICE", "r");
++      if (f)
++      {
++        char device[128] = {};
++        const bool read_device = std::fgets(device, sizeof(device), f) != nullptr;
++        std::fclose(f);
++        if (read_device && (std::strstr(device, "iniloong") != nullptr))
++          degrees = 270;
++      }
++    }
++    return degrees;
++  }();
++  return s_rotation;
++}
++
++int GetPanelRotationDegrees()
++{
++  return DetectPanelRotationDegrees();
++}
++
+ static const char s_empty_pixel_shader[] = "void main() { SetOutput(Sample()); }\n";
+ static const char s_default_pixel_shader_name[] = "default_pre_post_process";
+ // Keep the highest quality possible to avoid losing quality on subtle gamma conversions.
+@@ -472,7 +527,8 @@ bool PostProcessing::NeedsIntermediaryBuffer() const
+ 
+ void PostProcessing::BlitFromTexture(const MathUtil::Rectangle<int>& dst,
+                                      const MathUtil::Rectangle<int>& src,
+-                                     const AbstractTexture* src_tex, int src_layer)
++                                     const AbstractTexture* src_tex, int src_layer,
++                                     int panel_rotation)
+ {
+   if (g_gfx->GetCurrentFramebuffer()->GetColorFormat() != m_framebuffer_format)
+   {
+@@ -543,7 +599,7 @@ void PostProcessing::BlitFromTexture(const MathUtil::Rectangle<int>& dst,
+ 
+     FillUniformBuffer(src_rect, src_tex, src_layer, g_gfx->GetCurrentFramebuffer()->GetRect(),
+                       present_rect, uniform_staging_buffer->data(), !default_uniform_staging_buffer,
+-                      true);
++                      true, panel_rotation);
+     g_vertex_manager->UploadUtilityUniforms(uniform_staging_buffer->data(),
+                                             static_cast<u32>(uniform_staging_buffer->size()));
+ 
+@@ -594,7 +650,7 @@ void PostProcessing::BlitFromTexture(const MathUtil::Rectangle<int>& dst,
+   {
+     FillUniformBuffer(src_rect, src_tex, src_layer, g_gfx->GetCurrentFramebuffer()->GetRect(),
+                       present_rect, uniform_staging_buffer->data(), !default_uniform_staging_buffer,
+-                      false);
++                      false, panel_rotation);
+     g_vertex_manager->UploadUtilityUniforms(uniform_staging_buffer->data(),
+                                             static_cast<u32>(uniform_staging_buffer->size()));
+ 
+@@ -637,6 +693,8 @@ std::string PostProcessing::GetUniformBufferHeader(bool user_post_process) const
+   ss << "  int hdr_output;\n";
+   ss << "  float hdr_paper_white_nits;\n";
+   ss << "  float hdr_sdr_white_nits;\n";
++  // Physical panel rotation (0/90/180/270) applied on the final pass only.
++  ss << "  int panel_rotation;\n";
+ 
+   if (user_post_process)
+   {
+@@ -789,6 +847,18 @@ static std::string GetVertexShaderBody()
+   ss << "void main() {\n";
+   ss << "  v_tex0 = float3(float((id << 1) & 2), float(id & 2), 0.0f);\n";
+   ss << "  opos = float4(v_tex0.xy * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);\n";
++
++  // Rotate the sampled coordinates (not clip space) so a landscape source fills the
++  // portrait target without aspect distortion. Only the final pass writes the panel.
++  ss << "  if (intermediary_buffer == 0 && panel_rotation != 0) {\n";
++  ss << "    if (panel_rotation == 90)\n";
++  ss << "      v_tex0.xy = float2(v_tex0.y, 1.0f - v_tex0.x);\n";
++  ss << "    else if (panel_rotation == 270)\n";
++  ss << "      v_tex0.xy = float2(1.0f - v_tex0.y, v_tex0.x);\n";
++  ss << "    else\n";
++  ss << "      v_tex0.xy = float2(1.0f - v_tex0.x, 1.0f - v_tex0.y);\n";
++  ss << "  }\n";
++
+   ss << "  v_tex0 = float3(src_rect.xy + (src_rect.zw * v_tex0.xy), float(src_layer));\n";
+ 
+   // Vulkan Y needs to be inverted on every pass
+@@ -856,6 +926,7 @@ struct BuiltinUniforms
+   s32 hdr_output;
+   float hdr_paper_white_nits;
+   float hdr_sdr_white_nits;
++  s32 panel_rotation;
+ };
+ 
+ size_t PostProcessing::CalculateUniformsSize(bool user_post_process) const
+@@ -869,7 +940,8 @@ void PostProcessing::FillUniformBuffer(const MathUtil::Rectangle<int>& src,
+                                        const AbstractTexture* src_tex, int src_layer,
+                                        const MathUtil::Rectangle<int>& dst,
+                                        const MathUtil::Rectangle<int>& wnd, u8* buffer,
+-                                       bool user_post_process, bool intermediary_buffer)
++                                       bool user_post_process, bool intermediary_buffer,
++                                       int panel_rotation_override)
+ {
+   const float rcp_src_width = 1.0f / src_tex->GetWidth();
+   const float rcp_src_height = 1.0f / src_tex->GetHeight();
+@@ -912,6 +984,11 @@ void PostProcessing::FillUniformBuffer(const MathUtil::Rectangle<int>& src,
+   builtin_uniforms.hdr_paper_white_nits = g_ActiveConfig.color_correction.fHDRPaperWhiteNits;
+   // A value of 1 1 1 usually matches 80 nits in HDR
+   builtin_uniforms.hdr_sdr_white_nits = 80.f;
++  // Only the final pass writes to the native panel and gets rotated.
++  builtin_uniforms.panel_rotation =
++      intermediary_buffer ? 0 :
++                            (panel_rotation_override >= 0 ? panel_rotation_override :
++                                                            GetPanelRotationDegrees());
+ 
+   std::memcpy(buffer, &builtin_uniforms, sizeof(builtin_uniforms));
+   buffer += sizeof(builtin_uniforms);
+diff --git a/Source/Core/VideoCommon/PostProcessing.h b/Source/Core/VideoCommon/PostProcessing.h
+index 30a0cac..fc335ce 100644
+--- a/Source/Core/VideoCommon/PostProcessing.h
++++ b/Source/Core/VideoCommon/PostProcessing.h
+@@ -20,6 +20,10 @@ class AbstractFramebuffer;
+ 
+ namespace VideoCommon
+ {
++// Rotation of the internal panel in degrees (0/90/180/270), or 0 when HDMI is in use.
++// Evaluated once, since the presentation shader is built with the result.
++int GetPanelRotationDegrees();
++
+ class ShaderIncluder;
+ 
+ class PostProcessingConfiguration
+@@ -111,7 +115,8 @@ public:
+   void RecompilePipeline();
+ 
+   void BlitFromTexture(const MathUtil::Rectangle<int>& dst, const MathUtil::Rectangle<int>& src,
+-                       const AbstractTexture* src_tex, int src_layer = -1);
++                       const AbstractTexture* src_tex, int src_layer = -1,
++                       int panel_rotation = -1);
+ 
+   bool IsColorCorrectionActive() const;
+   bool NeedsIntermediaryBuffer() const;
+@@ -129,7 +134,7 @@ protected:
+   void FillUniformBuffer(const MathUtil::Rectangle<int>& src, const AbstractTexture* src_tex,
+                          int src_layer, const MathUtil::Rectangle<int>& dst,
+                          const MathUtil::Rectangle<int>& wnd, u8* buffer, bool user_post_process,
+-                         bool intermediary_buffer);
++                         bool intermediary_buffer, int panel_rotation_override = -1);
+ 
+   // Timer for determining our time value
+   Common::Timer m_timer;
+diff --git a/Source/Core/VideoCommon/Present.cpp b/Source/Core/VideoCommon/Present.cpp
+index 41d05f3..1182524 100644
+--- a/Source/Core/VideoCommon/Present.cpp
++++ b/Source/Core/VideoCommon/Present.cpp
+@@ -742,7 +742,8 @@ void Presenter::UpdateDrawRectangle()
+     g_Config.fAspectRatioHackH = 1;
+   }
+ 
+-  // The rendering window size
++  // The rendering window size. On a rotated panel the backbuffer is the landscape
++  // offscreen target; the backend's final present pass rotates it onto the panel.
+   const float win_width = static_cast<float>(m_backbuffer_width);
+   const float win_height = static_cast<float>(m_backbuffer_height);
+   const float win_aspect_ratio = win_width / win_height;
+@@ -880,10 +881,10 @@ void Presenter::RenderXFBToScreen(const MathUtil::Rectangle<int>& target_rc,
+   {
+     // Quad-buffered stereo is annoying on GL.
+     g_gfx->SelectLeftBuffer();
+-    m_post_processor->BlitFromTexture(target_rc, source_rc, source_texture, 0);
++    m_post_processor->BlitFromTexture(target_rc, source_rc, source_texture, 0, 0);
+ 
+     g_gfx->SelectRightBuffer();
+-    m_post_processor->BlitFromTexture(target_rc, source_rc, source_texture, 1);
++    m_post_processor->BlitFromTexture(target_rc, source_rc, source_texture, 1, 0);
+ 
+     g_gfx->SelectMainBuffer();
+   }
+@@ -892,14 +893,16 @@ void Presenter::RenderXFBToScreen(const MathUtil::Rectangle<int>& target_rc,
+   {
+     const auto [left_rc, right_rc] = ConvertStereoRectangle(target_rc);
+ 
+-    m_post_processor->BlitFromTexture(left_rc, source_rc, source_texture, 0);
+-    m_post_processor->BlitFromTexture(right_rc, source_rc, source_texture, 1);
++    m_post_processor->BlitFromTexture(left_rc, source_rc, source_texture, 0, 0);
++    m_post_processor->BlitFromTexture(right_rc, source_rc, source_texture, 1, 0);
+   }
+   // Every other case will be treated the same (stereo or not).
+   // If there's multiple source layers, they should all be copied.
+   else
+   {
+-    m_post_processor->BlitFromTexture(target_rc, source_rc, source_texture);
++    // The XFB lands in the landscape backbuffer unrotated; the backend's final
++    // present pass rotates game and OSD together onto the panel.
++    m_post_processor->BlitFromTexture(target_rc, source_rc, source_texture, -1, 0);
+   }
+ }
+ 

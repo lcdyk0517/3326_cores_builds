@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /home/lcdyk/sdl2_xbuild/bin/ac-clang "$@" -mcpu=cortex-a53+crc+crypto -mtune=cortex-a53 -fno-plt -mno-outline-atomics

@@ -1,0 +1,352 @@
+diff --git a/build/linux-sdl/Makefile b/build/linux-sdl/Makefile
+index 4f994c8..4705581
+--- a/build/linux-sdl/Makefile
++++ b/build/linux-sdl/Makefile
+@@ -30,7 +30,7 @@ ifeq ($(config),release)
+ else
+   CXXFLAGS := $(COMMON_FLAGS) -g -DDEBUG
+ endif
+-LDFLAGS := $(SDL_LIBS) $(PNG_LIBS) $(GLES_LIBS) -lcurl -lz -ldl -pthread $(LDFLAGS_EXTRA)
++LDFLAGS += $(SDL_LIBS) $(PNG_LIBS) $(GLES_LIBS) -lcurl -lz -ldl -lstdc++fs -pthread $(LDFLAGS_EXTRA)
+ 
+ SOURCES := \
+   src/diagnostics/logger.cpp \
+diff --git a/deps/rcheevos b/deps/rcheevos
+--- a/deps/rcheevos
++++ b/deps/rcheevos
+@@ -1 +1 @@
+-Subproject commit 2ac45d357bce2906bb0f1438f3eaf8ce6e78e3c4
++Subproject commit 2ac45d357bce2906bb0f1438f3eaf8ce6e78e3c4-dirty
+diff --git a/src/audio/audio_backend_sdl2.cpp b/src/audio/audio_backend_sdl2.cpp
+index f226a9c..743ac06
+--- a/src/audio/audio_backend_sdl2.cpp
++++ b/src/audio/audio_backend_sdl2.cpp
+@@ -2,7 +2,7 @@
+ 
+ #include "globals.h"
+ 
+-#include <SDL.h>
++#include <SDL2/SDL.h>
+ 
+ #include <algorithm>
+ #include <atomic>
+diff --git a/src/core/core_loader.cpp b/src/core/core_loader.cpp
+index 6718636..55e1679
+--- a/src/core/core_loader.cpp
++++ b/src/core/core_loader.cpp
+@@ -29,7 +29,7 @@ Copyright (C) 2021-present  navy1978
+ #include <mutex>
+ 
+ #ifdef RR_PLATFORM_SDL
+-#include <SDL.h>
++#include <SDL2/SDL.h>
+ #endif
+ 
+ #define MAX_COUNTERS 16
+diff --git a/src/main.cpp b/src/main.cpp
+index 39ad2f9..9b77ed8 100755
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -42,7 +42,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
+ #include "benchmark.h"
+ 
+ #ifdef RR_PLATFORM_SDL
+-#include <SDL.h>
++#include <SDL2/SDL.h>
+ #endif
+ 
+ #include <unistd.h>
+@@ -786,6 +786,16 @@ int main(int argc, char *argv[])
+     {
+         if (isRG351MP() || isRG552())
+             gpio_joypad = true;
++        else {
++            FILE *fp = popen("/usr/local/bin/console_detect -o", "r");
++            if (fp) {
++                char buf[16] = {0};
++                if (fgets(buf, sizeof(buf), fp)) {
++                    gpio_joypad = true;
++                }
++                pclose(fp);
++            }
++        }
+     }
+ 
+     int remaining_args = argc - optind;
+diff --git a/src/platform/platform_sdl.cpp b/src/platform/platform_sdl.cpp
+index 70d9fcc..4bc94d5
+--- a/src/platform/platform_sdl.cpp
++++ b/src/platform/platform_sdl.cpp
+@@ -6,7 +6,7 @@
+ #include "decoration.h"
+ #include "benchmark.h"
+ 
+-#include <SDL.h>
++#include <SDL2/SDL.h>
+ #include <bitset>
+ #ifdef __APPLE__
+ #define GL_SILENCE_DEPRECATION
+@@ -14,7 +14,7 @@
+ #elif defined(RR_SDL_GLES)
+ #include <GLES3/gl3.h>
+ #else
+-#include <SDL_opengl.h>
++#include <SDL2/SDL_opengl.h>
+ #endif
+ #include <png.h>
+ 
+diff --git a/src/video/video-helper.cpp b/src/video/video-helper.cpp
+index 702fb1e..b0b13c9 100755
+--- a/src/video/video-helper.cpp
++++ b/src/video/video-helper.cpp
+@@ -20,6 +20,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
+ */
+ #include "globals.h"
+ #include "video-helper.h"
++#include <cstdlib>
+ #include <algorithm>
+ #include <cctype>
+ #include <ctime>
+@@ -28,6 +29,22 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
+ #include <exception>
+ #include <fstream>
+ #include <iterator>
++
++static int getConsoleRotation() {
++    static int cached = -1;
++    if (cached < 0) {
++        FILE *fp = popen("/usr/local/bin/console_detect -o", "r");
++        if (fp) {
++            char buf[16] = {0};
++            if (fgets(buf, sizeof(buf), fp)) {
++                cached = atoi(buf);
++            }
++            pclose(fp);
++        }
++        if (cached < 0) cached = 0;
++    }
++    return cached;
++}
+ #include <string.h>
+ #include <string>
+ #include <sys/time.h>
+@@ -167,44 +184,115 @@ bool cmpf(float A, float B, float epsilon)
+ }
+ 
+ 
++// Manual rotation override via the RETRORUN_ROTATION environment variable
++// (0 / 90 / 180 / 270). When set, it takes precedence over console_detect
++// and TATE handling - useful on firmwares where console_detect reports a
++// fixed value that does not match the actual panel orientation.
++static int rotationOverride()
++{
++    static int cached = -1;
++    if (cached < 0)
++    {
++        const char *l_env = ::getenv("RETRORUN_ROTATION");
++        int v = (l_env != NULL) ? ::atoi(l_env) : 0;
++        v = ((v % 360) + 360) % 360;
++        if (v % 90 != 0)
++            v = 0;
++        cached = v;
++    }
++    return cached;
++}
++
++static rr_rotation_t rotationFromDegrees(int p_degrees)
++{
++    switch (p_degrees) {
++        case 90:  return RR_ROTATION_DEGREES_90;
++        case 180: return RR_ROTATION_DEGREES_180;
++        case 270: return RR_ROTATION_DEGREES_270;
++        default:  return RR_ROTATION_DEGREES_0;
++    }
++}
++
+ rr_rotation_t getBlitRotation()
+ {
++    if (rotationOverride() > 0)
++        return rotationFromDegrees(rotationOverride());
+ #ifdef RR_PLATFORM_SDL
+-    if (!isTate()) return RR_ROTATION_DEGREES_0;
+-    return tateState == REVERSED ? RR_ROTATION_DEGREES_270
+-                                 : RR_ROTATION_DEGREES_90;
++    if (isTate()) {
++        return tateState == REVERSED ? RR_ROTATION_DEGREES_270
++                                     : RR_ROTATION_DEGREES_90;
++    }
++    switch (getConsoleRotation()) {
++        case 90:  return RR_ROTATION_DEGREES_90;
++        case 180: return RR_ROTATION_DEGREES_180;
++        case 270: return RR_ROTATION_DEGREES_270;
++        default:  return RR_ROTATION_DEGREES_0;
++    }
+ #endif
+     
++    int rotation = getConsoleRotation();
+     if (isGameVertical) // portrait
+     {
+         if (!isTate())
+         {
+-
+-            return (hasDeviceRotatedScreen()) ? RR_ROTATION_DEGREES_0 : RR_ROTATION_DEGREES_270;
++            switch (rotation) {
++                case 90:  return RR_ROTATION_DEGREES_90;
++                case 180: return RR_ROTATION_DEGREES_180;
++                case 270: return RR_ROTATION_DEGREES_270;
++                default:  return RR_ROTATION_DEGREES_0;
++            }
+         }
+         if (tateState == REVERSED)
+         {
+-            return (hasDeviceRotatedScreen()) ? RR_ROTATION_DEGREES_90 : RR_ROTATION_DEGREES_0;
++            switch (rotation) {
++                case 0:   return RR_ROTATION_DEGREES_90;
++                case 90:  return RR_ROTATION_DEGREES_180;
++                case 180: return RR_ROTATION_DEGREES_270;
++                case 270: return RR_ROTATION_DEGREES_0;
++                default:  return RR_ROTATION_DEGREES_90;
++            }
+         }
+         else
+         {
+-            return (hasDeviceRotatedScreen()) ? RR_ROTATION_DEGREES_270 : RR_ROTATION_DEGREES_180;
++            switch (rotation) {
++                case 0:   return RR_ROTATION_DEGREES_270;
++                case 90:  return RR_ROTATION_DEGREES_0;
++                case 180: return RR_ROTATION_DEGREES_90;
++                case 270: return RR_ROTATION_DEGREES_180;
++                default:  return RR_ROTATION_DEGREES_270;
++            }
+         }
+     }
+     else // landscape
+     {
+-
+         if (!isTate() && tateState != REVERSED)
+         {
+-            return (hasDeviceRotatedScreen()) ? RR_ROTATION_DEGREES_0 : RR_ROTATION_DEGREES_270;
++            switch (rotation) {
++                case 90:  return RR_ROTATION_DEGREES_90;
++                case 180: return RR_ROTATION_DEGREES_180;
++                case 270: return RR_ROTATION_DEGREES_270;
++                default:  return RR_ROTATION_DEGREES_0;
++            }
+         }
+         if (tateState == REVERSED)
+         {
+-            return (hasDeviceRotatedScreen()) ? RR_ROTATION_DEGREES_90 : RR_ROTATION_DEGREES_0;
++            switch (rotation) {
++                case 0:   return RR_ROTATION_DEGREES_90;
++                case 90:  return RR_ROTATION_DEGREES_180;
++                case 180: return RR_ROTATION_DEGREES_270;
++                case 270: return RR_ROTATION_DEGREES_0;
++                default:  return RR_ROTATION_DEGREES_90;
++            }
+         }
+         else
+         {
+-            return (hasDeviceRotatedScreen()) ? RR_ROTATION_DEGREES_270 : RR_ROTATION_DEGREES_180;
++            switch (rotation) {
++                case 0:   return RR_ROTATION_DEGREES_270;
++                case 90:  return RR_ROTATION_DEGREES_0;
++                case 180: return RR_ROTATION_DEGREES_90;
++                case 270: return RR_ROTATION_DEGREES_180;
++                default:  return RR_ROTATION_DEGREES_270;
++            }
+         }
+     }
+ }
+@@ -212,39 +300,83 @@ rr_rotation_t getBlitRotation()
+ rr_rotation_t getRotation()
+ {
+ #ifdef RR_PLATFORM_SDL
+-    if (!isTate()) return RR_ROTATION_DEGREES_0;
+-    return tateState == REVERSED ? RR_ROTATION_DEGREES_270
+-                                 : RR_ROTATION_DEGREES_90;
++    if (rotationOverride() > 0)
++        return rotationFromDegrees(rotationOverride());
++    if (isTate()) {
++        return tateState == REVERSED ? RR_ROTATION_DEGREES_270
++                                     : RR_ROTATION_DEGREES_90;
++    }
++    switch (getConsoleRotation()) {
++        case 90:  return RR_ROTATION_DEGREES_90;
++        case 180: return RR_ROTATION_DEGREES_180;
++        case 270: return RR_ROTATION_DEGREES_270;
++        default:  return RR_ROTATION_DEGREES_0;
++    }
+ #endif
+ 
++    int rotation = getConsoleRotation();
+     if (isGameVertical) // portrait
+     {
+         if (!isTate())
+         {
+-            return (hasDeviceRotatedScreen()) ? RR_ROTATION_DEGREES_270 : RR_ROTATION_DEGREES_180;
++            switch (rotation) {
++                case 0:   return RR_ROTATION_DEGREES_270;
++                case 90:  return RR_ROTATION_DEGREES_0;
++                case 180: return RR_ROTATION_DEGREES_90;
++                case 270: return RR_ROTATION_DEGREES_180;
++                default:  return RR_ROTATION_DEGREES_270;
++            }
+         }
+         if (tateState == REVERSED)
+         {
+-            return (hasDeviceRotatedScreen()) ? RR_ROTATION_DEGREES_0 : RR_ROTATION_DEGREES_270;
++            switch (rotation) {
++                case 90:  return RR_ROTATION_DEGREES_90;
++                case 180: return RR_ROTATION_DEGREES_180;
++                case 270: return RR_ROTATION_DEGREES_270;
++                default:  return RR_ROTATION_DEGREES_0;
++            }
+         }
+         else
+         {
+-            return (hasDeviceRotatedScreen()) ? RR_ROTATION_DEGREES_180 : RR_ROTATION_DEGREES_90;
++            switch (rotation) {
++                case 0:   return RR_ROTATION_DEGREES_180;
++                case 90:  return RR_ROTATION_DEGREES_270;
++                case 180: return RR_ROTATION_DEGREES_0;
++                case 270: return RR_ROTATION_DEGREES_90;
++                default:  return RR_ROTATION_DEGREES_180;
++            }
+         }
+     }
+     else
+     { // landscape
+         if (!isTate() && tateState != REVERSED)
+         {
+-            return (hasDeviceRotatedScreen()) ? RR_ROTATION_DEGREES_0 : RR_ROTATION_DEGREES_270;
++            switch (rotation) {
++                case 90:  return RR_ROTATION_DEGREES_90;
++                case 180: return RR_ROTATION_DEGREES_180;
++                case 270: return RR_ROTATION_DEGREES_270;
++                default:  return RR_ROTATION_DEGREES_0;
++            }
+         }
+         if (tateState == REVERSED)
+         {
+-            return (hasDeviceRotatedScreen()) ? RR_ROTATION_DEGREES_90 : RR_ROTATION_DEGREES_0;
++            switch (rotation) {
++                case 0:   return RR_ROTATION_DEGREES_90;
++                case 90:  return RR_ROTATION_DEGREES_180;
++                case 180: return RR_ROTATION_DEGREES_270;
++                case 270: return RR_ROTATION_DEGREES_0;
++                default:  return RR_ROTATION_DEGREES_90;
++            }
+         }
+         else
+         {
+-            return (hasDeviceRotatedScreen()) ? RR_ROTATION_DEGREES_270 : RR_ROTATION_DEGREES_180;
++            switch (rotation) {
++                case 0:   return RR_ROTATION_DEGREES_270;
++                case 90:  return RR_ROTATION_DEGREES_0;
++                case 180: return RR_ROTATION_DEGREES_90;
++                case 270: return RR_ROTATION_DEGREES_180;
++                default:  return RR_ROTATION_DEGREES_270;
++            }
+         }
+     }
+ }

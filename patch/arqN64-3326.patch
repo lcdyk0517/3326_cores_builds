@@ -1,0 +1,353 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0980c40..50cffe1 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,6 +1,11 @@
+ cmake_minimum_required(VERSION 3.13)
+ project(arqN64 C)
+ 
++# GCC < 10 keeps std::filesystem in libstdc++fs.a (glslang uses it).
++if(CMAKE_C_COMPILER_ID STREQUAL "GNU" AND CMAKE_C_COMPILER_VERSION VERSION_LESS 10)
++  link_libraries(stdc++fs rt)
++endif()
++
+ set(CMAKE_C_STANDARD 11)
+ # The libretro core is a shared library built from the same emulator.
+ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+index 92a3718..20c1d33 100644
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -291,6 +291,151 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
+ 
+ static struct retro_core_options_v2 coreOptions = { optionCategories, optionDefinitions };
+ 
++// The options in Chinese: the frontend takes them as its menu's language when its User Language is
++// Chinese, and the English ones above otherwise.
++static const struct {
++	const char* key;
++	const char* label;
++	const char* info;
++} zhCategories[] = {
++	{ "system", "系统", "主机的模拟精度、运行速度与内存。" },
++	{ "system_performance", "系统：性能", "跳帧，以及 RSP 与 CPU 渲染器的线程。" },
++	{ "video", "画面", "渲染器，以及画面的尺寸、形状与边缘。" },
++	{ "video_gl", "画面：GL 渲染器", "GL 渲染器的过滤、平滑与着色器构建方式。" },
++	{ "input", "操作", "摇杆、按键布局、双手柄游玩与震动。" },
++	{ "media", "媒体与存档", "各手柄插槽中的设备、控制器记忆卡管理器与作弊卡。" },
++	{ "advanced", "高级", "图形代码的运行方式，针对特定游戏与设备。" },
++	{ NULL, NULL, NULL },
++};
++
++static const struct {
++	const char* key;
++	const char* label;
++	const char* info;
++} zhOptions[] = {
++	{ "arq_n64_accuracy", "精度",
++	  "快速为默认。Turbo 为慢速设备增加捷径，部分游戏可能出错。均衡会运行各游戏自带的音频代码；精确为逐周期模拟。" },
++	{ "arq_n64_overclock", "超频", "更快的 CPU、RSP 与 RDP，减少掉帧、缩短读盘。" },
++	{ "arq_n64_expansion", "扩展内存包",
++	  "部分游戏需要或用于附加内容的 4 MB 内存扩展。自动：开启，已知不使用它的零售游戏除外。关闭：如同没有扩展，适合需要该状态的游戏与改版。下次启动游戏时生效。" },
++	{ "arq_n64_frameskip", "跳帧", "在慢速设备上跳过绘制帧以保持满速。自动：只在落后时跳帧。" },
++	{ "arq_n64_rsp_thread", "RSP 多线程", "配合“快速”。让 RSP 独占一个核心运行，部分游戏更快。" },
++	{ "arq_n64_rdp_threads", "渲染线程", "配合 CPU 渲染器。与模拟并行绘制的核心数；自动最多使用 3 个。" },
++	{ "arq_n64_renderer", "渲染器",
++	  "GL：最快、高清但不精确。Vulkan：用 Vulkan 完成 GL 的绘制（RetroArch 会切换到 Vulkan 视频驱动）。CPU：精确，掌机首选。GPU：精确，面向桌面显卡，同样高清。切换到或切出 Vulkan 需在下次打开游戏时生效。" },
++	{ "arq_n64_resolution", "分辨率",
++	  "GL 与 GPU 的绘制分辨率。自动在 GL 下适配屏幕，在 GPU 下等于原生（GPU 只有原生分辨率是精确的）。GL 将高分辨率游戏按一半绘制（见分辨率缩放）。" },
++	{ "arq_n64_widescreen", "宽屏",
++	  "16:9 与 16:10 在两侧多画画面（库内图形）；4:3 边缘外的东西可能缺失。仅画面：用于游戏自带的宽屏模式。" },
++	{ "arq_n64_aspect", "宽高比",
++	  "填满 4:3 会拉伸画面；电视 4:3 保留电视机的黑边；方形像素让每个像素呈正方形。" },
++	{ "arq_n64_crop_overscan", "裁掉过扫描", "像电视边框一样隐藏画面边缘。自定义：分别设置四边。" },
++	{ "arq_n64_crop_top", "裁掉上边", "配合“裁掉过扫描：自定义”：隐藏画面上方的像素。" },
++	{ "arq_n64_crop_bottom", "裁掉下边", "配合“裁掉过扫描：自定义”：隐藏画面下方的像素。" },
++	{ "arq_n64_crop_left", "裁掉左边", "配合“裁掉过扫描：自定义”：隐藏画面左边的像素。" },
++	{ "arq_n64_crop_right", "裁掉右边", "配合“裁掉过扫描：自定义”：隐藏画面右边的像素。" },
++	{ "arq_n64_vi_filters", "电视滤镜", "主机的抗锯齿与抖动滤镜，如同当年的电视。自动：在均衡与精确模式下开启。" },
++	{ "arq_n64_gl_scaling", "分辨率缩放",
++	  "固定：分辨率以 320x240 为基准，高分辨率游戏按一半绘制，所有游戏显示大小一致。内部：每个游戏按自身尺寸的完整分辨率绘制，高分辨率游戏更清晰，但 GPU 开销最多可达四倍。自动等同固定。" },
++	{ "arq_n64_gl_filter", "纹理过滤",
++	  "主机：N64 原生的三纹素过滤。平滑：四纹素，更柔和。锐利：不过滤，方形纹素。" },
++	{ "arq_n64_gl_msaa", "抗锯齿", "平滑边缘并消除三角形之间的细缝。会消耗 GPU 性能。" },
++	{ "arq_n64_gl_seal", "封闭边缘", "不透明三角形向外多延伸半个像素，消除背景透出的裂缝。" },
++	{ "arq_n64_gl_coverage", "边缘覆盖",
++	  "主机自带的边缘抗锯齿，按 N64 的方式计算（使用帧缓冲取回）。自动：仅在原生分辨率下开启（此时精确），Turbo 下关闭；在 Adreno 610 上，OpenGL 下约占高要求游戏 12% 的速度，Vulkan 下 4%，更高分辨率下更多。" },
++	{ "arq_n64_gl_shaders", "着色器精度", "快速：为弱 GPU 使用简化着色器，颜色与纹理可能与主机略有差异。" },
++	{ "arq_n64_gl_fb_effects", "帧缓冲特效",
++	  "快速：从画面取样的特效（模糊、画面复制）使用内存中最后一帧。部分设备更快；可能延迟或出错。" },
++	{ "arq_n64_gl_precompile", "预编译着色器", "启动时带进度条预先构建游戏用过的着色器，减少游玩中的卡顿。" },
++	{ "arq_n64_stick_gate", "八角形摇杆限位", "把摇杆活动范围限制为 N64 手柄的八角形而非圆形。" },
++	{ "arq_n64_stick_deadzone", "摇杆死区",
++	  "忽略摇杆靠近中心的部分，适用于会漂移的摇杆；超过死区后仍能达到最大幅度。" },
++	{ "arq_n64_stick_sensitivity", "摇杆灵敏度",
++	  "缩放摇杆，适配行程比 N64 更长或更短的手柄。大于 1x 会更早达到最大幅度。" },
++	{ "arq_n64_stick_calibration", "摇杆校准",
++	  "学习每个手柄的摇杆绕一圈实际能达到的幅度并均整为完整圆形，开启八角限位时在限位内进行。缓慢沿摇杆边缘绕一圈。" },
++	{ "arq_n64_stick_calibration_reset", "重置摇杆校准",
++	  "清除摇杆校准学到的内容，用于更换手柄，并恢复为关闭。" },
++	{ "arq_n64_face_c", "C 键映射到面键",
++	  "按住 R2 时，面键按各自位置充当 C 键。使用 R2 的摇杆切换或双手柄模式下不生效。" },
++	{ "arq_n64_control_swap", "控制切换",
++	  "十字键 / 左摇杆：两者互换（L1 为 Z）。双摇杆：任一摇杆都可移动。左 / 右摇杆：两摇杆互换（R2 为 Z）。" },
++	{ "arq_n64_swap_hotkeys", "控制切换快捷键",
++	  "1P：Start 或 Select + 十字键切换十字键/左摇杆，+R3 切换左/右摇杆；L3+R3 切换双摇杆。" },
++	{ "arq_n64_dual_controller", "双手柄",
++	  "把 1P 手柄当作两个 N64 手柄（左右手各一个），用于双人同屏模式。玩家 2、3 变为玩家 3、4。" },
++	{ "arq_n64_rumble", "手柄震动", "当玩家的震动包会震动时震动手柄（在“媒体与存档”中设置震动包）。" },
++	{ "arq_n64_pak1", "1P 插槽设备",
++	  "1 号手柄插槽里的设备。传输卡（重启后生效）：读取 system/arqN64/TransferPak1 中的 GB ROM。" },
++	{ "arq_n64_pak1_card", "1P 控制器记忆卡",
++	  "“随游戏”让存档跟随本游戏；“共享卡”在所有游戏中相同，就像真实的记忆卡。" },
++	{ "arq_n64_pak2", "2P 插槽设备",
++	  "2 号手柄插槽里的设备。传输卡（重启后生效）：读取 system/arqN64/TransferPak2 中的 GB ROM。" },
++	{ "arq_n64_pak2_card", "2P 控制器记忆卡",
++	  "“随游戏”让存档跟随本游戏；“共享卡”在所有游戏中相同，就像真实的记忆卡。" },
++	{ "arq_n64_pak3", "3P 插槽设备",
++	  "3 号手柄插槽里的设备。传输卡（重启后生效）：读取 system/arqN64/TransferPak3 中的 GB ROM。" },
++	{ "arq_n64_pak3_card", "3P 控制器记忆卡",
++	  "“随游戏”让存档跟随本游戏；“共享卡”在所有游戏中相同，就像真实的记忆卡。" },
++	{ "arq_n64_pak4", "4P 插槽设备",
++	  "4 号手柄插槽里的设备。传输卡（重启后生效）：读取 system/arqN64/TransferPak4 中的 GB ROM。" },
++	{ "arq_n64_pak4_card", "4P 控制器记忆卡",
++	  "“随游戏”让存档跟随本游戏；“共享卡”在所有游戏中相同，就像真实的记忆卡。" },
++	{ "arq_n64_pak_manager", "控制器记忆卡管理器",
++	  "打开会暂停游戏，可复制、删除、导出、导入和格式化记忆卡内容。B 键关闭。" },
++	{ "arq_n64_cheat_game", "顶层游戏",
++	  "插在作弊卡（GameShark / Action Replay）上面运行的游戏，从旁边列表选择，最近玩过的在前。游戏重启后生效。" },
++	{ "arq_n64_cheat_button", "作弊卡按键", "按用作弊卡自身按钮的手柄键。" },
++	{ "arq_n64_gfx_rsp", "图形微码",
++	  "库：使用核心自带的图形代码，速度快。游戏自带：在 RSP 上运行游戏自己的代码，精确但较慢。" },
++	{ "arq_n64_hle_timing", "图形任务时序",
++	  "配合“库”图形。缩短：图形任务更早完成，部分游戏会比实机多画帧。" },
++	{ NULL, NULL, NULL },
++};
++
++// The Chinese copies, remade whenever the frontend is given the options: the frontend takes either
++// these or the English ones, by its User Language.
++static struct retro_core_option_v2_category zhCategoryDefs[sizeof(optionCategories) / sizeof(optionCategories[0])];
++static struct retro_core_option_v2_definition zhDefinitionDefs[sizeof(optionDefinitions) / sizeof(optionDefinitions[0])];
++static struct retro_core_options_v2 zhOptionsV2 = { zhCategoryDefs, zhDefinitionDefs };
++static struct retro_core_options_v2_intl optionsIntl = { &coreOptions, NULL };
++
++static void translateOptions(retro_environment_t callback) {
++	memcpy(zhCategoryDefs, optionCategories, sizeof(zhCategoryDefs));
++	memcpy(zhDefinitionDefs, optionDefinitions, sizeof(zhDefinitionDefs));
++	for (size_t i = 0; zhCategories[i].key; ++i) {
++		for (size_t j = 0; zhCategoryDefs[j].key; ++j) {
++			if (!strcmp(zhCategories[i].key, zhCategoryDefs[j].key)) {
++				zhCategoryDefs[j].desc = zhCategories[i].label;
++				zhCategoryDefs[j].info = zhCategories[i].info;
++				break;
++			}
++		}
++	}
++	for (size_t i = 0; zhOptions[i].key; ++i) {
++		for (size_t j = 0; zhDefinitionDefs[j].key; ++j) {
++			if (!strcmp(zhOptions[i].key, zhDefinitionDefs[j].key)) {
++				zhDefinitionDefs[j].desc = zhOptions[i].label;
++				zhDefinitionDefs[j].info = zhOptions[i].info;
++				break;
++			}
++		}
++	}
++	unsigned language = 0;
++	optionsIntl.local = callback(RETRO_ENVIRONMENT_GET_LANGUAGE, &language) &&
++		(language == RETRO_LANGUAGE_CHINESE_SIMPLIFIED || language == RETRO_LANGUAGE_CHINESE_TRADITIONAL) ? &zhOptionsV2 : NULL;
++}
++
++// Gives the frontend the options, English or with the Chinese beside them.
++static bool optionsGiveLocal(retro_environment_t callback) {
++	translateOptions(callback);
++	bool given = optionsGive(callback, &coreOptions);
++	if (given && optionsIntl.local) {
++		callback(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL, &optionsIntl);
++	}
++	return given;
++}
++
+ static void logMessage(enum retro_log_level level, const char* message) {
+ 	if (logPrintf) {
+ 		logPrintf(level, "[arqN64] %s\n", message);
+@@ -555,7 +700,7 @@ void retro_set_environment(retro_environment_t callback) {
+ 	if (callback(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &logging)) {
+ 		logPrintf = logging.log;
+ 	}
+-	if (optionsGive(callback, &coreOptions)) {
++	if (optionsGiveLocal(callback)) {
+ 		struct retro_core_options_update_display_callback display = { showOptions };
+ 		callback(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_UPDATE_DISPLAY_CALLBACK, &display);
+ 		showOptions();
+@@ -1259,7 +1404,7 @@ static void cheatGamesOffer(const char* cartPath) {
+ 		}
+ 		values[k] = (struct retro_core_option_value) { NULL, NULL };
+ 	}
+-	optionsGive(environment, &coreOptions);
++	optionsGiveLocal(environment);
+ 	optionsForget();
+ }
+ 
+diff --git a/src/cpu.c b/src/cpu.c
+index 0beca01..5bd0e4a 100644
+--- a/src/cpu.c
++++ b/src/cpu.c
+@@ -1131,6 +1131,28 @@ static bool store(struct N64* n, uint64_t vaddr, int size, uint64_t v) {
+ 	return true;
+ }
+ 
++/* 64x64->128 multiply without __int128, for 32-bit hosts (armhf). */
++static void mulu64Full(uint64_t a, uint64_t b, uint64_t* lo, uint64_t* hi) {
++	uint64_t al = a & 0xffffffffu, ah = a >> 32;
++	uint64_t bl = b & 0xffffffffu, bh = b >> 32;
++	uint64_t ll = al * bl, lh = al * bh, hl = ah * bl, hh = ah * bh;
++	uint64_t mid = (ll >> 32) + (lh & 0xffffffffu) + (hl & 0xffffffffu);
++	*lo = (ll & 0xffffffffu) | (mid << 32);
++	*hi = hh + (lh >> 32) + (hl >> 32) + (mid >> 32);
++}
++
++static void muls64Full(int64_t a, int64_t b, uint64_t* lo, uint64_t* hi) {
++	int neg = (a < 0) != (b < 0);
++	uint64_t ua = (a < 0) ? (~(uint64_t) a + 1) : (uint64_t) a;
++	uint64_t ub = (b < 0) ? (~(uint64_t) b + 1) : (uint64_t) b;
++	mulu64Full(ua, ub, lo, hi);
++	if (neg) {
++		uint64_t old = *lo;
++		*lo = ~old + 1;
++		*hi = ~*hi + (old == 0);
++	}
++}
++
+ static void special(struct N64* n, uint32_t op) {
+ 	struct CPU* c = &n->cpu;
+ 	uint64_t* r = c->gpr;
+@@ -1236,16 +1258,12 @@ static void special(struct N64* n, uint32_t op) {
+ 	}
+ 	case 0x1C: {
+ 		c->stall += 7;
+-		__int128 p = (__int128) (int64_t) s * (int64_t) t;
+-		c->lo = (uint64_t) p;
+-		c->hi = (uint64_t) (p >> 64);
++		muls64Full((int64_t) s, (int64_t) t, &c->lo, &c->hi);
+ 		return;
+ 	}
+ 	case 0x1D: {
+ 		c->stall += 7;
+-		unsigned __int128 p = (unsigned __int128) s * t;
+-		c->lo = (uint64_t) p;
+-		c->hi = (uint64_t) (p >> 64);
++		mulu64Full(s, t, &c->lo, &c->hi);
+ 		return;
+ 	}
+ 	case 0x1E: {
+diff --git a/src/rsp_vu.c b/src/rsp_vu.c
+index 30205fa..4a84f63 100644
+--- a/src/rsp_vu.c
++++ b/src/rsp_vu.c
+@@ -9,7 +9,7 @@
+ #include <tmmintrin.h>
+ #elif defined(__SSE2__)
+ #include <emmintrin.h>
+-#elif defined(__aarch64__)
++#elif defined(__ARM_NEON)
+ #include <arm_neon.h>
+ #endif
+ 
+@@ -112,10 +112,11 @@ static v8 ltu(v8 a, v8 b) {
+ static v8 mulhiSS(v8 a, v8 b) {
+ #if defined(__SSE2__)
+ 	return (v8) _mm_mulhi_epi16((__m128i) a, (__m128i) b);
+-#elif defined(__aarch64__)
+-	int32x4_t lo = vmull_s16(vget_low_s16((int16x8_t) a), vget_low_s16((int16x8_t) b));
+-	int32x4_t hi = vmull_high_s16((int16x8_t) a, (int16x8_t) b);
+-	return (v8) vuzp2q_s16(vreinterpretq_s16_s32(lo), vreinterpretq_s16_s32(hi));
++#elif defined(__ARM_NEON)
++	int16x8_t va = (int16x8_t) a, vb = (int16x8_t) b;
++	int32x4_t lo = vmull_s16(vget_low_s16(va), vget_low_s16(vb));
++	int32x4_t hi = vmull_s16(vget_high_s16(va), vget_high_s16(vb));
++	return (v8) vcombine_s16(vshrn_n_s32(lo, 16), vshrn_n_s32(hi, 16));
+ #else
+ 	return __builtin_convertvector((__builtin_convertvector(a, w8) * __builtin_convertvector(b, w8)) >> 16, v8);
+ #endif
+@@ -124,10 +125,11 @@ static v8 mulhiSS(v8 a, v8 b) {
+ static v8 mulhiUU(v8 a, v8 b) {
+ #if defined(__SSE2__)
+ 	return (v8) _mm_mulhi_epu16((__m128i) a, (__m128i) b);
+-#elif defined(__aarch64__)
+-	uint32x4_t lo = vmull_u16(vget_low_u16((uint16x8_t) a), vget_low_u16((uint16x8_t) b));
+-	uint32x4_t hi = vmull_high_u16((uint16x8_t) a, (uint16x8_t) b);
+-	return (v8) vuzp2q_u16(vreinterpretq_u16_u32(lo), vreinterpretq_u16_u32(hi));
++#elif defined(__ARM_NEON)
++	uint16x8_t va = (uint16x8_t) a, vb = (uint16x8_t) b;
++	uint32x4_t lo = vmull_u16(vget_low_u16(va), vget_low_u16(vb));
++	uint32x4_t hi = vmull_u16(vget_high_u16(va), vget_high_u16(vb));
++	return (v8) vcombine_u16(vshrn_n_u32(lo, 16), vshrn_n_u32(hi, 16));
+ #else
+ 	typedef uint32_t uw8 __attribute__((vector_size(32)));
+ 	return (v8) __builtin_convertvector((__builtin_convertvector((u8v) a, uw8) * __builtin_convertvector((u8v) b, uw8)) >> 16, u8v);
+@@ -146,9 +148,13 @@ static v8 mulhiUS(v8 a, v8 b) {
+ static unsigned bits(v8 mask) {
+ #if defined(__SSE2__)
+ 	return (unsigned) _mm_movemask_epi8(_mm_packs_epi16((__m128i) mask, _mm_setzero_si128())) & 0xFF;
+-#elif defined(__aarch64__)
++#elif defined(__ARM_NEON)
+ 	static const uint16_t lane[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
+-	return vaddvq_u16(vandq_u16((uint16x8_t) mask, vld1q_u16(lane)));
++	uint16x8_t t = vandq_u16((uint16x8_t) mask, vld1q_u16(lane));
++	uint16x4_t s = vadd_u16(vget_low_u16(t), vget_high_u16(t));
++	s = vpadd_u16(s, s);
++	s = vpadd_u16(s, s);
++	return vget_lane_u16(s, 0);
+ #else
+ 	unsigned b = 0;
+ 	for (int i = 0; i < 8; ++i) {
+@@ -187,8 +193,11 @@ static const uint8_t elementMasks[16][16] __attribute__((aligned(16))) = {
+ static v8 pick(const int16_t* t, const uint8_t* mask) {
+ #if defined(__SSSE3__)
+ 	return (v8) _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*) t), _mm_load_si128((const __m128i*) mask));
+-#elif defined(__aarch64__)
+-	return (v8) vqtbl1q_u8(vld1q_u8((const uint8_t*) t), vld1q_u8(mask));
++#elif defined(__ARM_NEON)
++	uint8x16_t tab = vld1q_u8((const uint8_t*) t);
++	uint8x16_t idx = vld1q_u8(mask);
++	uint8x8x2_t tab2 = {{ vget_low_u8(tab), vget_high_u8(tab) }};
++	return (v8) vcombine_u8(vtbl2_u8(tab2, vget_low_u8(idx)), vtbl2_u8(tab2, vget_high_u8(idx)));
+ #else
+ 	typedef uint8_t b16 __attribute__((vector_size(16)));
+ 	b16 bytes, indices;
+@@ -210,12 +219,17 @@ static v8 addSaturated(v8 s, v8 t, v8 c, bool sub) {
+ 		parts[half] = sub ? _mm_sub_epi32(_mm_sub_epi32(a, b), k) : _mm_add_epi32(_mm_add_epi32(a, b), k);
+ 	}
+ 	return (v8) _mm_packs_epi32(parts[0], parts[1]);
+-#elif defined(__aarch64__)
++#elif defined(__ARM_NEON)
+ 	int16x8_t a = (int16x8_t) s, b = (int16x8_t) t, k = (int16x8_t) c;
+-	int32x4_t lo = sub ? vsubw_s16(vsubl_s16(vget_low_s16(a), vget_low_s16(b)), vget_low_s16(k))
+-	                   : vaddw_s16(vaddl_s16(vget_low_s16(a), vget_low_s16(b)), vget_low_s16(k));
+-	int32x4_t hi = sub ? vsubw_high_s16(vsubl_high_s16(a, b), k) : vaddw_high_s16(vaddl_high_s16(a, b), k);
+-	return (v8) vqmovn_high_s32(vqmovn_s32(lo), hi);
++	int32x4_t lo, hi;
++	if (sub) {
++		lo = vsubw_s16(vsubw_s16(vmovl_s16(vget_low_s16(a)), vget_low_s16(b)), vget_low_s16(k));
++		hi = vsubw_s16(vsubw_s16(vmovl_s16(vget_high_s16(a)), vget_high_s16(b)), vget_high_s16(k));
++	} else {
++		lo = vaddw_s16(vaddw_s16(vmovl_s16(vget_low_s16(a)), vget_low_s16(b)), vget_low_s16(k));
++		hi = vaddw_s16(vaddw_s16(vmovl_s16(vget_high_s16(a)), vget_high_s16(b)), vget_high_s16(k));
++	}
++	return (v8) vcombine_s16(vqmovn_s32(lo), vqmovn_s32(hi));
+ #else
+ 	w8 v = __builtin_convertvector(s, w8);
+ 	w8 wt = __builtin_convertvector(t, w8), wc = __builtin_convertvector(c, w8);
+diff --git a/src/rspthread.c b/src/rspthread.c
+index 29faafc..29aa828 100644
+--- a/src/rspthread.c
++++ b/src/rspthread.c
+@@ -372,7 +372,7 @@ static void hleSlice(struct N64* n, struct RspThread* t) {
+ 		return;
+ 	}
+ 	uint64_t const passed = n->cycles - t->hleStart;
+-	size_t const upTo = passed >= t->hleSpan ? t->wordCount : (size_t) ((unsigned __int128) t->wordCount * passed / t->hleSpan);
++	size_t const upTo = passed >= t->hleSpan ? t->wordCount : (size_t) ((uint64_t) t->wordCount * passed / t->hleSpan);
+ 	if (upTo > t->hleFed) {
+ 		hleFeed(n, t, upTo);
+ 	}

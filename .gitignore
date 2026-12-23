@@ -1,0 +1,9 @@
+*.o
+*.so
+*.dll
+*.dylib
+/old
+*.a
+/malisx2/
+/vulkan-wsi-layer/
+/key

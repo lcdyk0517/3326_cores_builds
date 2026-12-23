@@ -1,0 +1,697 @@
+diff --git a/libretro/Makefile b/libretro/Makefile
+index 1169b98..1d1b0b6 100644
+--- a/libretro/Makefile
++++ b/libretro/Makefile
+@@ -110,6 +110,44 @@ else ifeq ($(platform),$(filter $(platform),classic_armv7_a7 unix-armv7-hardfloa
+ 	endif
+ 
+ ###########################
++
++# RK3326 (Cortex-A35, aarch64)
++else ifeq ($(platform), rk3326)
++	TARGET := $(TARGET_NAME)_libretro.so
++	fpic := -fPIC
++	SHARED := -shared -Wl,--version-script=$(CORE_DIR)/libretro/link.T -Wl,--no-undefined
++	CC ?= aarch64-linux-gnu-gcc
++	CXX ?= aarch64-linux-gnu-g++
++	AR ?= aarch64-linux-gnu-ar
++	CFLAGS += -O3 -fomit-frame-pointer -ffast-math
++	CFLAGS += -mcpu=cortex-a35 -mtune=cortex-a35
++	CFLAGS += -ftree-vectorize -ftree-loop-vectorize
++	CFLAGS += -fipa-pta -fno-signaling-nans -fno-math-errno
++	CFLAGS += -fmerge-all-constants
++	CXXFLAGS += $(CFLAGS)
++	CPPFLAGS += $(CFLAGS)
++	ASFLAGS += $(CFLAGS)
++
++# RK3326 (Cortex-A7, armhf, 32-bit, NEON)
++else ifeq ($(platform), rk3326-armhf)
++	TARGET := $(TARGET_NAME)_libretro.so
++	fpic := -fPIC
++	SHARED := -shared -Wl,--version-script=$(CORE_DIR)/libretro/link.T -Wl,--no-undefined
++	CC ?= arm-linux-gnueabihf-gcc
++	CXX ?= arm-linux-gnueabihf-g++
++	AR ?= arm-linux-gnueabihf-ar
++	CFLAGS += -O3 -fomit-frame-pointer -ffast-math
++	CFLAGS += -mtune=cortex-a35
++	CFLAGS += -mfpu=neon-vfpv4 -mfloat-abi=hard
++	CFLAGS += -ftree-vectorize -ftree-loop-vectorize -ftree-loop-distribute-patterns
++	CFLAGS += -funsafe-math-optimizations -fno-trapping-math -ffinite-math-only -fno-signed-zeros -fassociative-math -freciprocal-math
++	CFLAGS += -fipa-pta -fno-signaling-nans -fno-math-errno
++	CFLAGS += -fmerge-all-constants
++	CXXFLAGS += $(CFLAGS)
++	CPPFLAGS += $(CFLAGS)
++	ASFLAGS += $(CFLAGS)
++	HAVE_NEON = 1
++
+ # Raspberry Pi 4 in 64 mode
+ else ifneq (,$(findstring rpi4_64,$(platform)))
+    EXT ?= so
+diff --git a/libretro/libretro.c b/libretro/libretro.c
+index 134f3cf..7f08687 100644
+--- a/libretro/libretro.c
++++ b/libretro/libretro.c
+@@ -1291,9 +1291,9 @@ void retro_get_system_info(struct retro_system_info *info)
+     memset(info, 0, sizeof(*info));
+     info->library_name     = "SameBoy";
+ #ifdef GIT_VERSION
+-    info->library_version  = GB_VERSION GIT_VERSION;
++    info->library_version  = "ArkOS4Clone" GIT_VERSION;
+ #else
+-    info->library_version  = GB_VERSION;
++    info->library_version  = "ArkOS4Clone";
+ #endif
+     info->need_fullpath    = false;
+     info->valid_extensions = "gb|gbc";
+diff --git a/libretro/libretro_core_options.h b/libretro/libretro_core_options.h
+index 7e858db..b296795 100644
+--- a/libretro/libretro_core_options.h
++++ b/libretro/libretro_core_options.h
+@@ -681,7 +681,7 @@ struct retro_core_options_v2 *options_intl[RETRO_LANGUAGE_LAST] = {
+    NULL,           /* RETRO_LANGUAGE_RUSSIAN */
+    NULL,           /* RETRO_LANGUAGE_KOREAN */
+    NULL,           /* RETRO_LANGUAGE_CHINESE_TRADITIONAL */
+-   NULL,           /* RETRO_LANGUAGE_CHINESE_SIMPLIFIED */
++   &options_chs,           /* RETRO_LANGUAGE_CHINESE_SIMPLIFIED */
+    NULL,           /* RETRO_LANGUAGE_ESPERANTO */
+    NULL,           /* RETRO_LANGUAGE_POLISH */
+    NULL,           /* RETRO_LANGUAGE_VIETNAMESE */
+diff --git a/libretro/libretro_core_options_intl.h b/libretro/libretro_core_options_intl.h
+index 038553a..8f628b1 100644
+--- a/libretro/libretro_core_options_intl.h
++++ b/libretro/libretro_core_options_intl.h
+@@ -62,6 +62,614 @@ extern "C" {
+ 
+ /* RETRO_LANGUAGE_CHINESE_SIMPLIFIED */
+ 
++struct retro_core_option_v2_category option_cats_chs[] = {
++   {
++      "system",
++      "系统",
++      "配置基础硬件选择。"
++   },
++   {
++      "video",
++      "视频",
++      "配置显示参数：调色板选择、色彩校正、屏幕边框。"
++   },
++   {
++      "audio",
++      "音频",
++      "配置音频模拟：高通滤波器、电气干扰。"
++   },
++   {
++      "input",
++      "输入",
++      "配置输入参数：振动支持。"
++   },
++   { NULL, NULL, NULL },
++};
++
++struct retro_core_option_v2_definition option_defs_chs[] = {
++
++   {
++      "sameboy_model",
++      "系统 - 模拟机型（需要重启）",
++      "模拟机型（需要重启）",
++      "选择内容应在哪种系统机型上启动。某些游戏在特定机型上运行时可能会激活特殊的游戏内功能。此选项需要重启内容才能生效。",
++      NULL,
++      "system",
++      {
++         { "Auto",                 "自动检测 DMG/CGB"                       },
++         { "Auto (SGB)",           "自动检测 DMG/SGB/CGB"                   },
++         { "Game Boy",             "Game Boy (DMG-CPU B)"                    },
++         { "Game Boy Color C",     "Game Boy Color (CPU-CGB C)（实验性）"    },
++         { "Game Boy Color",       "Game Boy Color (CPU-CGB E)"              },
++         { "Game Boy Advance",     NULL },
++         { "Super Game Boy",       "Super Game Boy NTSC"                     },
++         { "Super Game Boy PAL",   NULL },
++         { "Super Game Boy 2",     NULL },
++         { NULL, NULL },
++      },
++      "Auto"
++   },
++   {
++      "sameboy_auto_sgb_model",
++      "系统 - 自动检测的 SGB 机型（需要重启）",
++      "自动检测的 SGB 机型（需要重启）",
++      "指定当自动检测到 SGB 内容时，应模拟哪种 Super Game Boy 硬件机型。此选项需要重启内容才能生效。",
++      NULL,
++      "system",
++      {
++         { "Super Game Boy",       "Super Game Boy NTSC" },
++         { "Super Game Boy PAL",   NULL },
++         { "Super Game Boy 2",     NULL },
++         { NULL, NULL },
++      },
++      "Super Game Boy"
++   },
++   {
++      "sameboy_rtc",
++      "系统 - 实时时钟模拟",
++      "实时时钟模拟",
++      "指定在某些 Game Boy 和 Game Boy Color 游戏中使用的实时时钟功能的模拟方式。",
++      NULL,
++      "system",
++      {
++         { "sync to system clock", "同步到系统时钟" },
++         { "accurate",             "精确"           },
++         { NULL, NULL },
++      },
++      "sync to system clock"
++   },
++   {
++      "sameboy_mono_palette",
++      "视频 - GB 单色调色板",
++      "GB 单色调色板",
++      "选择在玩 Game Boy 游戏时使用的调色板。",
++      NULL,
++      "video",
++      {
++         { "greyscale", "灰度"                     },
++         { "lime",      "青柠（Game Boy）"         },
++         { "olive",     "橄榄绿（Game Boy Pocket）" },
++         { "teal",      "蓝绿色（Game Boy Light）"  },
++         { NULL, NULL },
++      },
++      "greyscale"
++   },
++   {
++      "sameboy_color_correction_mode",
++      "视频 - GBC 色彩校正",
++      "GBC 色彩校正",
++      "定义在玩 Game Boy Color 游戏时应应用哪种色彩校正类型。",
++      NULL,
++      "video",
++      {
++         { "emulate hardware",    "现代 - 平衡"               },
++         { "accurate",            "现代 - 精确"               },
++         { "preserve brightness", "现代 - 增强对比度"          },
++         { "reduce contrast",     "降低对比度"                 },
++         { "correct curves",      "校正色彩曲线"               },
++         { "harsh reality",       "真实还原（低对比度）"        },
++         { "off",                 "禁用"                       },
++         { NULL, NULL },
++      },
++      "emulate hardware"
++   },
++   {
++      "sameboy_light_temperature",
++      "视频 - 环境光色温",
++      "环境光色温",
++      "通过设置用户控制的色温，模拟环境光对非背光 Game Boy 屏幕的影响。此选项在原始 Game Boy (DMG) 模拟机型上运行内容时无效。",
++      NULL,
++      "video",
++      {
++         { "1.0",   "1000K（最暖）"       },
++         { "0.9",   "1550K" },
++         { "0.8",   "2100K" },
++         { "0.7",   "2650K" },
++         { "0.6",   "3200K" },
++         { "0.5",   "3750K" },
++         { "0.4",   "4300K" },
++         { "0.3",   "4850K" },
++         { "0.2",   "5400K" },
++         { "0.1",   "5950K" },
++         { "0",     "6500K（中性白）" },
++         { "-0.1",  "7050K" },
++         { "-0.2",  "7600K" },
++         { "-0.3",  "8150K" },
++         { "-0.4",  "8700K" },
++         { "-0.5",  "9250K" },
++         { "-0.6",  "9800K" },
++         { "-0.7", "10350K" },
++         { "-0.8", "10900K" },
++         { "-0.9", "11450K" },
++         { "-1.0", "12000K（最冷）"       },
++         { NULL, NULL },
++      },
++      "0"
++   },
++   {
++      "sameboy_border",
++      "视频 - 显示边框",
++      "显示边框",
++      "定义何时在内容周围显示屏幕边框。",
++      NULL,
++      "video",
++      {
++         { "always",              "始终显示"               },
++         { "Super Game Boy only", "仅 Super Game Boy"      },
++         { "never",               "禁用"                   },
++         { NULL, NULL },
++      },
++      "Super Game Boy only"
++   },
++   {
++      "sameboy_high_pass_filter_mode",
++      "音频 - 高通滤波器",
++      "高通滤波器",
++      "对音频输出应用滤波器，消除由直流偏移引起的某些爆音。如果禁用，声音将按 Game Boy APU 原始输出渲染，但在模拟器暂停或恢复时会听到爆音。「精确」将应用全局滤波器，消除爆音的同时也会降低低频。「保持波形」仅对直流偏移应用滤波器。",
++      NULL,
++      "audio",
++      {
++         { "accurate",         "精确"               },
++         { "remove dc offset", "保持波形"            },
++         { "off",              "禁用"               },
++         { NULL, NULL },
++      },
++      "accurate"
++   },
++   {
++      "sameboy_audio_interference",
++      "音频 - 干扰音量",
++      "干扰音量",
++      "控制由 Game Boy SoC 与系统扬声器之间的电气干扰引起的嗡嗡声效果的音量。",
++      NULL,
++      "audio",
++      {
++         { "0",   "0%"   },
++         { "5",   "5%"   },
++         { "10",  "10%"  },
++         { "15",  "15%"  },
++         { "20",  "20%"  },
++         { "25",  "25%"  },
++         { "30",  "30%"  },
++         { "35",  "35%"  },
++         { "40",  "40%"  },
++         { "45",  "45%"  },
++         { "50",  "50%"  },
++         { "55",  "55%"  },
++         { "60",  "60%"  },
++         { "65",  "65%"  },
++         { "70",  "70%"  },
++         { "75",  "75%"  },
++         { "80",  "80%"  },
++         { "85",  "85%"  },
++         { "90",  "90%"  },
++         { "95",  "95%"  },
++         { "100", "100%" },
++         { NULL, NULL },
++      },
++      "0"
++   },
++   {
++      "sameboy_rumble",
++      "输入 - 振动模式",
++      "振动模式",
++      "定义哪种类型的内容应触发振动效果。",
++      NULL,
++      "input",
++      {
++         { "all games",            "始终"                     },
++         { "rumble-enabled games", "仅支持振动的游戏"          },
++         { "never",                "从不"                     },
++         { NULL, NULL },
++      },
++      "rumble-enabled games"
++   },
++
++   {
++      "sameboy_link",
++      "系统 - 通讯线缆模拟",
++      "通讯线缆模拟",
++      "启用通讯线缆模拟，允许两台 Game Boy 系统之间进行通信和数据交换。",
++      NULL,
++      "system",
++      {
++         { "enabled",  "启用" },
++         { "disabled", "禁用" },
++         { NULL, NULL },
++      },
++      "enabled"
++   },
++   {
++      "sameboy_screen_layout",
++      "系统 - 屏幕布局",
++      "屏幕布局",
++      "当同时模拟两台系统时，此选项定义两个屏幕的相对位置。",
++      NULL,
++      "system",
++      {
++         { "top-down",   "上下排列" },
++         { "left-right", "左右排列" },
++         { NULL, NULL },
++      },
++      "top-down"
++   },
++   {
++      "sameboy_audio_output",
++      "系统 - 音频输出",
++      "音频输出",
++      "选择两台模拟的 Game Boy 系统中的哪一台输出音频。",
++      NULL,
++      "system",
++      {
++         { "Game Boy #1", NULL },
++         { "Game Boy #2", NULL },
++         { NULL, NULL },
++      },
++      "Game Boy #1"
++   },
++   {
++      "sameboy_model_1",
++      "系统 - Game Boy #1 的模拟机型（需要重启）",
++      "Game Boy #1 的模拟机型（需要重启）",
++      "选择 Game Boy #1 应在哪种系统机型上启动内容。某些游戏在特定机型上运行时可能会激活特殊的游戏内功能。此选项需要重启内容才能生效。",
++      NULL,
++      "system",
++      {
++         { "Auto",                 "自动检测 DMG/CGB"                       },
++         { "Auto (SGB)",           "自动检测 DMG/SGB/CGB"                   },
++         { "Game Boy",             "Game Boy (DMG-CPU B)"                    },
++         { "Game Boy Color C",     "Game Boy Color (CPU-CGB C)（实验性）"    },
++         { "Game Boy Color",       "Game Boy Color (CPU-CGB E)"              },
++         { "Game Boy Advance",     NULL },
++         { "Super Game Boy",       "Super Game Boy NTSC"                     },
++         { "Super Game Boy PAL",   NULL },
++         { "Super Game Boy 2",     NULL },
++         { NULL, NULL },
++      },
++      "Auto"
++   },
++   {
++      "sameboy_auto_sgb_model_1",
++      "系统 - Game Boy #1 自动检测的 SGB 机型（需要重启）",
++      "Game Boy #1 自动检测的 SGB 机型（需要重启）",
++      "指定当为 Game Boy #1 自动检测到 SGB 内容时，应模拟哪种 Super Game Boy 硬件机型。此选项需要重启内容才能生效。",
++      NULL,
++      "system",
++      {
++         { "Super Game Boy",       "Super Game Boy NTSC" },
++         { "Super Game Boy PAL",   NULL },
++         { "Super Game Boy 2",     NULL },
++         { NULL, NULL },
++      },
++      "Super Game Boy"
++   },
++   {
++      "sameboy_model_2",
++      "系统 - Game Boy #2 的模拟机型（需要重启）",
++      "Game Boy #2 的模拟机型（需要重启）",
++      "选择 Game Boy #2 应在哪种系统机型上启动内容。某些游戏在特定机型上运行时可能会激活特殊的游戏内功能。此选项需要重启内容才能生效。",
++      NULL,
++      "system",
++      {
++         { "Auto",                 "自动检测 DMG/CGB"                       },
++         { "Auto (SGB)",           "自动检测 DMG/SGB/CGB"                   },
++         { "Game Boy",             "Game Boy (DMG-CPU B)"                    },
++         { "Game Boy Color C",     "Game Boy Color (CPU-CGB C)（实验性）"    },
++         { "Game Boy Color",       "Game Boy Color (CPU-CGB E)"              },
++         { "Game Boy Advance",     NULL },
++         { "Super Game Boy",       "Super Game Boy NTSC"                     },
++         { "Super Game Boy PAL",   NULL },
++         { "Super Game Boy 2",     NULL },
++         { NULL, NULL },
++      },
++      "Auto"
++   },
++   {
++      "sameboy_auto_sgb_model_2",
++      "系统 - Game Boy #2 自动检测的 SGB 机型（需要重启）",
++      "Game Boy #2 自动检测的 SGB 机型（需要重启）",
++      "指定当为 Game Boy #2 自动检测到 SGB 内容时，应模拟哪种 Super Game Boy 硬件机型。此选项需要重启内容才能生效。",
++      NULL,
++      "system",
++      {
++         { "Super Game Boy",       "Super Game Boy NTSC" },
++         { "Super Game Boy PAL",   NULL },
++         { "Super Game Boy 2",     NULL },
++         { NULL, NULL },
++      },
++      "Super Game Boy"
++   },
++   {
++      "sameboy_mono_palette_1",
++      "视频 - Game Boy #1 的 GB 单色调色板",
++      "Game Boy #1 的 GB 单色调色板",
++      "选择在 Game Boy #1 上玩 Game Boy 游戏时使用的调色板。",
++      NULL,
++      "video",
++      {
++         { "greyscale", "灰度"                     },
++         { "lime",      "青柠（Game Boy）"         },
++         { "olive",     "橄榄绿（Game Boy Pocket）" },
++         { "teal",      "蓝绿色（Game Boy Light）"  },
++         { NULL, NULL },
++      },
++      "greyscale"
++   },
++   {
++      "sameboy_mono_palette_2",
++      "视频 - Game Boy #2 的 GB 单色调色板",
++      "Game Boy #2 的 GB 单色调色板",
++      "选择在 Game Boy #2 上玩 Game Boy 游戏时使用的调色板。",
++      NULL,
++      "video",
++      {
++         { "greyscale", "灰度"                     },
++         { "lime",      "青柠（Game Boy）"         },
++         { "olive",     "橄榄绿（Game Boy Pocket）" },
++         { "teal",      "蓝绿色（Game Boy Light）"  },
++         { NULL, NULL },
++      },
++      "greyscale"
++   },
++   {
++      "sameboy_color_correction_mode_1",
++      "视频 - Game Boy #1 的 GBC 色彩校正",
++      "Game Boy #1 的 GBC 色彩校正",
++      "定义在 Game Boy #1 上玩 Game Boy Color 游戏时应应用哪种色彩校正类型。",
++      NULL,
++      "video",
++      {
++         { "emulate hardware",    "现代 - 平衡"               },
++         { "accurate",            "现代 - 精确"               },
++         { "preserve brightness", "现代 - 增强对比度"          },
++         { "reduce contrast",     "降低对比度"                 },
++         { "correct curves",      "校正色彩曲线"               },
++         { "harsh reality",       "真实还原（低对比度）"        },
++         { "off",                 "禁用"                       },
++         { NULL, NULL },
++      },
++      "emulate hardware"
++   },
++   {
++      "sameboy_color_correction_mode_2",
++      "视频 - Game Boy #2 的 GBC 色彩校正",
++      "Game Boy #2 的 GBC 色彩校正",
++      "定义在 Game Boy #2 上玩 Game Boy Color 游戏时应应用哪种色彩校正类型。",
++      NULL,
++      "video",
++      {
++         { "emulate hardware",    "现代 - 平衡"               },
++         { "accurate",            "现代 - 精确"               },
++         { "preserve brightness", "现代 - 增强对比度"          },
++         { "reduce contrast",     "降低对比度"                 },
++         { "correct curves",      "校正色彩曲线"               },
++         { "harsh reality",       "真实还原（低对比度）"        },
++         { "off",                 "禁用"                       },
++         { NULL, NULL },
++      },
++      "emulate hardware"
++   },
++   {
++      "sameboy_light_temperature_1",
++      "视频 - Game Boy #1 的环境光色温",
++      "Game Boy #1 的环境光色温",
++      "通过设置应用于 Game Boy #1 屏幕的用户控制色温，模拟环境光对非背光 Game Boy 屏幕的影响。此选项在原始 Game Boy (DMG) 模拟机型上运行内容时无效。",
++      NULL,
++      "video",
++      {
++         { "1.0",   "1000K（最暖）"       },
++         { "0.9",   "1550K" },
++         { "0.8",   "2100K" },
++         { "0.7",   "2650K" },
++         { "0.6",   "3200K" },
++         { "0.5",   "3750K" },
++         { "0.4",   "4300K" },
++         { "0.3",   "4850K" },
++         { "0.2",   "5400K" },
++         { "0.1",   "5950K" },
++         { "0",     "6500K（中性白）" },
++         { "-0.1",  "7050K" },
++         { "-0.2",  "7600K" },
++         { "-0.3",  "8150K" },
++         { "-0.4",  "8700K" },
++         { "-0.5",  "9250K" },
++         { "-0.6",  "9800K" },
++         { "-0.7", "10350K" },
++         { "-0.8", "10900K" },
++         { "-0.9", "11450K" },
++         { "-1.0", "12000K（最冷）"       },
++         { NULL, NULL },
++      },
++      "0"
++   },
++   {
++      "sameboy_light_temperature_2",
++      "视频 - Game Boy #2 的环境光色温",
++      "Game Boy #2 的环境光色温",
++      "通过设置应用于 Game Boy #2 屏幕的用户控制色温，模拟环境光对非背光 Game Boy 屏幕的影响。此选项在原始 Game Boy (DMG) 模拟机型上运行内容时无效。",
++      NULL,
++      "video",
++      {
++         { "1.0",   "1000K（最暖）"       },
++         { "0.9",   "1550K" },
++         { "0.8",   "2100K" },
++         { "0.7",   "2650K" },
++         { "0.6",   "3200K" },
++         { "0.5",   "3750K" },
++         { "0.4",   "4300K" },
++         { "0.3",   "4850K" },
++         { "0.2",   "5400K" },
++         { "0.1",   "5950K" },
++         { "0",     "6500K（中性白）" },
++         { "-0.1",  "7050K" },
++         { "-0.2",  "7600K" },
++         { "-0.3",  "8150K" },
++         { "-0.4",  "8700K" },
++         { "-0.5",  "9250K" },
++         { "-0.6",  "9800K" },
++         { "-0.7", "10350K" },
++         { "-0.8", "10900K" },
++         { "-0.9", "11450K" },
++         { "-1.0", "12000K（最冷）"       },
++         { NULL, NULL },
++      },
++      "0"
++   },
++   {
++      "sameboy_high_pass_filter_mode_1",
++      "音频 - Game Boy #1 的高通滤波器",
++      "Game Boy #1 的高通滤波器",
++      "对 Game Boy #1 的音频输出应用滤波器，消除由直流偏移引起的某些爆音。如果禁用，声音将按 Game Boy APU 原始输出渲染，但在模拟器暂停或恢复时会听到爆音。「精确」将应用全局滤波器，消除爆音的同时也会降低低频。「保持波形」仅对直流偏移应用滤波器。",
++      NULL,
++      "audio",
++      {
++         { "accurate",         "精确"               },
++         { "remove dc offset", "保持波形"            },
++         { "off",              "禁用"               },
++         { NULL, NULL },
++      },
++      "accurate"
++   },
++   {
++      "sameboy_high_pass_filter_mode_2",
++      "音频 - Game Boy #2 的高通滤波器",
++      "Game Boy #2 的高通滤波器",
++      "对 Game Boy #2 的音频输出应用滤波器，消除由直流偏移引起的某些爆音。如果禁用，声音将按 Game Boy APU 原始输出渲染，但在模拟器暂停或恢复时会听到爆音。「精确」将应用全局滤波器，消除爆音的同时也会降低低频。「保持波形」仅对直流偏移应用滤波器。",
++      NULL,
++      "audio",
++      {
++         { "accurate",         "精确"               },
++         { "remove dc offset", "保持波形"            },
++         { "off",              "禁用"               },
++         { NULL, NULL },
++      },
++      "accurate"
++   },
++   {
++      "sameboy_audio_interference_1",
++      "音频 - Game Boy #1 的干扰音量",
++      "Game Boy #1 的干扰音量",
++      "控制 Game Boy #1 上由 Game Boy SoC 与系统扬声器之间的电气干扰引起的嗡嗡声效果的音量。",
++      NULL,
++      "audio",
++      {
++         { "0",   "0%"   },
++         { "5",   "5%"   },
++         { "10",  "10%"  },
++         { "15",  "15%"  },
++         { "20",  "20%"  },
++         { "25",  "25%"  },
++         { "30",  "30%"  },
++         { "35",  "35%"  },
++         { "40",  "40%"  },
++         { "45",  "45%"  },
++         { "50",  "50%"  },
++         { "55",  "55%"  },
++         { "60",  "60%"  },
++         { "65",  "65%"  },
++         { "70",  "70%"  },
++         { "75",  "75%"  },
++         { "80",  "80%"  },
++         { "85",  "85%"  },
++         { "90",  "90%"  },
++         { "95",  "95%"  },
++         { "100", "100%" },
++         { NULL, NULL },
++      },
++      "0"
++   },
++   {
++      "sameboy_audio_interference_2",
++      "音频 - Game Boy #2 的干扰音量",
++      "Game Boy #2 的干扰音量",
++      "控制 Game Boy #2 上由 Game Boy SoC 与系统扬声器之间的电气干扰引起的嗡嗡声效果的音量。",
++      NULL,
++      "audio",
++      {
++         { "0",   "0%"   },
++         { "5",   "5%"   },
++         { "10",  "10%"  },
++         { "15",  "15%"  },
++         { "20",  "20%"  },
++         { "25",  "25%"  },
++         { "30",  "30%"  },
++         { "35",  "35%"  },
++         { "40",  "40%"  },
++         { "45",  "45%"  },
++         { "50",  "50%"  },
++         { "55",  "55%"  },
++         { "60",  "60%"  },
++         { "65",  "65%"  },
++         { "70",  "70%"  },
++         { "75",  "75%"  },
++         { "80",  "80%"  },
++         { "85",  "85%"  },
++         { "90",  "90%"  },
++         { "95",  "95%"  },
++         { "100", "100%" },
++         { NULL, NULL },
++      },
++      "0"
++   },
++   {
++      "sameboy_rumble_1",
++      "输入 - Game Boy #1 的振动模式",
++      "Game Boy #1 的振动模式",
++      "定义在 Game Boy #1 上玩时哪种类型的内容应触发振动效果。",
++      NULL,
++      "input",
++      {
++         { "all games",            "始终"                     },
++         { "rumble-enabled games", "仅支持振动的游戏"          },
++         { "never",                "从不"                     },
++         { NULL, NULL },
++      },
++      "rumble-enabled games"
++   },
++   {
++      "sameboy_rumble_2",
++      "输入 - Game Boy #2 的振动模式",
++      "Game Boy #2 的振动模式",
++      "定义在 Game Boy #2 上玩时哪种类型的内容应触发振动效果。",
++      NULL,
++      "input",
++      {
++         { "all games",            "始终"                     },
++         { "rumble-enabled games", "仅支持振动的游戏"          },
++         { "never",                "从不"                     },
++         { NULL, NULL },
++      },
++      "rumble-enabled games"
++   },
++
++   { NULL, NULL, NULL, NULL, NULL, NULL, {{0}}, NULL },
++};
++
++struct retro_core_options_v2 options_chs = {
++   option_cats_chs,
++   option_defs_chs
++};
++
+ /* RETRO_LANGUAGE_ESPERANTO */
+ 
+ /* RETRO_LANGUAGE_POLISH */

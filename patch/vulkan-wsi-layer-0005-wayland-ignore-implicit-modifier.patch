@@ -1,0 +1,20 @@
+Wayland backend: ignore formats offered only with DRM_FORMAT_MOD_INVALID (an
+implicit modifier). libmali reports that modifier as supported, so the layer
+listed such formats, e.g. B8G8R8A8 under Sway, but vkCreateSwapchainKHR then
+failed: images are always created with an explicit modifier.
+
+--- a/wsi/wayland/surface.cpp
++++ b/wsi/wayland/surface.cpp
+@@ -72,6 +72,12 @@
+    format.fourcc = drm_format;
+    format.modifier = (static_cast<uint64_t>(modifier_hi) << 32) | modifier_low;
+ 
++   /* Implicit modifier: swapchain images always have an explicit one, so it cannot be used. */
++   if (format.modifier == DRM_FORMAT_MOD_INVALID)
++   {
++      return;
++   }
++
+    if (!drm_supported_formats->is_out_of_memory)
+    {
+       drm_supported_formats->is_out_of_memory = !drm_supported_formats->formats->try_push_back(format);

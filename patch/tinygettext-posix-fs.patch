@@ -1,0 +1,32 @@
+diff --git a/src/unix_file_system.cpp b/src/unix_file_system.cpp
+index ad3b249..e43ec69 100644
+--- a/src/unix_file_system.cpp
++++ b/src/unix_file_system.cpp
+@@ -19,7 +19,6 @@
+ 
+ #include "tinygettext/unix_file_system.hpp"
+ 
+-#include <filesystem>
+ #include <fstream>
+ 
+ #ifdef WIN32
+@@ -40,9 +39,17 @@ std::vector<std::string>
+ UnixFileSystem::open_directory(const std::string& pathname)
+ {
+   std::vector<std::string> files;
+-  for(auto const& p : std::filesystem::directory_iterator(pathname))
++  DIR* dir = opendir(pathname.c_str());
++  if (dir)
+   {
+-    files.push_back(p.path().filename().string());
++    struct dirent* entry;
++    while ((entry = readdir(dir)) != nullptr)
++    {
++      std::string name = entry->d_name;
++      if (name != "." && name != "..")
++        files.push_back(name);
++    }
++    closedir(dir);
+   }
+   return files;
+ }
