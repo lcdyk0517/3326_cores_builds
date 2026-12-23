@@ -56,26 +56,32 @@ put_ini() {
   fi
 }
 
+# The speed settings for the RK3326. The template has them already; this brings
+# an INI from an older version up to date, once, so a setting the player changes
+# afterwards stays changed. Raise PROFILE when the list changes.
+PROFILE=2
 apply_performance() {
-  # Performance-first profile for RK3326: Vulkan, native resolution, no vsync,
-  # EE 3, fast CDVD, threaded VU1; one frame of accuracy traded for speed.
-  put_ini EmuCore/GS Renderer 14
-  put_ini EmuCore/GS Vsync false
-  put_ini EmuCore/GS VsyncEnable false
-  put_ini EmuCore/GS Upscaler 0
+  [ "$(cat "$DATA/.speed-profile" 2>/dev/null)" = "$PROFILE" ] && return
   put_ini EmuCore/GS upscale_multiplier 1
+  put_ini EmuCore/GS VsyncEnable false
   put_ini EmuCore/GS PrecompilePipelines true
   put_ini EmuCore/GS SkipDuplicateFrames true
-  put_ini EmuCore/GS extrathreads 3
   put_ini EmuCore/GS texture_preloading 2
-  put_ini EmuCore/Speedhacks EECycleRate 3
+  # Splitting the graphics thread only costs time on four cores. The VU1 and IOP
+  # threads are left to ARMSX2, which turns them on where they help.
+  put_ini EmuCore/GS GSSplitChoice 2
+  put_ini EmuCore/Speedhacks VU1ThreadChoice 0
+  put_ini EmuCore/Speedhacks IOPThreadChoice 0
+  # Keep the IOP thread close to the EE. With ARMSX2's own value, a whole frame,
+  # Metal Slug Anthology hangs before its menu. The mark keeps ARMSX2 from
+  # taking this value for its old default and raising it.
+  put_ini EmuCore/Speedhacks iopThreadLag 24576
+  put_ini UI IopThreadLagMigrated true
+  put_ini EmuCore/Speedhacks EECycleRate 0
   put_ini EmuCore/Speedhacks fastCDVD true
-  put_ini EmuCore/Speedhacks vuThread true
   put_ini EmuCore/Speedhacks WaitLoop true
   put_ini EmuCore/Speedhacks IntcStat true
-  put_ini EmuCore EnableCheats false
-  put_ini EmuCore EnableThreadPinning false
-  put_ini EmuCore EnablePrimeCorePlacement true
+  echo "$PROFILE" > "$DATA/.speed-profile"
 }
 
 repair_ini() {
