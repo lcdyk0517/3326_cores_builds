@@ -193,7 +193,8 @@ build_version "v2.0" "0" "" "-DUSE_VULKAN=ON" \
 build_version "v2.7" "1" "" "-DUSE_VULKAN=ON" \
     "${ROOT_DIR}/patch/flycast-v2.7.patch" \
     "${ROOT_DIR}/patch/flycast-v2.7-speed.patch" \
-    "${ROOT_DIR}/patch/flycast-v2.7-input.patch"
+    "${ROOT_DIR}/patch/flycast-v2.7-input.patch" \
+    "${ROOT_DIR}/patch/flycast-v2.7-vulkan-depth.patch"
 
 echo "=== All flycast builds complete ==="
 ls -lh "${OUTPUT_DIR}"/flycast-*
