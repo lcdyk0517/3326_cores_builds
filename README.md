@@ -23,7 +23,7 @@ Install the host dependencies (the GCC 14 packages are for the glibc recipes):
 sudo apt update
 sudo apt install build-essential git cmake ninja-build pkg-config \
   autoconf automake libtool autotools-dev bison flex gawk texinfo \
-  python3 perl curl wget ca-certificates patch unzip xz-utils bzip2 \
+  python3 perl curl wget ca-certificates patch unzip xz-utils bzip2 clang lld \
   bsdextrautils ccache gettext libvulkan-dev libsoxr-dev rustup \
   gcc-14-aarch64-linux-gnu g++-14-aarch64-linux-gnu \
   gcc-14-arm-linux-gnueabihf g++-14-arm-linux-gnueabihf
