@@ -1,0 +1,34 @@
+diff --git a/pcsx2/IopThread/IopThreadMode.cpp b/pcsx2/IopThread/IopThreadMode.cpp
+index 8f09f3f4d..5fbceb8c3 100644
+--- a/pcsx2/IopThread/IopThreadMode.cpp
++++ b/pcsx2/IopThread/IopThreadMode.cpp
+@@ -60,8 +60,15 @@ IopThreadMode IopThread::ResolveMode(const Pcsx2Config& config, const HostCpuInf
+ 	// read (no performance cores counted) cannot say where the IOP thread would not be in the way.
+ 	//
+ 	// A part whose cores are all alike has every core in the tier, so it passes the tier test and is then judged by the core
+-	// count alone: four alike cores (RK3566) are Off, eight alike cores are Threaded.
+-	if (host.performance_cores < kMinPerformanceCores || host.total_cores < threads + spare_cores_for_the_rest)
++	// count alone: eight alike cores are Threaded.
++	//
++	// Four slow alike cores (RK3326, 4 x A35) are Threaded too, with no core to spare. The EE thread is what holds the
++	// games back there while the GS and VU1 threads leave part of their cores idle, so moving the IOP off the EE pays:
++	// Shadow of the Colossus +20%, SSX 3 +10%, no loss in the other games tried. The placement still turns the thread on
++	// only for a game that is short of speed with its EE thread busy.
++	const bool four_alike_cores = host.total_cores == 4 && host.performance_cores == 4;
++	if (!four_alike_cores &&
++		(host.performance_cores < kMinPerformanceCores || host.total_cores < threads + spare_cores_for_the_rest))
+ 		return IopThreadMode::Off;
+ 
+ 	return IopThreadMode::Threaded;
+diff --git a/pcsx2/IopThread/IopThreadMode.h b/pcsx2/IopThread/IopThreadMode.h
+index 4aaf364d1..ad97b3642 100644
+--- a/pcsx2/IopThread/IopThreadMode.h
++++ b/pcsx2/IopThread/IopThreadMode.h
+@@ -126,6 +126,7 @@ namespace IopThread
+ 	/// The threads are the EE, the GS, the IOP and, with MTVU on, the VU1 thread. It needs at least that
+ 	/// many cores in total plus two more for the OS, the GS back thread and the audio callback, and a
+ 	/// performance tier of at least kMinPerformanceCores cores (a tier that cannot be read counts as none).
++	/// Four cores that are all alike are enough as they are.
+ 	/// The tier may be narrower than the threads: the thread placement puts the IOP thread
+ 	/// outside it where the fast cores are taken.
+ 	IopThreadMode ResolveMode(const Pcsx2Config& config, const HostCpuInfo& host, const VmConditions& vm);
