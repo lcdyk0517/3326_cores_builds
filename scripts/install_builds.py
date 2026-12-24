@@ -188,6 +188,14 @@ class Installer:
                             raise ValueError(f"Unsupported archive member: {item.name}")
                         names.add(item.name)
                         self.add(packages[-1], f"opt/{dest}/{name}", member=item.name, mode=item.mode & 0o777)
+        # The settings PPSSPP was tested with go along with it. The console copies them next to the
+        # games on its first boot, from the directory for its number of sticks. The launcher keeps the
+        # current ones in ppsspp.ini.sdl.
+        if (out / "opt/ppsspp-64/PPSSPPSDL").is_file():
+            for sticks in ("dualJoy", "noneJoy"):
+                for name in ("ppsspp.ini", "ppsspp.ini.sdl"):
+                    self.add(self.source / "scripts/ppsspp-defaults/ppsspp.ini",
+                             f"home/ark/.quirks/{sticks}/{name}", mode=0o755)
         for version in ("sdl2", "sdl3"):
             for bits, arch in (("32", "arm-linux-gnueabihf"), ("64", "aarch64-linux-gnu")):
                 for file in sorted((out / "opt" / version / bits).glob("*")):
@@ -264,7 +272,8 @@ def main():
         if not args.dry_run:
             apply(actions)
         print(f"{'Would install' if args.dry_run else 'Installed'} {len(actions)} files into {installer.target}")
-        print("Missing build outputs are skipped; existing launchers and configuration are preserved.")
+        print("Missing build outputs are skipped; existing launchers and configuration are preserved,\n"
+              "except PPSSPP's default settings, which come from scripts/ppsspp-defaults/ppsspp.ini.")
     except (OSError, ValueError, tarfile.TarError, lzma.LZMAError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1

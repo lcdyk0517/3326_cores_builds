@@ -28,7 +28,7 @@ LLVM_STRIP="/usr/lib/llvm-21/bin/llvm-strip"
 # console_detect itself and turns the image in the app.
 SDL3_STAGE="${ROOT_DIR}/output/sdl3-stage"
 
-PPSSPP_BASE="267700baf996270cbc17dc8df31d6f817f6a25b2"  # v2.0.1
+PPSSPP_BASE="facf1f401c5fe1cf56c66463352c80ec1f2f7419"  # v2.0.2
 PPSSPP_2021_BASE="ce0a45cf0fcdd5bebf32208b9998f68dfc1107b7"
 FFMPEG_2021_BASE="a5baf97df4579b4614cd5e643241c7acfc36b0c4"
 
@@ -105,14 +105,18 @@ add_gamepad_mapping() {
 }
 
 build_ppsspp() {
-    local version="$1" base source_dir patch_file output_name binary test_target
+    local version="$1" base source_dir patch_file extra_patch output_name binary test_target
+    local extra_patches=()
     local component ffmpeg_dir actual submodule_status
+    local profile=""
     local extra_cmake_args=()
     case "${version}" in
         modern)
             base="${PPSSPP_BASE}"
-            source_dir="${ROOT_DIR}/ppsspp-v2.0.1"
+            source_dir="${ROOT_DIR}/ppsspp-v2.0.2"
             patch_file="${ROOT_DIR}/patch/ppsspp.patch"
+            # FFmpeg's own NEON code, from the same FFmpeg release as the bundled one (3.0.2)
+            extra_patches+=("${ROOT_DIR}/patch/ppsspp-ffmpeg-neon.patch")
             output_name=ppsspp-64
             binary=PPSSPPGold
             test_target=PPSSPPUnitTest
@@ -120,14 +124,22 @@ build_ppsspp() {
                 "Run scripts/build_sdl3.sh first: it installs the SDL3 stage to build against."
             require_file "${SYSROOT}/usr/lib/cmake/SDL3_ttf/SDL3_ttfConfig.cmake" "The SDK's SDL3_ttf package is required to build against."
             require_file "${SYSROOT}/usr/lib/libSDL3_ttf.so.0" "The SDK's SDL3_ttf library is required to link against."
+            # Clang profile of PPSSPP itself, about 20% faster with ThinLTO. It's from a build with
+            # -fprofile-instr-generate -fprofile-update=atomic that ran ten games on the console,
+            # half a minute each (Vulkan). Code that changed since is just built without it, so it only
+            # needs a new one when the speed gain gets lost.
+            profile="${ROOT_DIR}/patch/ppsspp.profdata.xz"
+            require_file "${profile}" "The PPSSPP profile is required."
+            command -v xz >/dev/null || fail "Missing build tool: xz"
             extra_cmake_args+=(
+                "-DPPSSPP_PROFILE:FILEPATH=${source_dir}/build-rk3326-vulkan/ppsspp.profdata"
                 "-DSDL3_DIR=${SDL3_STAGE}/lib/cmake/SDL3"
                 "-DSDL3_ttf_DIR=${SYSROOT}/usr/lib/cmake/SDL3_ttf"
                 # An empty override selects modern PPSSPP's bundled ext/ffmpeg-build.
                 "-DFFMPEG_DIR:PATH="
                 # The toolchain's linker flags, spelled out so that an earlier configure of
                 # this build tree cannot leave a different value in the cache.
-                "-DCMAKE_EXE_LINKER_FLAGS=--ld-path=/usr/bin/aarch64-linux-gnu-ld.bfd -Wl,-rpath-link,${SYSROOT}/usr/lib/aarch64-linux-gnu -Wl,-rpath-link,${SYSROOT}/lib/aarch64-linux-gnu"
+                "-DCMAKE_EXE_LINKER_FLAGS=--ld-path=/usr/bin/aarch64-linux-gnu-ld.bfd -L${SYSROOT}/usr/lib/aarch64-linux-gnu -Wl,-rpath-link,${SYSROOT}/usr/lib/aarch64-linux-gnu -Wl,-rpath-link,${SYSROOT}/lib/aarch64-linux-gnu"
             )
             ;;
         2021)
@@ -154,6 +166,10 @@ build_ppsspp() {
     require_file "${patch_file}" "The canonical version-specific patch is required."
     prepare_source "${source_dir}" "${base}"
     apply_patch "${source_dir}" "${patch_file}"
+    for extra_patch in "${extra_patches[@]}"; do
+        require_file "${extra_patch}" "The PPSSPP patches are required."
+        apply_patch "${source_dir}" "${extra_patch}"
+    done
 
     # Never force checkout, reset or replace dependencies with their latest heads.
     if [ "${PPSSPP_SKIP_SUBMODULE_UPDATE:-0}" != 1 ] && \
@@ -195,6 +211,10 @@ build_ppsspp() {
     if [ -f "${build_dir}/CMakeCache.txt" ]; then
         grep -Eq "^CMAKE_TOOLCHAIN_FILE:[A-Z]+=${TOOLCHAIN}\$" "${build_dir}/CMakeCache.txt" || \
             fail "${build_dir} uses a different toolchain; move it aside manually before retrying"
+    fi
+    if [ -n "${profile}" ]; then
+        mkdir -p "${build_dir}"
+        xz -dc "${profile}" > "${build_dir}/ppsspp.profdata"
     fi
     cmake -S "${source_dir}" -B "${build_dir}" -G Ninja \
         "-DCMAKE_TOOLCHAIN_FILE:FILEPATH=${TOOLCHAIN}" \

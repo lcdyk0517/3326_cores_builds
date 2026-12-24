@@ -167,6 +167,22 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.image("opt/ppsspp/assets/font.ttf").read_bytes(), b"asset")
         self.assertFalse(self.image("opt/ppsspp/test.tar.gz").exists())
 
+    def test_ppsspp_default_settings_come_with_its_build(self):
+        self.file(self.source / "scripts/ppsspp-defaults/ppsspp.ini", b"tested", mode=0o644)
+        self.file(self.source / "output/64/snes9x_libretro.so")
+        base = "home/ark/.quirks/"
+        controls = self.file(self.image(base + "dualJoy/controls.ini"), b"mine")
+        old = self.file(self.image(base + "dualJoy/ppsspp.ini.sdl"), b"old")
+        # Without a new PPSSPP, its settings stay as they are.
+        installer.apply(self.plan())
+        self.assertEqual(old.read_bytes(), b"old")
+        self.file(self.source / "output/opt/ppsspp-64/PPSSPPSDL")
+        installer.apply(self.plan())
+        for sticks in ("dualJoy", "noneJoy"):
+            for name in ("ppsspp.ini", "ppsspp.ini.sdl"):
+                self.assertEqual(self.image(f"{base}{sticks}/{name}").read_bytes(), b"tested")
+        self.assertEqual(controls.read_bytes(), b"mine")
+
     def test_unsafe_archive_rejected_before_any_copy(self):
         for name, kind in (("assets/../../escape", tarfile.REGTYPE), ("assets/link", tarfile.SYMTYPE)):
             with self.subTest(name=name):
