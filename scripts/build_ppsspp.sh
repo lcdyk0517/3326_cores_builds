@@ -105,7 +105,8 @@ add_gamepad_mapping() {
 }
 
 build_ppsspp() {
-    local version="$1" base source_dir patch_file output_name binary test_target
+    local version="$1" base source_dir patch_file extra_patch output_name binary test_target
+    local extra_patches=()
     local component ffmpeg_dir actual submodule_status
     local profile=""
     local extra_cmake_args=()
@@ -114,6 +115,8 @@ build_ppsspp() {
             base="${PPSSPP_BASE}"
             source_dir="${ROOT_DIR}/ppsspp-v2.0.2"
             patch_file="${ROOT_DIR}/patch/ppsspp.patch"
+            # FFmpeg's own NEON code, from the same FFmpeg release as the bundled one (3.0.2)
+            extra_patches+=("${ROOT_DIR}/patch/ppsspp-ffmpeg-neon.patch")
             output_name=ppsspp-64
             binary=PPSSPPGold
             test_target=PPSSPPUnitTest
@@ -163,6 +166,10 @@ build_ppsspp() {
     require_file "${patch_file}" "The canonical version-specific patch is required."
     prepare_source "${source_dir}" "${base}"
     apply_patch "${source_dir}" "${patch_file}"
+    for extra_patch in "${extra_patches[@]}"; do
+        require_file "${extra_patch}" "The PPSSPP patches are required."
+        apply_patch "${source_dir}" "${extra_patch}"
+    done
 
     # Never force checkout, reset or replace dependencies with their latest heads.
     if [ "${PPSSPP_SKIP_SUBMODULE_UPDATE:-0}" != 1 ] && \
