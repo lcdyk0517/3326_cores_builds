@@ -6,7 +6,7 @@ set -e
 source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 CORE_DIR="${ROOT_DIR}/dolphin"
 OUTPUT_DIR="${ROOT_DIR}/output/opt/dolphinsa"
-COMMIT="8d2ad1a662472955497e5bb79d7b9ec6999e1f0d"
+COMMIT="c3778d560a928eacb75afbe8db67cbdb7889ebd6"
 SYSROOT="$HOME/sdl2_xbuild/sysroot"
 LIBDIR="${SYSROOT}/usr/lib/aarch64-linux-gnu"
 CROSS="$HOME/libretro/cross-gcc14/usr/bin"
@@ -73,7 +73,7 @@ cmake -B build \
     -DENABLE_HEADLESS=ON \
     -DENABLE_EGL=ON \
     -DENABLE_EVDEV=ON \
-    -DLINUX_LOCAL_DEV=ON \
+    -Ddatadir=/opt/dolphin \
     -DENABLE_TESTS=OFF \
     -DENABLE_LLVM=OFF \
     -DENABLE_ANALYTICS=OFF \
@@ -84,6 +84,7 @@ cmake -B build \
     -DENABLE_NOGUI=ON \
     -DDISTRIBUTOR="dArkOS" \
     -DENABLE_ALSA=ON \
+    -DENABLE_CUBEB=OFF \
     -DENABLE_CLI_TOOL=OFF \
     -DENABLE_AUTOUPDATE=OFF \
     -DUSE_RETRO_ACHIEVEMENTS=OFF \

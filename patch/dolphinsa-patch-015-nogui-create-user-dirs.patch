@@ -2,10 +2,10 @@ Create the user directories (StateSaves, Cache, ...) in dolphin-nogui like Dolph
 otherwise saving a state into a fresh user directory fails silently.
 
 diff --git a/Source/Core/DolphinNoGUI/MainNoGUI.cpp b/Source/Core/DolphinNoGUI/MainNoGUI.cpp
-index 265ec40..3ace832 100644
+index 3bf40ea0d4..153ef27055 100644
 --- a/Source/Core/DolphinNoGUI/MainNoGUI.cpp
 +++ b/Source/Core/DolphinNoGUI/MainNoGUI.cpp
-@@ -278,6 +278,9 @@ int main(const int argc, char* argv[])
+@@ -269,6 +269,9 @@ int main(const int argc, char* argv[])
    const WindowSystemInfo wsi = s_platform->GetWindowSystemInfo();
  
    UICommon::SetUserDirectory(user_directory);

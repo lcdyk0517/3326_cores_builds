@@ -7,10 +7,10 @@ of two. On RK3326 this is +44% emulation speed in Mario Kart: Double Dash!! and 
 Honor: Frontline.
 
 diff --git a/Source/Core/Common/Arm64Emitter.cpp b/Source/Core/Common/Arm64Emitter.cpp
-index 51c9823..906fc2e 100644
+index 5404973fbc..3f87fa3402 100644
 --- a/Source/Core/Common/Arm64Emitter.cpp
 +++ b/Source/Core/Common/Arm64Emitter.cpp
-@@ -3268,6 +3268,14 @@ void ARM64FloatEmitter::UCVTF(u8 size, ARM64Reg Rd, ARM64Reg Rn, int scale)
+@@ -3235,6 +3235,14 @@ void ARM64FloatEmitter::UCVTF(u8 size, ARM64Reg Rd, ARM64Reg Rn, int scale)
  {
    EmitShiftImm(IsQuad(Rd), 1, size * 2 - scale, 0x1C, Rd, Rn);
  }
@@ -26,10 +26,10 @@ index 51c9823..906fc2e 100644
  {
    Emit2RegMisc(false, 0, MathUtil::IntLog2(dest_size) - 3, 0b10100, Rd, Rn);
 diff --git a/Source/Core/Common/Arm64Emitter.h b/Source/Core/Common/Arm64Emitter.h
-index d0c91ab..c0cdcc9 100644
+index d7fcd8ad85..f37151992c 100644
 --- a/Source/Core/Common/Arm64Emitter.h
 +++ b/Source/Core/Common/Arm64Emitter.h
-@@ -1295,6 +1295,9 @@ public:
+@@ -1278,6 +1278,9 @@ public:
    void FCVTN2(u8 dest_size, ARM64Reg Rd, ARM64Reg Rn);
    void FCVTZS(u8 size, ARM64Reg Rd, ARM64Reg Rn);
    void FCVTZU(u8 size, ARM64Reg Rd, ARM64Reg Rn);
@@ -40,29 +40,22 @@ index d0c91ab..c0cdcc9 100644
    void FMUL(u8 size, ARM64Reg Rd, ARM64Reg Rn, ARM64Reg Rm);
    void FNEG(u8 size, ARM64Reg Rd, ARM64Reg Rn);
 diff --git a/Source/Core/Core/PowerPC/JitArm64/Jit.cpp b/Source/Core/Core/PowerPC/JitArm64/Jit.cpp
-index aba9733..f891c53 100644
+index 25a5cb5879..eb055393e4 100644
 --- a/Source/Core/Core/PowerPC/JitArm64/Jit.cpp
 +++ b/Source/Core/Core/PowerPC/JitArm64/Jit.cpp
-@@ -4,6 +4,7 @@
- #include "Core/PowerPC/JitArm64/Jit.h"
- 
- #include <cstdio>
-+#include <vector>
- #include <optional>
- #include <span>
- #include <sstream>
-@@ -1176,24 +1177,49 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+@@ -1189,25 +1189,49 @@ bool JitArm64::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
    if (IsProfilingEnabled())
      ABI_CallFunction(&JitBlock::ProfileData::BeginProfiling, b->profile_data.get());
  
--  if (code_block.m_gqr_used.Count() == 1 && !js.pairedQuantizeAddresses.contains(js.blockStart))
+-  if (code_block.m_gqr_used.Count() == 1 &&
+-      !js.pairedQuantizeAddresses.TestBit(js.blockStart / sizeof(UGeckoInstruction)))
 +  // Assume that GQR values don't change often at runtime, like Jit64 does: every GQR the block
 +  // reads but doesn't write is treated as a constant, checked once at block entry, so that the
 +  // paired loads and stores using it can be inlined for its exact type and scale instead of
 +  // calling the generic quantize routines. If a check fails, the block is recompiled without
 +  // the assumption.
 +  js.constantGqrValid = BitSet8();
-+  if (!js.pairedQuantizeAddresses.contains(js.blockStart))
++  if (!js.pairedQuantizeAddresses.TestBit(js.blockStart / sizeof(UGeckoInstruction)))
    {
 -    int gqr = *code_block.m_gqr_used.begin();
 -    if (!code_block.m_gqr_modified[gqr] && !GQR(m_ppc_state, gqr))
@@ -111,7 +104,7 @@ index aba9733..f891c53 100644
    }
  
 diff --git a/Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStorePaired.cpp b/Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStorePaired.cpp
-index 31c1317..1a297a2 100644
+index 31c1317097..1a297a2cba 100644
 --- a/Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStorePaired.cpp
 +++ b/Source/Core/Core/PowerPC/JitArm64/JitArm64_LoadStorePaired.cpp
 @@ -11,6 +11,7 @@

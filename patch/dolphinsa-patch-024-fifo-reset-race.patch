@@ -1,0 +1,35 @@
+Dual core: when a game stops the graphics FIFO, wait until the video thread has finished its current
+command. Games reset the FIFO if the GPU doesn't respond in time, which happens on slow devices while
+many shaders are being compiled. The video thread then went on with garbage: "GFX FIFO: Unknown
+Opcode", for example after loading a state in Paper Mario: The Thousand-Year Door without a shader
+cache.
+
+diff --git a/Source/Core/VideoCommon/CommandProcessor.cpp b/Source/Core/VideoCommon/CommandProcessor.cpp
+index 1dbf466f1c..fec1fbff06 100644
+--- a/Source/Core/VideoCommon/CommandProcessor.cpp
++++ b/Source/Core/VideoCommon/CommandProcessor.cpp
+@@ -574,11 +574,20 @@ void CommandProcessorManager::SetCpStatusRegister()
+ void CommandProcessorManager::SetCpControlRegister()
+ {
+   // Just before disabling reads, give the GPU a chance to catch up.
+-  if (m_fifo.bFF_GPReadEnable.load(std::memory_order_relaxed) && !m_cp_ctrl_reg.GPReadEnable)
+-  {
++  const bool disable_reads =
++      m_fifo.bFF_GPReadEnable.load(std::memory_order_relaxed) && !m_cp_ctrl_reg.GPReadEnable;
++  if (disable_reads)
+     m_system.GetFifo().SyncGPUForRegisterAccess();
+-  }
+-  m_fifo.bFF_GPReadEnable.store(m_cp_ctrl_reg.GPReadEnable, std::memory_order_relaxed);
++
++  m_fifo.bFF_GPReadEnable.store(m_cp_ctrl_reg.GPReadEnable, std::memory_order_seq_cst);
++
++  // In dual core mode, the video thread may still be in the middle of a command. Games disable
++  // reads to change or reset the FIFO, also when the GPU didn't respond in time (for example
++  // because many shaders are being compiled). The video thread would then subtract what it has
++  // read from the new distance, and go on with garbage.
++  if (disable_reads && IsOnThread(m_system))
++    m_system.GetFifo().FlushGpu();
++
+   m_fifo.bFF_BPInt.store(m_cp_ctrl_reg.BPInt, std::memory_order_relaxed);
+   m_fifo.bFF_BPEnable.store(m_cp_ctrl_reg.BPEnable, std::memory_order_relaxed);
+   m_fifo.bFF_HiWatermarkInt.store(m_cp_ctrl_reg.FifoOverflowIntEnable, std::memory_order_relaxed);
