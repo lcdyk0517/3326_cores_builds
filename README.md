@@ -23,7 +23,7 @@ Install the host dependencies (the GCC 14 packages are for the glibc recipes):
 sudo apt update
 sudo apt install build-essential git cmake ninja-build pkg-config \
   autoconf automake libtool autotools-dev bison flex gawk texinfo \
-  python3 perl curl wget ca-certificates patch unzip xz-utils bzip2 \
+  python3 perl curl wget ca-certificates patch unzip xz-utils bzip2 clang lld \
   bsdextrautils ccache gettext libvulkan-dev libsoxr-dev rustup \
   gcc-14-aarch64-linux-gnu g++-14-aarch64-linux-gnu \
   gcc-14-arm-linux-gnueabihf g++-14-arm-linux-gnueabihf
@@ -136,8 +136,10 @@ layer wherever it already carries them; everything else goes to the layer that
 owns it. Existing files keep their permissions, and glibc stays under
 `/opt/glibc-2.42/`. The standalone Flycast builds are installed under the names
 the launchers use: `flycast-v2.0` as `flycast-2022` and `flycast-v2.7` as
-`flycast` (`flycast-r7` is not built here). Review the destination git diff
-before committing.
+`flycast` (`flycast-r7` is not built here). v2.7 keeps its settings in
+`emu-v2.7.cfg`, the others share `emu.cfg`; its defaults are in
+`patch/flycast-v2.7-defaults.patch`. Review the destination git diff before
+committing.
 
 ## Notes
 

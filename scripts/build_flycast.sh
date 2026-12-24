@@ -15,12 +15,21 @@ fi
 
 build_version() {
     local tag="$1"
-    local use_gcc9="$2"
+    local compiler="$2"        # gcc8, gcc9 or clang
     local out_suffix="$3"      # appended to the binary name ("" for the standard build)
     local extra_cmake="$4"     # extra cmake args; carries -DUSE_VULKAN=ON
     shift 4
 
-    echo "=== Building flycast ${tag} (GCC $( [ "$use_gcc9" = "1" ] && echo "9.2" || echo "8.3")) ==="
+    if [ "$compiler" = "clang" ]; then
+        for tool in clang clang++ xz; do
+            command -v "${tool}" >/dev/null || { echo "Error: ${tool} not found (clang 19 or later, lld and xz are required)" >&2; exit 1; }
+        done
+        LLVM_BIN="$(dirname "$(clang -print-prog-name=ld.lld)")"
+        require_file "${LLVM_BIN}/ld.lld" "Install the lld package of the same version as clang."
+        require_file "${ROOT_DIR}/patch/flycast-${tag}.profdata.xz" "The Flycast profile is required."
+    fi
+
+    echo "=== Building flycast ${tag} (${compiler}) ==="
     cd "${CORE_DIR}"
     git reset --hard HEAD 2>/dev/null || true
     git clean -fd 2>/dev/null || true
@@ -62,14 +71,44 @@ build_version() {
         cp "${ROOT_DIR}/patch/flycast-v2.7-zh_CN.po" "${ZH_PO}"
     fi
 
-    if [ "$use_gcc9" = "1" ]; then
+    if [ "$compiler" != "gcc8" ]; then
         setup_sdk_environment aarch64 gcc9
     else
         setup_sdk_environment aarch64
     fi
 
     # Write toolchain
-    if [ "$use_gcc9" = "1" ]; then
+    if [ "$compiler" = "clang" ]; then
+        # The C++ library of the SDK's GCC 8.3, clang's own linker
+        cat > ${CORE_DIR}/aarch64-toolchain.cmake << TCEOF
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR aarch64)
+set(SYSROOT "${SYSROOT}")
+set(CMAKE_C_COMPILER "$(command -v clang)")
+set(CMAKE_CXX_COMPILER "$(command -v clang++)")
+set(CMAKE_ASM_COMPILER "$(command -v clang)")
+set(CMAKE_C_COMPILER_TARGET aarch64-linux-gnu)
+set(CMAKE_CXX_COMPILER_TARGET aarch64-linux-gnu)
+set(CMAKE_ASM_COMPILER_TARGET aarch64-linux-gnu)
+set(GCC_INSTALL "--gcc-install-dir=${SDK_DIR}/gcc-aarch64/lib/gcc/aarch64-linux-gnu/8.3.0")
+set(CMAKE_C_FLAGS_INIT "\${GCC_INSTALL}")
+set(CMAKE_CXX_FLAGS_INIT "\${GCC_INSTALL}")
+set(CMAKE_ASM_FLAGS_INIT "\${GCC_INSTALL}")
+set(CMAKE_AR "${LLVM_BIN}/llvm-ar")
+set(CMAKE_RANLIB "${LLVM_BIN}/llvm-ranlib")
+set(CMAKE_STRIP "${LLVM_BIN}/llvm-strip")
+set(CMAKE_SYSROOT \${SYSROOT})
+set(CMAKE_FIND_ROOT_PATH \${SYSROOT})
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+set(PKG_CONFIG_EXECUTABLE "${PKG_CONFIG}")
+set(CMAKE_EXE_LINKER_FLAGS "--ld-path=${LLVM_BIN}/ld.lld -Wl,--gc-sections -L\${SYSROOT}/usr/lib/aarch64-linux-gnu -Wl,-rpath-link,\${SYSROOT}/usr/lib/aarch64-linux-gnu -Wl,-rpath-link,\${SYSROOT}/lib/aarch64-linux-gnu")
+set(CMAKE_SHARED_LINKER_FLAGS "\${CMAKE_EXE_LINKER_FLAGS}")
+set(CMAKE_CXX_STANDARD_LIBRARIES "-lstdc++fs")
+TCEOF
+    elif [ "$compiler" = "gcc9" ]; then
         cat > ${CORE_DIR}/aarch64-toolchain.cmake << TCEOF
 set(CMAKE_SYSTEM_NAME Linux)
 set(CMAKE_SYSTEM_PROCESSOR aarch64)
@@ -118,7 +157,7 @@ set(CMAKE_SHARED_LINKER_FLAGS "-B\${SYSROOT}/usr/lib/aarch64-linux-gnu/ -L\${SYS
 TCEOF
     fi
 
-    if [ "$use_gcc9" = "1" ]; then
+    if [ "$compiler" = "gcc9" ]; then
         cat > ${CORE_DIR}/gcc92-stringstream-compat.cpp << EOF
 #include <sstream>
 namespace std {
@@ -144,10 +183,25 @@ EOF
     # -O3 explicitly: Release would append -O3 anyway; keep march/mtune here so
     # the final -O flag is never in doubt.
     export CFLAGS="-O3 -march=armv8-a+crc -mtune=cortex-a35"
-    export CXXFLAGS="${CFLAGS}"
 
     rm -rf "build-aarch64${out_suffix}"
     local build_dir="build-aarch64${out_suffix}"
+    local openmp=ON
+    if [ "$compiler" = "clang" ]; then
+        # ThinLTO and the profile of 15 scenes from 14 games that ran on the console with Vulkan: 2-4% faster.
+        # The profile comes from this recipe with "-fprofile-generate -fprofile-update=atomic" instead of
+        # -fprofile-use. Code that changed since is built without it, so it only needs a new one when
+        # the speed gain gets lost. The profile must not depend on the source folder (static-func-...).
+        mkdir -p "${build_dir}"
+        xz -dc "${ROOT_DIR}/patch/flycast-${tag}.profdata.xz" > "${build_dir}/flycast.profdata"
+        CFLAGS="-O3 -mcpu=cortex-a35+crc+crypto -mno-outline-atomics -fno-plt -fno-strict-aliasing -flto=thin"
+        CFLAGS+=" -fprofile-use=${CORE_DIR}/${build_dir}/flycast.profdata -mllvm -static-func-full-module-prefix=false"
+        CFLAGS+=" -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin"
+        # Would need clang's own OpenMP library on the console
+        openmp=OFF
+    fi
+    export CXXFLAGS="${CFLAGS}"
+
     cmake -B "${build_dir}" \
         -DCMAKE_TOOLCHAIN_FILE=aarch64-toolchain.cmake \
         -DCMAKE_BUILD_TYPE=Release \
@@ -155,7 +209,7 @@ EOF
         -DARCHITECTURE=arm64 \
         -DUSE_GLES=ON \
         -DUSE_GLES2=OFF \
-        -DUSE_OPENMP=ON \
+        -DUSE_OPENMP=${openmp} \
         -DUSE_HOST_LIBZIP=ON \
         -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
         ${extra_cmake}
@@ -165,7 +219,9 @@ EOF
     # Copy output
     mkdir -p "${OUTPUT_DIR}"
     local strip_bin
-    if [ "$use_gcc9" = "1" ]; then
+    if [ "$compiler" = "clang" ]; then
+        strip_bin="${LLVM_BIN}/llvm-strip"
+    elif [ "$compiler" = "gcc9" ]; then
         strip_bin="${SDK_DIR}/gcc-aarch64-9.2/bin/aarch64-none-linux-gnu-strip"
     else
         strip_bin="${SDK_DIR}/gcc-aarch64/bin/aarch64-linux-gnu-strip"
@@ -184,12 +240,22 @@ EOF
 # (core/wsi/switcher.cpp).
 
 # Build v2.0 with GCC 8.3 + ALSA FIFO/time-stretch audio
-build_version "v2.0" "0" "" "-DUSE_VULKAN=ON" \
+build_version "v2.0" "gcc8" "" "-DUSE_VULKAN=ON" \
     "${ROOT_DIR}/patch/flycast-v2.0.patch" \
     "${ROOT_DIR}/patch/flycast-v2.0-soundtouch.patch"
 
-# Build v2.7 with GCC 9.2 + ALSA FIFO/time-stretch audio
-build_version "v2.7" "1" "" "-DUSE_VULKAN=ON" "${ROOT_DIR}/patch/flycast-v2.7.patch"
+# Build v2.7 with clang (ThinLTO, profile) + ALSA FIFO/time-stretch audio + speedups for the RK3326
+# (dynarec, wait loops, sound thread, fewer Vulkan draws)
+build_version "v2.7" "clang" "" "-DUSE_VULKAN=ON" \
+    "${ROOT_DIR}/patch/flycast-v2.7.patch" \
+    "${ROOT_DIR}/patch/flycast-v2.7-speed.patch" \
+    "${ROOT_DIR}/patch/flycast-v2.7-input.patch" \
+    "${ROOT_DIR}/patch/flycast-v2.7-vulkan-depth.patch" \
+    "${ROOT_DIR}/patch/flycast-v2.7-wince-idle.patch" \
+    "${ROOT_DIR}/patch/flycast-v2.7-vulkan-sort.patch" \
+    "${ROOT_DIR}/patch/flycast-v2.7-direct-memory.patch" \
+    "${ROOT_DIR}/patch/flycast-v2.7-fixed-registers.patch" \
+    "${ROOT_DIR}/patch/flycast-v2.7-defaults.patch"
 
 echo "=== All flycast builds complete ==="
 ls -lh "${OUTPUT_DIR}"/flycast-*
