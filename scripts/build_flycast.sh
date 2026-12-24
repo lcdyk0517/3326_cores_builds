@@ -254,6 +254,7 @@ build_version "v2.7" "clang" "" "-DUSE_VULKAN=ON" \
     "${ROOT_DIR}/patch/flycast-v2.7-wince-idle.patch" \
     "${ROOT_DIR}/patch/flycast-v2.7-vulkan-sort.patch" \
     "${ROOT_DIR}/patch/flycast-v2.7-direct-memory.patch" \
+    "${ROOT_DIR}/patch/flycast-v2.7-fixed-registers.patch" \
     "${ROOT_DIR}/patch/flycast-v2.7-defaults.patch"
 
 echo "=== All flycast builds complete ==="
