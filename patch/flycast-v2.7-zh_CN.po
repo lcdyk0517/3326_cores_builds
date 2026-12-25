@@ -815,6 +815,14 @@ msgstr "性能"
 msgid "Automatic Frame Skipping:"
 msgstr "自动跳帧："
 
+#: core/ui/settings_video.cpp:313
+msgid "Auto"
+msgstr "自动"
+
+#: core/ui/settings_video.cpp:313
+msgid "Maximum with OpenGL, disabled with Vulkan"
+msgstr "使用 OpenGL 时为最大，使用 Vulkan 时禁用"
+
 #: core/ui/settings_video.cpp:313 core/ui/settings_video.cpp:338
 #: core/ui/settings_network.cpp:89
 msgid "Disabled"
