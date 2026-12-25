@@ -25,6 +25,9 @@ GLIBC242="${GLIBC242_DIR:-/opt/glibc-2.42}"
 JOBS="${JOBS:-$(nproc)}"
 TRIPLET=aarch64-linux-gnu
 LIBDIR="/usr/lib/${TRIPLET}"
+SYSROOT="${ARMSX2_SYSROOT:-}"
+LIBDIR="${SYSROOT:+${SYSROOT}}/usr/lib/${TRIPLET}"
+INCLUDEDIR="${SYSROOT:+${SYSROOT}}/usr/include"
 BUILD="${SRC}/build-handheld"
 
 setup_glibc14_toolchain "${TRIPLET}"
@@ -37,7 +40,7 @@ missing=()
 for file in libudev.so libdbus-1.so libfontconfig.so libcurl.so libz.so libasound.so; do
     [ -f "${LIBDIR}/${file}" ] || missing+=("${file}")
 done
-[ -f /usr/include/vulkan/vulkan.h ] || missing+=(vulkan.h)
+[ -f "${INCLUDEDIR}/vulkan/vulkan.h" ] || missing+=(vulkan.h)
 if [ "${#missing[@]}" -ne 0 ]; then
     echo "Error: missing arm64 development files: ${missing[*]}. Install them with:" >&2
     echo "  sudo dpkg --add-architecture arm64 && sudo apt update" >&2
@@ -71,17 +74,36 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 ${extra}
 TCEOF
 }
+SYSROOT_CMAKE=""
+SYSROOT_FLAGS=""
+CLANG_SYSROOT_FLAGS=""
+if [ -n "${SYSROOT}" ]; then
+    SYSROOT_CMAKE="set(CMAKE_SYSROOT \"${SYSROOT}\")
+set(CMAKE_FIND_ROOT_PATH \"${SYSROOT}\")
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)"
+    SYSROOT_FLAGS="--sysroot=${SYSROOT}"
+    GCC14_DIR="$(ls -d "${SYSROOT}"/usr/lib/gcc/${TRIPLET}/* 2>/dev/null | head -1)"
+    [ -n "${GCC14_DIR}" ] && CLANG_SYSROOT_FLAGS="--sysroot=${SYSROOT} --gcc-install-dir=${GCC14_DIR}"
+fi
 CLANG_TOOLCHAIN="${ROOT_DIR}/build-deps/armsx2-clang.cmake"
 GCC_TOOLCHAIN="${ROOT_DIR}/build-deps/armsx2-gcc.cmake"
 mkdir -p "${ROOT_DIR}/build-deps"
 write_toolchain "${GCC_TOOLCHAIN}" "$(command -v "${TRIPLET}-gcc-14")" "$(command -v "${TRIPLET}-g++-14")" \
-    "$(command -v "${TRIPLET}-gcc-ar-14")" "$(command -v "${TRIPLET}-gcc-ranlib-14")" ""
+    "$(command -v "${TRIPLET}-gcc-ar-14")" "$(command -v "${TRIPLET}-gcc-ranlib-14")" "${SYSROOT_CMAKE}"
 write_toolchain "${CLANG_TOOLCHAIN}" "$(command -v clang)" "$(command -v clang++)" \
-    "${LLVM_BIN}/llvm-ar" "${LLVM_BIN}/llvm-ranlib" "set(CMAKE_C_COMPILER_TARGET ${TRIPLET})
+    "${LLVM_BIN}/llvm-ar" "${LLVM_BIN}/llvm-ranlib" "${SYSROOT_CMAKE}
+set(CMAKE_C_COMPILER_TARGET ${TRIPLET})
 set(CMAKE_CXX_COMPILER_TARGET ${TRIPLET})"
 
-export PKG_CONFIG_LIBDIR="${DEPS_DIR}/lib/pkgconfig:${DEPS_DIR}/share/pkgconfig:${LIBDIR}/pkgconfig:/usr/share/pkgconfig"
-export PKG_CONFIG_PATH="${PKG_CONFIG_LIBDIR}" PKG_CONFIG_SYSROOT_DIR=""
+if [ -n "${SYSROOT}" ]; then
+    export PKG_CONFIG_LIBDIR="${DEPS_DIR}/lib/pkgconfig:${DEPS_DIR}/share/pkgconfig:${LIBDIR}/pkgconfig:${SYSROOT}/usr/share/pkgconfig"
+    export PKG_CONFIG_PATH="${PKG_CONFIG_LIBDIR}" PKG_CONFIG_SYSROOT_DIR="${SYSROOT}"
+else
+    export PKG_CONFIG_LIBDIR="${DEPS_DIR}/lib/pkgconfig:${DEPS_DIR}/share/pkgconfig:${LIBDIR}/pkgconfig:/usr/share/pkgconfig"
+    export PKG_CONFIG_PATH="${PKG_CONFIG_LIBDIR}" PKG_CONFIG_SYSROOT_DIR=""
+fi
 # ARMv8.0 without LSE. ARMSX2 only leaves the target alone when -march is given.
 TARGET_FLAGS="-march=armv8-a+crc+crypto -mtune=cortex-a35"
 
@@ -98,7 +120,7 @@ if [ "$(cat "${DEPS_DIR}/.stamp" 2>/dev/null)" != "${DEPS_HASH}" ]; then
     (
         cd "${WORK}"
         export CMAKE_TOOLCHAIN_FILE="${GCC_TOOLCHAIN}" CMAKE_GENERATOR=Ninja
-        export CFLAGS="${TARGET_FLAGS} -mno-outline-atomics" CXXFLAGS="${TARGET_FLAGS} -mno-outline-atomics"
+        export CFLAGS="${TARGET_FLAGS} -mno-outline-atomics ${SYSROOT_FLAGS}" CXXFLAGS="${TARGET_FLAGS} -mno-outline-atomics ${SYSROOT_FLAGS}"
         ARMSX2_DEPS_STATIC=1 bash "${SRC}/$(dirname "${DEPS_SCRIPT}")/build-dependencies-cross.sh" "${DEPS_DIR}"
     )
     rm -rf "${WORK}"
@@ -109,7 +131,7 @@ fi
 # Clang leaves the frame pointer in on ARM64; without it x29 is one more
 # register. No outline atomics: they only pick between LSE and the plain
 # instructions at run time, and the A35 has no LSE.
-FLAGS="${TARGET_FLAGS} -mno-outline-atomics -fomit-frame-pointer"
+FLAGS="${TARGET_FLAGS} -mno-outline-atomics -fomit-frame-pointer ${CLANG_SYSROOT_FLAGS}"
 
 # Profile-guided optimisation with the profile in patch/, recorded on an RK3326.
 # To record a new one, build with ARMSX2_PGO=gen, play on the console with
@@ -143,7 +165,7 @@ case "${ARMSX2_PGO:-1}" in
         ;;
 esac
 FLAGS="${FLAGS} ${PGO_FLAGS}"
-LINK_FLAGS="--ld-path=${LLVM_BIN}/ld.lld -Wl,--gc-sections -Wl,--as-needed -Wl,--thinlto-jobs=${JOBS}"
+LINK_FLAGS="--ld-path=${LLVM_BIN}/ld.lld ${CLANG_SYSROOT_FLAGS} -Wl,--gc-sections -Wl,--as-needed -Wl,--thinlto-jobs=${JOBS}"
 
 rm -rf "${BUILD}"
 cmake -G Ninja -B "${BUILD}" -S "${SRC}" \

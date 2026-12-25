@@ -13,7 +13,9 @@ CORE_DIR="${ROOT_DIR}/dolphin"
 OUTPUT_DIR="${ROOT_DIR}/output/opt/dolphinsa"
 COMMIT="c3778d560a928eacb75afbe8db67cbdb7889ebd6"
 TRIPLET=aarch64-linux-gnu
-LIBDIR="/usr/lib/${TRIPLET}"
+SYSROOT="${DOLPHIN_SYSROOT:-}"
+LIBDIR="${SYSROOT:+${SYSROOT}}/usr/lib/${TRIPLET}"
+INCLUDEDIR="${SYSROOT:+${SYSROOT}}/usr/include"
 PROFILE="${ROOT_DIR}/patch/dolphinsa.profdata.xz"
 
 # clang 21 gives slightly faster code than 19
@@ -29,7 +31,7 @@ done
 LLVM_BIN="$(dirname "$("${CLANG}" -print-prog-name=ld.lld)")"
 require_file "${LLVM_BIN}/ld.lld" "Install the lld package of the same version as clang."
 require_file "${PROFILE}" "The Dolphin profile is required."
-if [ ! -f "${LIBDIR}/libevdev.so" ] || [ ! -f /usr/include/vulkan/vulkan.h ]; then
+if [ ! -f "${LIBDIR}/libevdev.so" ] || [ ! -f "${INCLUDEDIR}/vulkan/vulkan.h" ]; then
     echo "Error: missing arm64 development libraries. Enable the arm64 architecture and install:" >&2
     echo "  sudo dpkg --add-architecture arm64 && sudo apt update" >&2
     echo "  sudo apt install libasound2-dev:arm64 libudev-dev:arm64 libevdev-dev:arm64 \\" >&2
@@ -72,22 +74,41 @@ set(CMAKE_RANLIB "${LLVM_BIN}/llvm-ranlib")
 set(CMAKE_STRIP "${LLVM_BIN}/llvm-strip")
 set(CMAKE_LIBRARY_ARCHITECTURE ${TRIPLET})
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
-set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY BOTH)
-set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE BOTH)
-set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE BOTH)
+set(SYSROOT "${SYSROOT}")
+if(NOT "\${SYSROOT}" STREQUAL "")
+    set(CMAKE_SYSROOT "\${SYSROOT}")
+    set(CMAKE_FIND_ROOT_PATH "\${SYSROOT}")
+    set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+    set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+    set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+else()
+    set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY BOTH)
+    set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE BOTH)
+    set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE BOTH)
+endif()
 TCEOF
 
-export PKG_CONFIG_LIBDIR="${LIBDIR}/pkgconfig:/usr/lib/pkgconfig:/usr/share/pkgconfig"
-export PKG_CONFIG_PATH="${PKG_CONFIG_LIBDIR}"
-export PKG_CONFIG_SYSROOT_DIR=""
+if [ -n "${SYSROOT}" ]; then
+    GCC_DIR="$(ls -d "${SYSROOT}"/usr/lib/gcc/${TRIPLET}/* 2>/dev/null | head -1)"
+    SYSROOT_FLAGS="--sysroot=${SYSROOT}"
+    [ -n "${GCC_DIR}" ] && SYSROOT_FLAGS+=" --gcc-install-dir=${GCC_DIR}"
+    export PKG_CONFIG_LIBDIR="${LIBDIR}/pkgconfig:${SYSROOT}/usr/share/pkgconfig"
+    export PKG_CONFIG_PATH="${PKG_CONFIG_LIBDIR}"
+    export PKG_CONFIG_SYSROOT_DIR="${SYSROOT}"
+else
+    SYSROOT_FLAGS=""
+    export PKG_CONFIG_LIBDIR="${LIBDIR}/pkgconfig:/usr/lib/pkgconfig:/usr/share/pkgconfig"
+    export PKG_CONFIG_PATH="${PKG_CONFIG_LIBDIR}"
+    export PKG_CONFIG_SYSROOT_DIR=""
+fi
 # RK3326: 4x Cortex-A35 (armv8-a with CRC32; Dolphin's CMake adds the matching
 # -march itself). -fno-plt saves an indirection on every libstdc++/libc call.
 # LTO makes the final link slow and memory hungry; DOLPHIN_LTO=0 skips it.
 LTO=""
 [ "${DOLPHIN_LTO:-1}" = "0" ] || LTO="-flto=thin"
-export CFLAGS="-mcpu=cortex-a35 -mno-outline-atomics -fomit-frame-pointer -fno-plt ${LTO}"
+export CFLAGS="-mcpu=cortex-a35 -mno-outline-atomics -fomit-frame-pointer -fno-plt ${LTO} ${SYSROOT_FLAGS}"
 export CXXFLAGS="${CFLAGS}"
-export LDFLAGS="--ld-path=${LLVM_BIN}/ld.lld ${LTO} -Wl,-O2 -Wl,--as-needed -Wl,--gc-sections -Wl,--icf=safe"
+export LDFLAGS="--ld-path=${LLVM_BIN}/ld.lld ${LTO} ${SYSROOT_FLAGS} -Wl,-O2 -Wl,--as-needed -Wl,--gc-sections -Wl,--icf=safe"
 # The profile covers Dolphin's own sources only, not the bundled libraries.
 PROFILE_FLAGS="-fprofile-instr-use=${PWD}/dolphinsa.profdata -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin"
 

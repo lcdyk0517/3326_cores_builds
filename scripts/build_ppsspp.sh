@@ -242,7 +242,7 @@ build_ppsspp() {
         -DUSE_DISCORD=OFF \
         -DUNITTEST=ON \
         "${extra_cmake_args[@]}"
-    cmake --build "${build_dir}" --target "${binary}" "${test_target}" --parallel 4
+    cmake --build "${build_dir}" --target "${binary}" "${test_target}" --parallel "${JOBS:-4}"
 
     require_file "${build_dir}/${binary}" "The standalone PPSSPP build did not produce its expected binary."
     [ -d "${build_dir}/assets" ] || fail "Missing built runtime assets: ${build_dir}/assets"
