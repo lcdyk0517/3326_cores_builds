@@ -1,0 +1,177 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -55,7 +55,9 @@
+ set(CMAKE_CXX_STANDARD 20)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+ 
+-if ("${CMAKE_C_FLAGS} ${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS} ${CMAKE_SHARED_LINKER_FLAGS}" MATCHES "(^| )-fsanitize=")
++if (WSI_ALLOW_UNDEFINED)
++   message(STATUS "WSI_ALLOW_UNDEFINED: not forcing -Wl,--no-undefined")
++elseif ("${CMAKE_C_FLAGS} ${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS} ${CMAKE_SHARED_LINKER_FLAGS}" MATCHES "(^| )-fsanitize=")
+    message(STATUS "Sanitizer-enabled build detected; not forcing -Wl,--no-undefined")
+ else()
+    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--no-undefined")
+@@ -176,8 +178,10 @@
+    find_program(WAYLAND_SCANNER_EXEC wayland-scanner REQUIRED)
+    message(STATUS "Using wayland-scanner : ${WAYLAND_SCANNER_EXEC}")
+ 
+-   pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols)
+-   pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
++   if(NOT WAYLAND_PROTOCOLS_DIR)
++      pkg_check_modules(WAYLAND_PROTOCOLS REQUIRED wayland-protocols)
++      pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
++   endif()
+    message(STATUS "Using wayland protocols dir : ${WAYLAND_PROTOCOLS_DIR}")
+ 
+    add_custom_target(wayland_generated_files
+--- a/wsi/display/drm_display.cpp
++++ b/wsi/display/drm_display.cpp
+@@ -35,6 +35,7 @@
+ #include <unistd.h>
+ #include <assert.h>
+ #include <drm_fourcc.h>
++#include <drm_mode.h>
+ #include <dirent.h>
+ 
+ namespace wsi
+@@ -43,6 +44,87 @@
+ namespace display
+ {
+ 
++namespace
++{
++
++/* The SDK's libdrm 2.4.97 lacks these helpers from newer libdrm. */
++int local_drm_is_master(int fd)
++{
++   return drmAuthMagic(fd, 0) != -EACCES;
++}
++
++struct format_modifier_iterator
++{
++   uint32_t fmt_idx = 0;
++   uint32_t mod_idx = 0;
++   uint32_t fmt = 0;
++   uint64_t mod = 0;
++};
++
++bool get_next_format_modifier(const drmModePropertyBlobRes *blob, format_modifier_iterator *iter)
++{
++   const auto *fmt_mod_blob = static_cast<const struct drm_format_modifier_blob *>(blob->data);
++   const auto *blob_modifiers = reinterpret_cast<const struct drm_format_modifier *>(
++      reinterpret_cast<const uint8_t *>(fmt_mod_blob) + fmt_mod_blob->modifiers_offset);
++   const auto *blob_formats = reinterpret_cast<const uint32_t *>(
++      reinterpret_cast<const uint8_t *>(fmt_mod_blob) + fmt_mod_blob->formats_offset);
++
++   if (iter->fmt_idx >= fmt_mod_blob->count_formats || iter->mod_idx >= fmt_mod_blob->count_modifiers)
++   {
++      return false;
++   }
++
++   iter->fmt = blob_formats[iter->fmt_idx];
++   iter->mod = DRM_FORMAT_MOD_INVALID;
++
++   while (iter->mod_idx < fmt_mod_blob->count_modifiers)
++   {
++      const auto *mod = &blob_modifiers[iter->mod_idx++];
++      if (iter->fmt_idx < mod->offset || iter->fmt_idx >= mod->offset + 64)
++      {
++         continue;
++      }
++      if (!(mod->formats & (1ULL << (iter->fmt_idx - mod->offset))))
++      {
++         continue;
++      }
++      iter->mod = mod->modifier;
++      break;
++   }
++
++   if (iter->mod_idx == fmt_mod_blob->count_modifiers)
++   {
++      iter->mod_idx = 0;
++      iter->fmt_idx++;
++   }
++
++   return true;
++}
++
++bool next_format_modifier(const drmModePropertyBlobRes *blob, format_modifier_iterator *iter)
++{
++   if (!blob || !iter)
++   {
++      return false;
++   }
++
++   format_modifier_iterator tmp = *iter;
++   bool has_fmt;
++   do
++   {
++      has_fmt = get_next_format_modifier(blob, &tmp);
++      if (has_fmt && tmp.mod != DRM_FORMAT_MOD_INVALID)
++      {
++         *iter = tmp;
++      }
++   } while (has_fmt && tmp.mod == DRM_FORMAT_MOD_INVALID);
++
++   return has_fmt;
++}
++
++}
++
++
+ drm_display::drm_display(util::fd_owner drm_fd, int crtc_id, drm_connector_owner drm_connector,
+                          util::unique_ptr<util::vector<util::drm::drm_format_pair>> supported_formats,
+                          util::unique_ptr<drm_display_mode> display_modes, size_t num_display_modes, uint32_t max_width,
+@@ -183,7 +265,7 @@
+ 
+       if (!strcmp(property->name, "IN_FORMATS"))
+       {
+-         drmModeFormatModifierIterator iter{};
++         format_modifier_iterator iter{};
+          drm_property_blob_owner blob{ drmModeGetPropertyBlob(
+             drm_fd.get(), static_cast<uint32_t>(object_properties->prop_values[i])) };
+          if (blob == nullptr)
+@@ -191,7 +273,7 @@
+             return false;
+          }
+ 
+-         while (drmModeFormatModifierBlobIterNext(blob.get(), &iter))
++         while (next_format_modifier(blob.get(), &iter))
+          {
+             if (!supported_formats.try_push_back(util::drm::drm_format_pair{ iter.fmt, iter.mod }))
+             {
+@@ -217,7 +299,7 @@
+    }
+ 
+    /* Get the DRM master permission so that mode can be set on the drm device later. */
+-   if (!drmIsMaster(drm_fd.get()))
++   if (!local_drm_is_master(drm_fd.get()))
+    {
+       if (drmSetMaster(drm_fd.get()) != 0)
+       {
+--- a/wsi/display/drm_display.hpp
++++ b/wsi/display/drm_display.hpp
+@@ -40,6 +40,14 @@
+ {
+ 
+ /* Owner types for DRM API objects */
++/* The SDK's libdrm 2.4.97 lacks drmCloseBufferHandle(). */
++inline int local_drm_close_buffer_handle(int fd, uint32_t handle)
++{
++   struct drm_gem_close args = {};
++   args.handle = handle;
++   return drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &args);
++}
++
+ template <typename T, void (*drm_object_free)(T *)>
+ struct drm_deleter
+ {
+@@ -91,7 +99,7 @@
+       {
+          if (handle != UINT32_MAX && m_fd != -1)
+          {
+-            drmCloseBufferHandle(m_fd, handle);
++            local_drm_close_buffer_handle(m_fd, handle);
+          }
+       }
+    }

@@ -25,6 +25,7 @@ sudo apt install build-essential git cmake ninja-build pkg-config \
   autoconf automake libtool autotools-dev bison flex gawk texinfo \
   python3 perl curl wget ca-certificates patch unzip xz-utils bzip2 clang lld \
   bsdextrautils ccache gettext libvulkan-dev libsoxr-dev rustup \
+  wayland-protocols qemu-user-static \
   gcc-14-aarch64-linux-gnu g++-14-aarch64-linux-gnu \
   gcc-14-arm-linux-gnueabihf g++-14-arm-linux-gnueabihf
 ```
@@ -103,7 +104,9 @@ and the GLES-only cores.
 `./build.sh vulkan-wsi-layer` builds Arm's Vulkan window-system integration
 layer (pinned upstream vulkan-wsi-layer) for arm64 and armhf, replacing the
 JeffyCN libmali-next build. It targets dArkOS (Debian 13) on the 5.10 kernel
-only.
+only. It cross-builds with the SDK sysroots and GCC 14 (the SDK's GCC 8.3 is
+too old for C++20), using the host's `wayland-protocols` and
+`qemu-user-static` to run the SDK's wayland-scanner; no Docker is needed.
 
 - `VK_KHR_display`: KMS apps present through the layer instead of libmali,
   giving working `vkWaitForPresentKHR` and MAILBOX ("vsync off").
@@ -111,11 +114,11 @@ only.
   offer `zwp_linux_dmabuf_v1`. There is no X11 backend.
 
 The patches in `patch/vulkan-wsi-layer-*` add MAILBOX, a fallback for planes
-without `IN_FORMATS`, a cheaper present fence, and what wlroots compositors
+without `IN_FORMATS`, a cheaper present fence, what wlroots compositors
 such as Sway need (no `zwp_linux_explicit_synchronization_v1`, implicit
-modifiers). The layer allocates from `/dev/dma_heap/system` (group `video`),
-which the 4.4 kernel lacks. Set `DISABLE_WSI_LAYER=1` to bypass the layer for
-an app.
+modifiers), and libdrm 2.4.97 / SDK build compatibility. The layer allocates
+from `/dev/dma_heap/system` (group `video`), which the 4.4 kernel lacks. Set
+`DISABLE_WSI_LAYER=1` to bypass the layer for an app.
 
 ## Installing into ArkOS4Clone
 
