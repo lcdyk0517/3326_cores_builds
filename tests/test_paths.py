@@ -25,7 +25,7 @@ class Paths(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="core paths ") as tmp:
             base = Path(tmp)
             checkout = base / "renamed checkout"
-            shutil.copytree(REPO / "scripts", checkout / "scripts")
+            shutil.copytree(REPO / "scripts", checkout / "scripts", symlinks=True)
             sdk = base / "external sdk"
             sdk.mkdir()
             (sdk / "environment-setup").touch()
@@ -50,7 +50,7 @@ class Paths(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="core startup ") as tmp:
             base = Path(tmp)
             checkout = base / "checkout"
-            shutil.copytree(REPO / "scripts", checkout / "scripts")
+            shutil.copytree(REPO / "scripts", checkout / "scripts", symlinks=True)
             env = dict(os.environ, SDK_DIR=str(base / "missing sdk"))
             scripts = list((checkout / "scripts").glob("build_*.sh"))
             for script in scripts:

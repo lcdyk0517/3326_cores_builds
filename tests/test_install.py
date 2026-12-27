@@ -115,6 +115,69 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(real.read_bytes(), b"new")
         self.assertEqual(self.image("home/ark/.quirks/rotate/sdl3/64/libSDL3.so.0.4.16.norotate").read_bytes(), b"new")
 
+    def test_sdl_auto_rotation_library_keeps_its_name(self):
+        # clone.sh looks for <version>.auto, not <version>.auto.norotate.
+        for name in ("libSDL3.so.0.4.20", "libSDL3.so.0.4.20.auto", "libSDL3.so.0.4.20.rotate90"):
+            self.file(self.source / "output/opt/sdl3/64" / name)
+        installer.apply(self.plan())
+        installed = sorted(p.name for p in self.image("home/ark/.quirks/rotate/sdl3/64").iterdir())
+        self.assertEqual(installed, ["libSDL3.so.0.4.20.auto", "libSDL3.so.0.4.20.norotate",
+                                     "libSDL3.so.0.4.20.rotate90"])
+
+    def test_armsx2_is_installed_whole(self):
+        out = self.source / "output/opt/armsx2"
+        launcher = self.file(self.source / "scripts/armsx2-defaults/armsx2.sh")
+        old = self.file(self.image("usr/local/bin/armsx2.sh"), b"old", mode=0o644)
+        lib = self.file(self.image("opt/armsx2/lib/libz.so.1"), b"keep")
+        self.file(out / "bin/resources/shaders/vulkan/tfx.glsl", mode=0o644)
+        self.file(out / "PCSX2.ini.template")
+        # Without a new program its launcher stays as it is.
+        installer.apply(self.plan())
+        self.assertEqual(old.read_bytes(), b"old")
+        self.file(out / "bin/armsx2-sdl")
+        self.file(out / "bin/armsx2-sdl.glibc242")
+        # A link to a system font, which may or may not exist on the build PC.
+        font = self.file(self.root / "NotoSansCJK-Regular.ttc")
+        (out / "bin/resources/fonts").mkdir()
+        (out / "bin/resources/fonts/NotoSansCJK-Regular.ttc").symlink_to(font)
+        installer.apply(self.plan())
+        for name in ("bin/armsx2-sdl", "bin/armsx2-sdl.glibc242", "PCSX2.ini.template",
+                     "bin/resources/shaders/vulkan/tfx.glsl"):
+            self.assertEqual(self.image("opt/armsx2/" + name).read_bytes(), b"new")
+        self.assertEqual(old.read_bytes(), launcher.read_bytes())
+        self.assertEqual(old.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(lib.read_bytes(), b"keep")
+
+    def test_programs_with_their_own_output_directories(self):
+        cores = "home/ark/.config/retroarch/cores/"
+        for build, image in {
+                "output/opt/malisx2/libvulkan_malisx2.so": "opt/malisx2/libvulkan_malisx2.so",
+                "output/opt/malisx2/malisx2.json": "opt/malisx2/malisx2.json",
+                "output/opt/kodi/bin/kodi": "opt/kodi/bin/kodi",
+                "scripts/kodi-defaults/kodi.sh": "usr/local/bin/kodi.sh",
+                "output/usr/local/bin/kxstatus": "usr/local/bin/kxstatus",
+                f"output/{cores}azahar_libretro.so": cores + "azahar_libretro.so",
+                f"output/{cores}azahar_libretro.info": cores + "azahar_libretro.info",
+                "scripts/azahar-defaults/azahar.sh": "usr/local/bin/azahar.sh",
+                "scripts/azahar-defaults/azahar-dec.sh": "usr/local/bin/azahar-dec.sh",
+                "arqPSX-3326/out/64/arq_psx_libretro.so": cores + "arq_psx_libretro.so",
+                "arqPSX-3326/out/64/arq_psx_libretro.info": cores + "arq_psx_libretro.info",
+                "arqgba-3326/out/32/arq_gba_libretro.so":
+                    "home/ark/.config/retroarch32/cores/arq_gba_libretro.so",
+                "j2me-native/dist/phoneME-brick-jit-3326/bin/cldc_vm": "opt/phoneME/bin/cldc_vm"}.items():
+            with self.subTest(build=build):
+                self.file(self.source / build, build.encode())
+        self.file(self.source / "j2me-native/dist/phoneME-brick-jit-3326/config.json")
+        config = self.file(self.image("opt/phoneME/config.json"), b"mine")
+        actions = self.plan()
+        self.assertEqual(len(actions), 13)
+        installer.apply(actions)
+        for action in actions:
+            self.assertEqual(action.destination.read_bytes(),
+                             str(action.source.relative_to(self.source.resolve())).encode())
+        self.assertEqual(self.image("usr/local/bin/kodi.sh").stat().st_mode & 0o777, 0o755)
+        self.assertEqual(config.read_bytes(), b"mine")
+
     def test_source_aliases_resolve_once(self):
         real = self.file(self.source / "output/opt/mupen64plus/libmupen64plus.so.2.0.0")
         (real.parent / "libmupen64plus.so.2").symlink_to(real.name)

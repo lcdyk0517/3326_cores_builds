@@ -124,9 +124,17 @@ class Installer:
                 # image's older copy, so install it into dArkOS as well.
                 if not in_darkos:
                     self.add(file, f"{cores}/{file.name}", layers=["dArkOS"])
+            # The arq cores are built next to their sources, with their .info files.
+            for file in sorted(self.source.glob(f"arq*-3326/out/{bits}/arq_*_libretro.*")):
+                self.add(file, f"{cores}/{file.name}")
         files = {
             "output/opt/dolphinsa/defaults/dolphin.sh": "usr/local/bin/dolphin.sh",
             "output/batteryplus/batteryplus": "usr/local/bin/batteryplus",
+            "output/usr/local/bin/kxstatus": "usr/local/bin/kxstatus",
+            "output/home/ark/.config/retroarch/cores/azahar_libretro.so":
+                "home/ark/.config/retroarch/cores/azahar_libretro.so",
+            "output/home/ark/.config/retroarch/cores/azahar_libretro.info":
+                "home/ark/.config/retroarch/cores/azahar_libretro.info",
             "output/opt/pymo/cpymo": "usr/local/bin/cpymo",
             "output/mednafen-stage/usr/bin/mednafen": "usr/local/bin/mednafen",
             "output/64/hypseus-singe": "opt/hypseus-singe/hypseus-singe",
@@ -152,6 +160,7 @@ class Installer:
             "rufflesa": "rufflesa", "scummvm": "scummvm",
             "yabasanshirosa": "yabasanshiro", "krkr2": "krkr2",
             "drastic-kk": "drastic-kk/libs",
+            "armsx2": "armsx2", "malisx2": "malisx2", "kodi": "kodi",
         }
         # The standalone Flycast builds carry their version in the name, but the
         # launchers run flycast (v2.7) and flycast-2022 (v2.0). Each version is a
@@ -162,7 +171,11 @@ class Installer:
                       "ArkOS" if src in ("fake08", "mupen64plus", "scummvm") else "dArkOS",
                       exclude=("keymap.cfg",),
                       rename=flycast_names if src == "flycastsa" else None,
-                      skip_suffix=("-vulkan",) if src == "flycastsa" else ())
+                      # The CJK font of ARMSX2 is a link to a system font. The OS has it already.
+                      skip_suffix={"flycastsa": ("-vulkan",),
+                                   "armsx2": ("NotoSansCJK-Regular.ttc",)}.get(src, ()))
+        self.tree(self.source / "j2me-native/dist/phoneME-brick-jit-3326", "opt/phoneME",
+                  exclude=("config.json",))
         self.tree(out / "usr/bin/emulationstation", "usr/bin/emulationstation")
         # DuckStation's program directory is pinned to /home/ark/.config/duckstation
         # by patch/duckstationsa.patch, so its package data belongs there.
@@ -196,6 +209,15 @@ class Installer:
                 for name in ("ppsspp.ini", "ppsspp.ini.sdl"):
                     self.add(self.source / "scripts/ppsspp-defaults/ppsspp.ini",
                              f"home/ark/.quirks/{sticks}/{name}", mode=0o755)
+        # Launchers that belong to one version of their program go along with its build.
+        for program, launcher in (
+                ("opt/armsx2/bin/armsx2-sdl", "armsx2-defaults/armsx2.sh"),
+                ("opt/kodi/bin/kodi", "kodi-defaults/kodi.sh"),
+                ("home/ark/.config/retroarch/cores/azahar_libretro.so", "azahar-defaults/azahar.sh"),
+                ("home/ark/.config/retroarch/cores/azahar_libretro.so", "azahar-defaults/azahar-dec.sh")):
+            if (out / program).is_file():
+                self.add(self.source / "scripts" / launcher,
+                         f"usr/local/bin/{PurePosixPath(launcher).name}", mode=0o755)
         for version in ("sdl2", "sdl3"):
             for bits, arch in (("32", "arm-linux-gnueabihf"), ("64", "aarch64-linux-gnu")):
                 for file in sorted((out / "opt" / version / bits).glob("*")):
@@ -203,7 +225,8 @@ class Installer:
                         continue
                     base = file.name.startswith("libSDL2-2.0.so.") or file.name.startswith("libSDL3.so.")
                     if base:
-                        name = file.name if ".rotate" in file.name else file.name + ".norotate"
+                        named = ".rotate" in file.name or file.name.endswith(".auto")
+                        name = file.name if named else file.name + ".norotate"
                         self.add(file, f"home/ark/.quirks/rotate/{version}/{bits}/{name}")
                     else:
                         self.add(file, f"usr/lib/{arch}/{file.name}")
@@ -273,7 +296,8 @@ def main():
             apply(actions)
         print(f"{'Would install' if args.dry_run else 'Installed'} {len(actions)} files into {installer.target}")
         print("Missing build outputs are skipped; existing launchers and configuration are preserved,\n"
-              "except PPSSPP's default settings, which come from scripts/ppsspp-defaults/ppsspp.ini.")
+              "except these, which come from scripts/*-defaults along with their build: PPSSPP's default\n"
+              "settings, ARMSX2's settings template, and the launchers of ARMSX2, Azahar, Dolphin and Kodi.")
     except (OSError, ValueError, tarfile.TarError, lzma.LZMAError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1

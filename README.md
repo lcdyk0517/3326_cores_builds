@@ -130,11 +130,22 @@ from `/dev/dma_heap/system` (group `video`), which the 4.4 kernel lacks. Set
 
 Copies all available built cores, emulators, assets and runtime libraries into
 the ArkOS4Clone checkout's `rootfs/` layers. Missing builds are skipped.
-Launchers, user configuration and unbuilt cores are preserved; compressed
+User configuration, unbuilt cores and most launchers are preserved; compressed
 cores are updated too.
-The exception is PPSSPP: its default settings are in
-`scripts/ppsspp-defaults/ppsspp.ini`, and installing its build replaces the ones
-in ArkOS4Clone. Change them here.
+
+Some launchers and default settings belong to one version of their program, so
+installing that build replaces the ones in ArkOS4Clone. Change them here:
+
+| Build | Installed along with it |
+|-------|-------------------------|
+| `ppsspp` | default settings from `scripts/ppsspp-defaults/` |
+| `armsx2` | launcher and settings template from `scripts/armsx2-defaults/` |
+| `azahar` | launchers from `scripts/azahar-defaults/` |
+| `dolphinsa` | launcher and default settings from `scripts/dolphinsa-defaults/` |
+| `kodi` | launcher from `scripts/kodi-defaults/` |
+
+Not installed, copy these by hand: `mame`, `ymir`, `dolphin-3326-osd`,
+`dsperate-450-3326*`, `dsperate-460-3326*` and the `libretro_cores*` recipes.
 
 The dArkOS layer is the shared base (ArkOS images apply the ArkOS layer on top
 of it), so cores are always installed into the dArkOS layer and into the ArkOS
