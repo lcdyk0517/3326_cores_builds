@@ -168,3 +168,12 @@ committing.
 
 - [jokubasver](https://github.com/jokubasver) for contributions to this repository.
 - [christianhaitian](https://github.com/christianhaitian) for most of the patches.
+
+## License
+
+The build scripts, recipes and patches in this repository are released under
+the [MIT License](LICENSE).
+
+Build outputs (emulator cores, binaries, libraries and other artifacts) are
+not covered by the MIT License; they retain the licenses of their respective
+upstream projects.
