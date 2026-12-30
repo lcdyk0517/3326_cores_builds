@@ -1,0 +1,24 @@
+NOTICE
+
+This repository contains build recipes and patches for third-party emulators,
+libretro cores, frontends and libraries. Those upstream projects remain the
+property of their respective authors and are distributed under their own
+licenses. Nothing in this repository changes, supersedes or replaces an
+upstream project's license.
+
+- The build scripts, recipes and patches created for this repository are
+  released under the MIT License; see LICENSE.
+- Patches that modify upstream source code are provided solely to build the
+  corresponding upstream project. The patched source remains under the
+  upstream project's license.
+- Build outputs (emulator cores, binaries, libraries, assets and other
+  artifacts) are not covered by this repository's MIT License. They retain
+  the licenses of the upstream projects they are built from.
+
+Upstream projects referenced by the recipes and patches include, among others:
+RetroArch, EmulationStation, Flycast, PPSSPP, Dolphin, ARMSX2/PCSX2, DuckStation,
+Azahar, ScummVM, MAME, FBNeo/HBMame, DSperate, Kodi, SDL2/SDL3, Mesa/malisx2,
+Arm's vulkan-wsi-layer, and their respective dependencies.
+
+See the upstream source repositories and the built artifacts for the exact
+copyright notices and license terms of each project.
