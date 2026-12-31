@@ -75,6 +75,10 @@ Some recipes have extra requirements:
   ```
 
   The build script reads and validates these variables from that file.
+- **hakuX-lr (original Xbox):** needs clang 19 or later. The core runs only on
+  dArkOS (Debian 13) with the 5.10 kernel and RetroArch's `vulkan` video
+  driver. `patch/hakux-lr-patch/hakux-lr.profdata.xz` is a profile recorded on an RK3326; the
+  recipe explains how to record a new one after changing the code.
 - **Vulkan WSI layer:** builds in a Debian 13 container and needs Docker instead
   of the SDK.
 
@@ -96,8 +100,9 @@ cached.
 
 Vulkan is built into the same binaries as GLES, so the render API is chosen in
 each emulator's settings. It requires the g29p1 Mali driver on the 5.10 kernel.
-Covered: RetroArch (`vulkan` video driver), standalone Flycast and PPSSPP
-(through SDL2's KMSDRM `VK_KHR_display`), SDL2/SDL3 and DSperate. Not covered:
+Covered: RetroArch (`vulkan` video driver; the hakuX-lr core needs it),
+standalone Flycast and PPSSPP (through SDL2's KMSDRM `VK_KHR_display`),
+SDL2/SDL3 and DSperate. Not covered:
 DuckStation (its Vulkan renderer is disabled and it cannot make a KMS surface)
 and the GLES-only cores.
 

@@ -135,6 +135,10 @@ class Installer:
                 "home/ark/.config/retroarch/cores/azahar_libretro.so",
             "output/home/ark/.config/retroarch/cores/azahar_libretro.info":
                 "home/ark/.config/retroarch/cores/azahar_libretro.info",
+            "output/home/ark/.config/retroarch/cores/hakux-lr_libretro.so":
+                "home/ark/.config/retroarch/cores/hakux-lr_libretro.so",
+            "output/home/ark/.config/retroarch/cores/hakux-lr_libretro.info":
+                "home/ark/.config/retroarch/cores/hakux-lr_libretro.info",
             "output/opt/pymo/cpymo": "usr/local/bin/cpymo",
             "output/mednafen-stage/usr/bin/mednafen": "usr/local/bin/mednafen",
             "output/64/hypseus-singe": "opt/hypseus-singe/hypseus-singe",

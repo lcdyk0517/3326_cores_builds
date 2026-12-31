@@ -158,6 +158,8 @@ class InstallTests(unittest.TestCase):
                 "output/usr/local/bin/kxstatus": "usr/local/bin/kxstatus",
                 f"output/{cores}azahar_libretro.so": cores + "azahar_libretro.so",
                 f"output/{cores}azahar_libretro.info": cores + "azahar_libretro.info",
+                f"output/{cores}hakux-lr_libretro.so": cores + "hakux-lr_libretro.so",
+                f"output/{cores}hakux-lr_libretro.info": cores + "hakux-lr_libretro.info",
                 "scripts/azahar-defaults/azahar.sh": "usr/local/bin/azahar.sh",
                 "scripts/azahar-defaults/azahar-dec.sh": "usr/local/bin/azahar-dec.sh",
                 "arqPSX-3326/out/64/arq_psx_libretro.so": cores + "arq_psx_libretro.so",
@@ -170,7 +172,7 @@ class InstallTests(unittest.TestCase):
         self.file(self.source / "j2me-native/dist/phoneME-brick-jit-3326/config.json")
         config = self.file(self.image("opt/phoneME/config.json"), b"mine")
         actions = self.plan()
-        self.assertEqual(len(actions), 13)
+        self.assertEqual(len(actions), 15)
         installer.apply(actions)
         for action in actions:
             self.assertEqual(action.destination.read_bytes(),
