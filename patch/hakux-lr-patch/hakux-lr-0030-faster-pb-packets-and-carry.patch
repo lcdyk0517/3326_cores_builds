@@ -1,0 +1,104 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Inline vertex attribute packets and optimize carry state in pbdraw
+
+Fast-path 4ub and 4f vertex attribute packets and reduce per-packet
+carry bookkeeping overhead in push-buffer decoding.
+
+---
+ hw/xbox/hle/pb/pbdraw.c | 57 +++++++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 46 insertions(+), 11 deletions(-)
+
+diff --git a/hw/xbox/hle/pb/pbdraw.c b/hw/xbox/hle/pb/pbdraw.c
+index 44be9dda72..1e47b828e8 100644
+--- a/hw/xbox/hle/pb/pbdraw.c
++++ b/hw/xbox/hle/pb/pbdraw.c
+@@ -5424,14 +5424,17 @@ static uint32_t carry_take(float carry[ATTRS][4])
+         return 0;
+     }
+     uint32_t vsize = 0, aoff[ATTRS];
+-    for (unsigned a = 0; a < ATTRS; a++) {
+-        const uint32_t fmt = R(NV097_SET_VERTEX_DATA_ARRAY_FORMAT + 4 * a);
+-        aoff[a] = vsize;
+-        if ((fmt >> 4) & 0xF) {
+-            vsize += (attr_bytes(fmt) + 3) & ~3u;
++    uint32_t n = 0;
++    if (g_pd.ninl) {
++        for (unsigned a = 0; a < ATTRS; a++) {
++            const uint32_t fmt = R(NV097_SET_VERTEX_DATA_ARRAY_FORMAT + 4 * a);
++            aoff[a] = vsize;
++            if ((fmt >> 4) & 0xF) {
++                vsize += (attr_bytes(fmt) + 3) & ~3u;
++            }
+         }
++        n = vsize ? g_pd.ninl * 4 / vsize : 0;
+     }
+-    const uint32_t n = g_pd.ninl && vsize ? g_pd.ninl * 4 / vsize : 0;
+     for (unsigned a = 1; a < ATTRS; a++) {  /* (the position: no register a draw reads) */
+         const uint32_t fmt = R(NV097_SET_VERTEX_DATA_ARRAY_FORMAT + 4 * a), bytes = attr_bytes(fmt);
+         if (!((fmt >> 4) & 0xF)) {
+@@ -6127,6 +6130,22 @@ void hle_pbd_packets_init(const bool *acts)
+ }
+ 
+ /* One attribute's four floats at once (SET_VERTEX_DATA4F_M) */
++static void attr_4ub(HleKelvinShadow *kv, uint32_t i, uint32_t v)
++{
++    static const float k_inv255 = 1.0f / 255.0f;
++    const unsigned a = i - (0x1940u >> 2);
++    g_pd.r[i] = v;
++    kv->r[i] = v;
++    kv->w[i >> 5] |= 1u << (i & 31);
++    const float c[4] = {
++        (float)(v & 0xFFu) * k_inv255,
++        (float)((v >> 8) & 0xFFu) * k_inv255,
++        (float)((v >> 16) & 0xFFu) * k_inv255,
++        (float)(v >> 24) * k_inv255,
++    };
++    attr_set(a, c, a == 0);
++}
++
+ static void attr_4f(HleKelvinShadow *kv, uint32_t i, const uint32_t *d)
+ {
+     const unsigned a = (4 * i - NV097_SET_VERTEX_DATA4F_M) / 16;
+@@ -6188,21 +6207,37 @@ uint32_t hle_pbd_packets(unsigned subch, const uint32_t *w, uint32_t n, uint32_t
+         const uint8_t f0 = g_pk[i];
+         if (h & 0x40000000u) {
+             if (!(f0 & PK_INDEX)) {
+-                if (!packet_acts(kv, i, true, d, cnt, &ends)) {
++                if (i >= (0x1940u >> 2) && i < (0x1980u >> 2)) {
++                    for (uint32_t k = 0; k < cnt; k++) {
++                        attr_4ub(kv, i, d[k]);
++                    }
++                } else if (!packet_acts(kv, i, true, d, cnt, &ends)) {
+                     break;
+                 }
+             } else if (4 * i == NV097_ARRAY_ELEMENT16) {
+                 if (cnt) {
+                     hle_pbd_run(NV097_ARRAY_ELEMENT16, true, d, cnt);
+                 }
+-            } else {
+-                for (uint32_t k = 0; k < cnt; k++) {
+-                    push_index(d[k]);
+-                    g_pd.r[i] = d[k];
++            } else if (cnt) {
++                if (g_pd.in_draw && g_pd.nidx < g_pd.cap) {
++                    const uint32_t take = MIN(cnt, g_pd.cap - g_pd.nidx);
++                    memcpy(g_pd.idx + g_pd.nidx, d, 4 * take);
++                    g_pd.nidx += take;
+                 }
++                g_pd.r[i] = d[cnt - 1];
+             }
+         } else if (i + cnt > 2048) {
+             break;
++        } else if (i >= (0x1940u >> 2) && i + cnt <= (0x1980u >> 2)) {
++            for (uint32_t k = 0; k < cnt; k++) {
++                attr_4ub(kv, i + k, d[k]);
++            }
++        } else if (i >= (NV097_SET_VERTEX_DATA4F_M >> 2) &&
++                   i + cnt <= ((NV097_SET_VERTEX_DATA4F_M + 16 * ATTRS) >> 2) &&
++                   !(i & 3) && !(cnt & 3)) {
++            for (uint32_t k = 0; k < cnt; k += 4) {
++                attr_4f(kv, i + k, d + k);
++            }
+         } else if ((f0 & PK_CONST) && i + cnt <= (NV097_SET_TRANSFORM_CONSTANT + 0x80) / 4) {
+             const uint32_t comp = i & 3, max = HLE_VSH_CONSTANTS * 4;
+             if (g_pd.cload < HLE_VSH_CONSTANTS && cnt) {

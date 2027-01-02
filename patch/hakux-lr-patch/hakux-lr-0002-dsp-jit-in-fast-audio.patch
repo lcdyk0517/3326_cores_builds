@@ -1,0 +1,25 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Use the DSP recompiler in the Fast audio mode too
+
+The audio DSP's programs went through the recompiler only in the Full DSP mode.
+The interpreter needs several times the CPU.
+
+---
+ native/dev/apu/dsp/dsp.c |    4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/native/dev/apu/dsp/dsp.c b/native/dev/apu/dsp/dsp.c
+index 940b72112e..6ed1427af7 100644
+--- a/native/dev/apu/dsp/dsp.c
++++ b/native/dev/apu/dsp/dsp.c
+@@ -60,7 +60,9 @@ DSPState *dsp_init(void *rw_opaque,
+     dsp_reset(dsp);
+ 
+ #if NC_HAVE_DSP_JIT
+-    if (g_apu_config.use_dsp && g_apu_config.use_dsp_jit) {
++    /* Fast processing (use_dsp off) still runs 1000 GP cycles a frame: in the
++     * interpreter they were a fifth of a Cortex-A35 core. */
++    if (g_apu_config.use_dsp_jit) {
+         dsp->jit = dsp_jit_create(dsp);
+     }
+ #endif

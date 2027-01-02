@@ -1,0 +1,188 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Send visibility test reports with the draws that follow them
+
+Send a report alone only once the game has pushed nothing for 3 ms: every submit
+in the middle of a frame makes a tile-based GPU store the picture and load it
+again. Close the reports' memory once a frame instead of at every test, and let
+the game's thread skip the packets that hold no report by their headers.
+
+---
+ hw/xbox/hle/pb/pbdraw.c   |   17 +++++++++++++----
+ hw/xbox/hle/pb/pbdraw.h   |    6 ++++++
+ hw/xbox/hle/pb/pbmode.c   |   46 ++++++++++++++++++++++++++++++++++++++++++---
+ hw/xbox/hle/mem/barrier.c |   18 +++++++++++++++---
+ hw/xbox/hle/mem/barrier.h |    5 +++++
+ 5 files changed, 82 insertions(+), 10 deletions(-)
+
+diff --git a/hw/xbox/hle/pb/pbdraw.c b/hw/xbox/hle/pb/pbdraw.c
+index fcc1ccbd80..8fdf5bb2b9 100644
+--- a/hw/xbox/hle/pb/pbdraw.c
++++ b/hw/xbox/hle/pb/pbdraw.c
+@@ -4336,14 +4394,23 @@ void hle_pbd_front_serve(void)
+     __atomic_store_n(&g_front.done, r, __ATOMIC_RELEASE);
+ }
+ 
+-void hle_pbd_idle(void)
++bool hle_pbd_vis_unsent(void)
+ {
+-    /* reports ended with nothing after them would wait for the next frame's
+-     * submission: a title that waits on one (its fence passed) waits as long */
+-    if (g_pd.on && g_pd.vis_unsent) {
++    return g_pd.on && g_pd.vis_unsent;
++}
++
++/* Reports ended with nothing after them would wait for the next frame's
++ * submission: a title that waits on one (its fence passed) waits as long. */
++void hle_pbd_vis_late(void)
++{
++    if (hle_pbd_vis_unsent()) {
+         g_pd.vis_kicks++;
+         kick();
+     }
++}
++
++void hle_pbd_idle(void)
++{
+     g_pd.rt_fresh = true;                   /* the CPU may write the target now (rt_first_write) */
+     if (g_pd.on) {
+         writeback_drawn();                  /* small targets are visible in guest memory */
+diff --git a/hw/xbox/hle/pb/pbdraw.h b/hw/xbox/hle/pb/pbdraw.h
+index dd16eaec7f..b22b39c9ff 100644
+--- a/hw/xbox/hle/pb/pbdraw.h
++++ b/hw/xbox/hle/pb/pbdraw.h
+@@ -107,6 +115,12 @@ bool hle_pbd_vis_report(uint32_t pa);
+ /* Decode thread: the push buffer is consumed up to PUT (or stalled): reports
+  * still unsubmitted go to the GPU now, kept memory goes back (hle_pbd_keep). */
+ void hle_pbd_idle(void);
++/* A visibility test's report ended and not submitted; submit it, once the
++ * guest has pushed nothing for a while (it may wait for the report). Not at
++ * each pass: Halo ends some 85 tests a frame, and where the decoder is ahead
++ * of the guest every one of them split the frame's render pass. */
++bool hle_pbd_vis_unsent(void);
++void hle_pbd_vis_late(void);
+ /* Decode thread, each pass: the frame on screen into its memory when the
+  * guest's first write there asked (front_stale). */
+ void hle_pbd_front_serve(void);
+diff --git a/hw/xbox/hle/pb/pbmode.c b/hw/xbox/hle/pb/pbmode.c
+index 7fa1ad123b..e588bcb1e0 100644
+--- a/hw/xbox/hle/pb/pbmode.c
++++ b/hw/xbox/hle/pb/pbmode.c
+@@ -1422,7 +1435,33 @@ static int scout_method(void *opaque, unsigned subch, uint32_t m, uint32_t v)
+     return stall;
+ }
+ 
+-static const HlePbSink k_scout = { NULL, scout_method, scout_take, NULL };
++/* The 3D class' packets with none of the methods scout_take looks at (the
++ * object, the trap, the flip, the report), skipped by their headers alone:
++ * nearly all of them, and the guest's thread pays for the scout. */
++static uint32_t scout_packets(void *opaque, const uint32_t *w, uint32_t n, uint32_t *headers)
++{
++    (void)opaque;
++    for (unsigned i = 0; i < MIN(g_sc.npatch, SC_PATCHES); i++) {
++        if (g_sc.patch[i].pa) {
++            return 0;                   /* a word here may change (scout_fetch) */
++        }
++    }
++    uint32_t at = 0, heads = 0;
++    while (at < n) {
++        const uint32_t h = w[at], cnt = (h >> 18) & 0x7FF, m = h & 0x1FFC;
++        if ((h & 0xA0030003u) || cnt >= n - at || m <= NV097_FLIP_INCREMENT_WRITE ||
++            g_pb.obj_class[(h >> 13) & 7] != 0x97 ||
++            (m <= NV097_GET_REPORT && NV097_GET_REPORT < m + 4 * cnt)) {
++            break;
++        }
++        at += 1 + cnt;
++        heads++;
++    }
++    *headers = heads;
++    return at;
++}
++
++static const HlePbSink k_scout = { NULL, scout_method, scout_take, NULL, NULL, scout_packets };
+ 
+ /* Words the scout reads at one PUT at most (16 MiB, more than a frame's
+  * push buffer): off the stream, it went round old commands forever in the
+@@ -1477,7 +1516,12 @@ static uint32_t scout_to(uint32_t put)
+         return g_sc.frame;
+     }
+     g_sc.at_trap = false;
+-    if (hle_pb_pusher_run(&g_sc.p, put, scout_fetch, NULL, &k_scout) == HLE_PB_ERR_LOOP) {
++    const uint32_t frame = g_sc.frame;
++    const int e = hle_pb_pusher_run(&g_sc.p, put, scout_fetch, NULL, &k_scout);
++    if (g_sc.frame != frame) {
++        hle_barrier_report_frame(g_sc.frame);
++    }
++    if (e == HLE_PB_ERR_LOOP) {
+         if (g_lg.scout++ < 8) {                 /* it syncs again at the next PUT */
+             hle_log("hakuX-lr-hle-pb", "report scout: lost the stream at GET %08x (PUT %08x, %s)",
+                     g_sc.p.error_get, put, g_sc.p.error_word ? "branches only" : "over its budget");
+@@ -1778,6 +1822,10 @@ void hle_pb_state_set(const HlePbState *s)
+     g_pb.gamma_req = s->gamma_req || s->gamma_set;      /* the ramp applied again */
+ }
+ 
++/* How long the guest pushes nothing before a visibility test's report is
++ * submitted for it (hle_pbd_vis_late). */
++#define VIS_LATE_MS 3
++
+ static void *decode_thread(void *opaque)
+ {
+     hle_hitch_thread(HLE_HT_DECODE);    /* the stutter / hang monitor's (hitch.h) */
+@@ -1789,7 +1837,12 @@ static void *decode_thread(void *opaque)
+         const uint32_t pa = hle_hitch_enter(g_pb.flip_wait ? HLE_ACT_FLIP :
+                                             g_pb.trap_wait ? HLE_ACT_TRAP :
+                                             g_pb.pace_wait ? HLE_ACT_GPU : HLE_ACT_IDLE);
+-        hle_sem_wait(&g_pb.kick);
++        if (!hle_pbd_vis_unsent()) {
++            hle_sem_wait(&g_pb.kick);
++        } else if (!hle_sem_timedwait(&g_pb.kick, VIS_LATE_MS)) {
++            hle_pbd_vis_late();
++            hle_sem_wait(&g_pb.kick);
++        }
+         hle_hitch_leave(pa);
+         while (!g_pb.stop) {
+             /* a pass reads the registers fresh: it covers every kick before it */
+diff --git a/hw/xbox/hle/mem/barrier.c b/hw/xbox/hle/mem/barrier.c
+index 2102f8eb11..81db0ab2a3 100644
+--- a/hw/xbox/hle/mem/barrier.c
++++ b/hw/xbox/hle/mem/barrier.c
+@@ -762,9 +762,21 @@ void hle_barrier_report_pushed(uint32_t pa, uint32_t frame)
+     g_rpt.e[k].frame = frame;
+     g_rpt.e[k].decoded = false;
+     g_rpt.e[k].seq = ++g_rpt.seq ? g_rpt.seq : ++g_rpt.seq;
+-    if (!g_rpt.shut[pg]) {
+-        g_rpt.shut[pg] = true;
+-        hle_host_mem_noaccess(pa & ~4095u, 4096, true);
++    rpt_unlock();
++}
++
++void hle_barrier_report_frame(uint32_t frame)
++{
++    rpt_lock();
++    for (unsigned k = 0; k < RPT_PENDING; k++) {
++        if (!g_rpt.e[k].seq || (int32_t)(g_rpt.e[k].frame - frame) >= 0) {
++            continue;
++        }
++        const int pg = rpt_page(g_rpt.e[k].pa);
++        if (pg >= 0 && !g_rpt.shut[pg]) {
++            g_rpt.shut[pg] = true;
++            hle_host_mem_noaccess(g_rpt.page[pg] << 12, 4096, true);
++        }
+     }
+     rpt_unlock();
+ }
+diff --git a/hw/xbox/hle/mem/barrier.h b/hw/xbox/hle/mem/barrier.h
+index da56517edf..f12377ef15 100644
+--- a/hw/xbox/hle/mem/barrier.h
++++ b/hw/xbox/hle/mem/barrier.h
+@@ -125,6 +125,11 @@ void hle_barrier_set_catch_up(void (*catch_up)(void));
+  * as for an interrupt trap, disabled FIFO access or a flip stall. The guest skips waiting for
+  * reports the held decoder has yet to reach. */
+ void hle_barrier_report_pushed(uint32_t pa, uint32_t frame);
++/* The guest is in a new frame: only now can an access have to wait for the
++ * reports pushed before it, and their pages close. (Closed at each push,
++ * a page faulted at each: Halo writes a report's memory before every one of
++ * its 85 tests a frame.) */
++void hle_barrier_report_frame(uint32_t frame);
+ void hle_barrier_report_decoded(uint32_t pa);
+ void hle_barrier_report_written(uint32_t pa);
+ void hle_barrier_set_report_scout(uint32_t (*scout)(void), bool (*held)(void));

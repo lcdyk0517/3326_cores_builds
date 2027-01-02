@@ -1,0 +1,292 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Map Xbox guest memory at host address 0 when available
+
+Place the 64 MiB guest RAM mapping at low address 0 so FEX-translated
+code can address guest memory without adding a non-zero base register.
+
+---
+ native/core/vm.c   |  104 +++++++++++++++++++++++++++++++++++++++++++++-------
+ native/core/vm.h   |   16 ++++++--
+ native/cpu/cpu.cpp |    6 ++-
+ native/kernel/mm.c |    7 +++-
+ 4 files changed, 109 insertions(+), 24 deletions(-)
+
+diff --git a/native/core/vm.c b/native/core/vm.c
+index adea8f8367..983bdf52a3 100644
+--- a/native/core/vm.c
++++ b/native/core/vm.c
+@@ -71,6 +71,67 @@ void nc_big_free(void *p, size_t size)
+     }
+ }
+ 
++/* The guest addresses reserved with guest address 0 at host address 0: user
++ * space and the contiguous window, the start of the system range, the GPU
++ * window and the devices. The GPU driver may only have addresses below 4 GiB
++ * itself (Mali-G31), so what no title maps is left to it. The first 64 KiB
++ * can't be mapped on Linux (vm.mmap_min_addr), nor does a title map them. */
++static const struct {
++    uint64_t lo, hi;
++} g_zero[] = {
++    {NC_GUARD, NC_CONTIG_WINDOW + NC_RAM_MAX},
++    {NC_SYS_WINDOW, NC_SYS_WINDOW + NC_SYS_ZERO},
++    {NC_GPU_WINDOW, (1ull << 32) + NC_GUARD},
++};
++#define NZERO (sizeof(g_zero) / sizeof(g_zero[0]))
++
++static void release_zero(unsigned n)
++{
++    while (n--) {
++        munmap((void *)(uintptr_t)g_zero[n].lo, g_zero[n].hi - g_zero[n].lo);
++    }
++}
++
++/* NC_VM_ZERO=0: not used (A/B). */
++static bool reserve_zero(NcVm *vm)
++{
++#if defined(__aarch64__) && defined(MAP_FIXED_NOREPLACE)
++    const char *e = getenv("NC_VM_ZERO");
++    if (e && !atoi(e)) {
++        return false;
++    }
++    for (unsigned i = 0; i < NZERO; i++) {
++        void *const want = (void *)(uintptr_t)g_zero[i].lo;
++        const size_t len = g_zero[i].hi - g_zero[i].lo;
++        void *const r = mmap(want, len, PROT_NONE,
++                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
++        if (r != want) {
++            nc_log("hakuX-lr-native", "vm: %08llx+%zx is taken", (unsigned long long)g_zero[i].lo, len);
++            if (r != MAP_FAILED) {
++                munmap(r, len);         /* a kernel without the flag */
++            }
++            release_zero(i);
++            return false;
++        }
++    }
++    return true;
++#else
++    (void)vm;
++    return false;
++#endif
++}
++
++/* Whether guest [va, va + len) is the guest's to map. */
++static bool reserved(const NcVm *vm, uint32_t va, uint32_t len)
++{
++    for (unsigned i = 0; vm->base == NULL && i < NZERO; i++) {
++        if (va >= g_zero[i].lo && (uint64_t)va + len <= g_zero[i].hi) {
++            return true;
++        }
++    }
++    return vm->base != NULL;
++}
++
+ bool nc_vm_init(NcVm *vm, uint32_t ram_size)
+ {
+ #ifndef __ANDROID__
+@@ -83,16 +144,20 @@ bool nc_vm_init(NcVm *vm, uint32_t ram_size)
+     memset(vm, 0, sizeof(*vm));
+     vm->ram_fd = -1;
+ 
+-    /* 4 GiB of guest address space with PROT_NONE guards on both sides. */
+-    vm->reservation_len = (1ull << 32) + 2 * NC_GUARD;
+-    void *r = mmap(NULL, vm->reservation_len, PROT_NONE,
+-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+-    if (r == MAP_FAILED) {
+-        nc_log("hakuX-lr-native", "vm: reserve failed: %s", strerror(errno));
+-        return false;
++    /* First choice: guest address 0 at host address 0, which spares the
++     * translated code an addition at most memory accesses. Else 4 GiB
++     * anywhere, with PROT_NONE guards on both sides. */
++    if (!reserve_zero(vm)) {
++        vm->reservation_len = (1ull << 32) + 2 * NC_GUARD;
++        void *r = mmap(NULL, vm->reservation_len, PROT_NONE,
++                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++        if (r == MAP_FAILED) {
++            nc_log("hakuX-lr-native", "vm: reserve failed: %s", strerror(errno));
++            return false;
++        }
++        vm->reservation = r;
++        vm->base = vm->reservation + NC_GUARD;
+     }
+-    vm->reservation = r;
+-    vm->base = (uint8_t *)r + NC_GUARD;
+ 
+     /* Guest RAM is an AHB's memory when the platform gives its fd (the
+      * GPU imports the same buffer: vertices, uploads and readbacks in place,
+@@ -132,7 +197,7 @@ bool nc_vm_init(NcVm *vm, uint32_t ram_size)
+     if (!nc_vm_map(vm, NC_CONTIG_WINDOW, 0, ram_size) || !nc_vm_map(vm, NC_GPU_WINDOW, 0, vm->gpu_size)) {
+         return false;
+     }
+-    vm->ram = vm->base + NC_CONTIG_WINDOW;
++    vm->ram = nc_vm_host(vm, NC_CONTIG_WINDOW);
+ 
+     /* Physical memory below the kernel image (0x10000) is never handed out,
+      * as on the Xbox: devices whose DMA pointers the title hasn't set yet
+@@ -149,6 +214,8 @@ void nc_vm_destroy(NcVm *vm)
+     }
+     if (vm->reservation) {
+         munmap(vm->reservation, vm->reservation_len);  /* every guest mapping with it */
++    } else if (vm->ram_size) {
++        release_zero(NZERO);
+     }
+     if (vm->ram_fd >= 0) {
+         close(vm->ram_fd);
+@@ -216,7 +283,7 @@ static int view_prot(NcVm *vm, uint32_t va, uint32_t len, int prot)
+             return 0;
+         }
+     }
+-    const int r = mprotect(vm->base + va, len, prot);
++    const int r = mprotect(nc_vm_host(vm, va), len, prot);
+     if (r == 0) {
+         if (g_hlag) {
+             memset(g_hlag + p0, 0, p1 - p0);
+@@ -235,7 +302,7 @@ bool nc_vm_view_sync(NcVm *vm, uint32_t va)
+     bool synced = false;
+     pthread_mutex_lock(&g_prot_lock);
+     if (g_hlag && vm->vprot && g_hlag[p]) {
+-        synced = mprotect(vm->base + (va & ~(NC_PAGE - 1)), NC_PAGE, vm->vprot[p]) == 0;
++        synced = mprotect(nc_vm_host(vm, va & ~(NC_PAGE - 1)), NC_PAGE, vm->vprot[p]) == 0;
+         if (synced) {
+             g_hlag[p] = 0;
+         }
+@@ -307,7 +374,11 @@ static bool map_range(NcVm *vm, uint32_t va, uint32_t pa, uint32_t len, bool vie
+         nc_log("hakuX-lr-native", "vm: bad map va=%08x pa=%08x len=%x", va, pa, len);
+         return false;
+     }
+-    void *want = vm->base + va;
++    if (!reserved(vm, va, len)) {
++        nc_log("hakuX-lr-native", "vm: map va=%08x len=%x: not a reserved address", va, len);
++        return false;
++    }
++    void *want = nc_vm_host(vm, va);
+     pthread_mutex_lock(&g_prot_lock);
+     void *m = mmap(want, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, vm->ram_fd, pa);
+     if (m != want) {
+@@ -338,7 +409,7 @@ static bool map_range(NcVm *vm, uint32_t va, uint32_t pa, uint32_t len, bool vie
+             prot = PROT_READ;                   /* still tracked */
+         }
+         if (prot != (PROT_READ | PROT_WRITE)) {
+-            mprotect(vm->base + va + off, NC_PAGE, prot);
++            mprotect(nc_vm_host(vm, va + off), NC_PAGE, prot);
+         }
+         vm->vprot[(va + off) / NC_PAGE] = (uint8_t)prot;
+         if (g_hlag) {
+@@ -500,7 +571,10 @@ void nc_vm_protect_page(NcVm *vm, uint32_t pa, bool ro)
+ 
+ bool nc_vm_unmap(NcVm *vm, uint32_t va, uint32_t len)
+ {
+-    void *want = vm->base + va;
++    if (!reserved(vm, va, len)) {
++        return false;                   /* nothing was mapped there */
++    }
++    void *want = nc_vm_host(vm, va);
+     pthread_mutex_lock(&g_prot_lock);
+     if (mmap(want, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1,
+              0) != want) {
+diff --git a/native/core/vm.h b/native/core/vm.h
+index 4e538376fe..f25a7d0299 100644
+--- a/native/core/vm.h
++++ b/native/core/vm.h
+@@ -23,10 +23,12 @@ extern "C" {
+ #define NC_GPU_REACH     (128u << 20)
+ #define NC_CONTIG_WINDOW 0x80000000u
+ #define NC_GPU_WINDOW    0xF0000000u /* NV2A BAR1: another view of RAM */
++#define NC_SYS_WINDOW    0xD0000000u /* the kernel's system range (native/kernel/mm.c) */
++#define NC_SYS_ZERO      (128u << 20) /* as much of it with guest address 0 at host address 0 */
+ 
+ typedef struct NcVm {
+     uint8_t *base;         /* host address of guest VA 0 */
+-    uint8_t *reservation;  /* base minus the low guard */
++    uint8_t *reservation;  /* base minus the low guard; NULL with base NULL (reserved in pieces) */
+     size_t reservation_len;
+     int ram_fd;            /* guest physical RAM */
+     uint32_t ram_size;
+@@ -185,19 +187,21 @@ uint32_t nc_vm_free_bytes(const NcVm *vm);
+  * largest, as text (out-of-memory reports). */
+ void nc_vm_free_runs(const NcVm *vm, char *buf, size_t len);
+ 
++/* As a number: base may be NULL, where the compiler takes NULL plus something
++ * for a pointer that can't be, and "is it NULL" for "is base NULL". */
+ static inline void *nc_vm_host(const NcVm *vm, uint32_t va)
+ {
+-    return vm->base + va;
++    return (void *)((uintptr_t)vm->base + va);
+ }
+ 
+ static inline uint32_t nc_vm_rd32(const NcVm *vm, uint32_t va)
+ {
+-    return nc_rd32(vm->base + va);
++    return nc_rd32((const uint8_t *)nc_vm_host(vm, va));
+ }
+ 
+ static inline void nc_vm_wr32(NcVm *vm, uint32_t va, uint32_t v)
+ {
+-    nc_wr32(vm->base + va, v);
++    nc_wr32((uint8_t *)nc_vm_host(vm, va), v);
+ }
+ 
+ /* Guest VA of a host pointer inside the reservation, or UINT64_MAX. */
+@@ -213,6 +217,10 @@ static inline uint64_t nc_vm_guest_of(const NcVm *vm, const void *host)
+ static inline uint64_t nc_vm_guest_of_wrapped(const NcVm *vm, const void *host)
+ {
+     uintptr_t h = (uintptr_t)host, r = (uintptr_t)vm->reservation, b = (uintptr_t)vm->base;
++    if (!b) {
++        /* guest address 0 at host address 0: 64 KiB past either end */
++        return h - (1ull << 32) < 0x10000u || h >= ~(uintptr_t)0xFFFFu ? (uint32_t)h : UINT64_MAX;
++    }
+     if (h < r || h - r >= vm->reservation_len || nc_vm_guest_of(vm, host) != UINT64_MAX) {
+         return UINT64_MAX;
+     }
+diff --git a/native/cpu/cpu.cpp b/native/cpu/cpu.cpp
+index c6d80f4e18..1d09b9f924 100644
+--- a/native/cpu/cpu.cpp
++++ b/native/cpu/cpu.cpp
+@@ -660,8 +660,8 @@ static void RepProgress(NcCpu* cpu, FEXCore::Core::CPUState& S, const ucontext_t
+   if ((HostInsn & 0x3B200C00u) == 0x19000400u) {
+     return;
+   }
+-  const auto* Membase = static_cast<const uint8_t*>(cpu->Sys.Cfg.membase);
+-  const auto* Insn = Membase + static_cast<uint32_t>(S.rip);
++  const auto Membase = reinterpret_cast<uintptr_t>(cpu->Sys.Cfg.membase);     // 0 is one
++  const auto* Insn = reinterpret_cast<const uint8_t*>(Membase + static_cast<uint32_t>(S.rip));
+   bool Rep = false, Op16 = false;
+   unsigned p = 0;
+   for (; p < 8; p++) {
+@@ -682,7 +682,7 @@ static void RepProgress(NcCpu* cpu, FEXCore::Core::CPUState& S, const ucontext_t
+   const uint32_t Size = (Opc & 1) ? (Op16 ? 2 : 4) : 1;
+   const uint32_t Edi = static_cast<uint32_t>(S.gregs[FEXCore::X86State::REG_RDI]);
+   const uint32_t Ecx = static_cast<uint32_t>(S.gregs[FEXCore::X86State::REG_RCX]);
+-  const uint32_t Next = static_cast<uint32_t>(uc->uc_mcontext.regs[1] - reinterpret_cast<uintptr_t>(Membase));
++  const uint32_t Next = static_cast<uint32_t>(uc->uc_mcontext.regs[1] - Membase);
+   const uint32_t Done = (Next - Edi) / Size;
+   if (Done == 0 || Done > Ecx) {
+     return;
+diff --git a/native/kernel/mm.c b/native/kernel/mm.c
+index 394a6e3fa9..9e3cc0585a 100644
+--- a/native/kernel/mm.c
++++ b/native/kernel/mm.c
+@@ -31,7 +31,7 @@
+ #define USER_LO   0x00010000u
+ #define USER_HI   0x7FFE0000u
+ #define VA_GRAIN  0x10000u
+-#define NC_SYS_BASE 0xD0000000u            /* the system range (sys_reserve) */
++#define NC_SYS_BASE NC_SYS_WINDOW          /* the system range (sys_reserve) */
+ #define MAX_REGIONS 4096
+ /* One allocation per 4 KiB page of a 128 MiB console. */
+ #define MAX_CONTIG  ((128u << 20) / NC_PAGE)
+@@ -444,11 +444,14 @@ static void decommit(NcKernel *k, uint32_t va, uint32_t size)
+  * stepped over. */
+ #define SYS_BASE NC_SYS_BASE
+ #define SYS_END  NC_GPU_WINDOW
++/* What of it is reserved for the guest (vm.c). */
++#define SYS_LIMIT(vm) ((vm)->base ? SYS_END : SYS_BASE + NC_SYS_ZERO)
+ 
+ static uint32_t sys_reserve(NcKernel *k, uint32_t len)
+ {
++    const uint32_t end = SYS_LIMIT(k->vm);
+     uint32_t va = SYS_BASE;
+-    while (len <= SYS_END - va) {
++    while (va < end && len <= end - va) {
+         uint32_t past = 0;
+         for (unsigned i = 0; i < g_nregions; i++) {
+             const Region *r = &g_regions[i];

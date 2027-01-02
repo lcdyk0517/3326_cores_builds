@@ -1,0 +1,718 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Do not compute flags that nobody reads
+
+Follow the flags around loops, through jumps and out of functions. Compilers
+never return anything in the flags, so they count as dead at a return, unless
+a caller is seen to read them: such a function is translated again with them.
+Also move the lookup for returns that miss the return stack out of the way.
+
+---
+ FEXCore/Source/Interface/Context/Context.h         |   10 +
+ FEXCore/Source/Interface/Core/Core.cpp             |   46 ++++
+ FEXCore/Source/Interface/Core/Frontend.cpp         |  218 ++++++++++++++++++++
+ FEXCore/Source/Interface/Core/Frontend.h           |    4 
+ FEXCore/Source/Interface/Core/JIT/BranchOps.cpp    |   50 +++--
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp          |    9 +
+ FEXCore/Source/Interface/Core/JIT/JITClass.h       |    9 +
+ FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp |   21 ++
+ FEXCore/Source/Interface/Core/OpcodeDispatcher.h   |    4 
+ .../Passes/RedundantFlagCalculationElimination.cpp |   92 +++++++-
+ FEXCore/include/FEXCore/Core/Context.h             |    8 +
+ FEXCore/include/FEXCore/Core/CoreState.h           |    3 
+ 12 files changed, 430 insertions(+), 44 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 98be1f8..0474509 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -512,6 +512,16 @@ public:
+     X87SinglePrecision.store(true, std::memory_order_relaxed);
+   }
+ 
++  // haku: the functions whose returned flags a caller reads (all of them with ReturnedFlagsKept). Used on
++  // the guest's thread only.
++  static constexpr uint64_t RETURNED_FLAGS_RANGE = 4096;
++  fextl::set<uint64_t> ReturnedFlagsFunctions;
++  fextl::vector<uint64_t> ReturnedFlagsAdded;
++  bool ReturnedFlagsKept = false;
++  void AddReturnedFlagsFunction(std::optional<uint64_t> Entry);
++  bool ReturnKeepsFlags(uint64_t RIP) const;
++  void KeepReturnedFlags(FEXCore::Core::InternalThreadState* Thread) override;
++
+   // haku: see Context::EnableSystemOps / SetGuestCycleCounterRatio / SetIDTRegister / SetHookQuery
+   // / EnableX87SinglePrecision.
+   bool SystemOps = false;
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 60e676a..b4f4049 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -132,6 +132,42 @@ static GetFrameBlockInfoResult GetFrameBlockInfo(FEXCore::Core::CpuStateFrame* F
+   return {InlineHeader, nullptr};
+ }
+ 
++void ContextImpl::AddReturnedFlagsFunction(std::optional<uint64_t> Entry) {
++  if (!Entry) {
++    ReturnedFlagsKept = true; // an indirect call: could be any
++    return;
++  }
++  if (ReturnedFlagsFunctions.insert(*Entry).second) {
++    ReturnedFlagsAdded.push_back(*Entry);
++  }
++}
++
++bool ContextImpl::ReturnKeepsFlags(uint64_t RIP) const {
++  if (!SystemOps || ReturnedFlagsKept) {
++    return true;
++  }
++  // The function's returns, wherever its translation starts: any close behind an entry.
++  const auto Next = ReturnedFlagsFunctions.upper_bound(RIP);
++  return Next != ReturnedFlagsFunctions.begin() && RIP - *std::prev(Next) < RETURNED_FLAGS_RANGE;
++}
++
++void ContextImpl::KeepReturnedFlags(FEXCore::Core::InternalThreadState* Thread) {
++  std::scoped_lock Lock(CodeInvalidationMutex);
++  const auto Invalidate = [&](uint64_t Start, uint64_t Length) {
++    InvalidateCodeBuffersCodeRange(Start, Length);
++    InvalidateThreadCachedCodeRange(Thread, Start, Length);
++  };
++  if (ReturnedFlagsKept) {
++    Invalidate(0, 0xFFFFF000u);
++  } else {
++    for (const auto Entry : ReturnedFlagsAdded) {
++      Invalidate(Entry, RETURNED_FLAGS_RANGE);
++    }
++    Invalidate(Thread->CurrentFrame->State.rip, 1); // the translation that only left
++  }
++  ReturnedFlagsAdded.clear();
++}
++
+ const CPU::CPUBackend::JITCodeHeader* ContextImpl::FindBlockHeader(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+   if (SystemOps) {
+     return Thread->CPUBackend->FindBlockHeader(HostPC);
+@@ -582,7 +618,15 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+     }
+ #endif
+ 
+-    for (size_t j = 0; j < CodeBlocks.size(); ++j) {
++    // haku: not translated before the embedder knows (the other blocks leave to the dispatcher: Finalize)
++    const bool ReturnedFlagsRead = SystemOps && !ReturnedFlagsKept && Thread->FrontendDecoder->FindReturnedFlagsRead();
++    if (ReturnedFlagsRead) {
++      Thread->OpDispatcher->SetNewBlockIfChanged(GuestRIP);
++      Thread->OpDispatcher->StartNewBlock();
++      Thread->OpDispatcher->ReturnedFlagsExit();
++    }
++
++    for (size_t j = 0; j < CodeBlocks.size() && !ReturnedFlagsRead; ++j) {
+       const auto& Block = CodeBlocks[j];
+ 
+       // Dispatch failures and invalid instructions terminate only the decoded
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index dafb427..2221a1a 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1159,6 +1159,224 @@ Decoder::DecodedBlockStatus Decoder::DecodeInstruction(uint64_t PC) {
+   return DecodedBlockStatus::SUCCESS;
+ }
+ 
++// haku: whether the Count instructions at Insts read one of the Unset flags (bit 0: the carry, bit 1: the
++// others) before they set it. Leaves the ones neither read nor set in Unset.
++static bool ReadsFlagsFirst(const FEXCore::Context::ContextImpl* CTX, const FEXCore::X86Tables::DecodedInst* Insts, size_t Count,
++                            unsigned& Unset) {
++  enum : unsigned { C = 1, NotC = 2 };
++  constexpr auto Condition = [](uint8_t CC) -> unsigned {
++    switch ((CC & 0xF) >> 1) {
++    case 1: return C;        // B, AE
++    case 3: return C | NotC; // BE, A
++    default: return NotC;
++    }
++  };
++
++  for (size_t i = 0; i < Count && Unset; ++i) {
++    const auto* Code = CTX->GuestToHost<const uint8_t>(Insts[i].PC);
++    bool Rep = false;
++    for (;; ++Code) {
++      const uint8_t B = *Code;
++      Rep |= B == 0xF2 || B == 0xF3;
++      if (!(B == 0x66 || B == 0x67 || B == 0xF0 || B == 0xF2 || B == 0xF3 || B == 0x26 || B == 0x2E || B == 0x36 || B == 0x3E ||
++            B == 0x64 || B == 0x65)) {
++        break;
++      }
++    }
++    const uint8_t Op = Code[0], Next = Code[1], Reg = (Next >> 3) & 7;
++
++    unsigned Reads = 0, Writes = 0;
++    constexpr unsigned All = C | NotC;
++    switch (Op) {
++    case 0x0F:
++      switch (Next) {
++      case 0x40 ... 0x4F:
++      case 0x80 ... 0x9F: Reads = Condition(Next); break;
++      case 0xA3:
++      case 0xAB:
++      case 0xB3:
++      case 0xBA:
++      case 0xBB: Writes = C; break;
++      case 0x2E ... 0x2F:
++      case 0xAF ... 0xB1:
++      case 0xBC ... 0xBD:
++      case 0xC0 ... 0xC1: Writes = All; break;
++      default: break;
++      }
++      break;
++    case 0x27:
++    case 0x2F:
++    case 0x37:
++    case 0x3F: Reads = All; break; // DAA, DAS, AAA, AAS
++    case 0x10 ... 0x15:
++    case 0x18 ... 0x1D: Reads = C; Writes = All; break; // ADC, SBB
++    case 0x00 ... 0x05:
++    case 0x08 ... 0x0D:
++    case 0x20 ... 0x25:
++    case 0x28 ... 0x2D:
++    case 0x30 ... 0x35:
++    case 0x38 ... 0x3D: Writes = All; break;
++    case 0x40 ... 0x4F: Writes = NotC; break; // INC, DEC
++    case 0x69:
++    case 0x6B:
++    case 0x84 ... 0x85:
++    case 0x9D ... 0x9E:
++    case 0xA8 ... 0xA9: Writes = All; break;
++    case 0x70 ... 0x7F: Reads = Condition(Op); break;
++    case 0x80 ... 0x83: Reads = Reg == 2 || Reg == 3 ? C : 0; Writes = All; break;
++    case 0x9C:
++    case 0x9F: Reads = All; break; // PUSHF, LAHF
++    case 0xA6 ... 0xA7:
++    case 0xAE ... 0xAF: Writes = Rep ? 0 : All; break; // CMPS, SCAS
++    case 0xC0 ... 0xC1:
++    case 0xD0 ... 0xD3:
++      // Rotates: the ones through the carry read it, the others write no more than it. Shifts by CL may do nothing.
++      Reads = Reg == 2 || Reg == 3 ? C : 0;
++      Writes = Reg >= 4 && Op != 0xD2 && Op != 0xD3 ? All : 0;
++      break;
++    case 0xCE:
++    case 0xE0 ... 0xE1: Reads = NotC; break; // INTO, LOOPNE, LOOPE
++    case 0xD6:
++    case 0xF5: Reads = C; break; // SALC, CMC
++    case 0xDA:
++    case 0xDB:
++      if (Next >= 0xC0 && Next <= 0xDF) {
++        Reads = All; // FCMOVcc
++        break;
++      }
++      [[fallthrough]];
++    case 0xDF: Writes = Next >= 0xE8 && Next <= 0xF7 ? All : 0; break; // FCOMI
++    case 0xF6 ... 0xF7: Writes = Reg == 2 ? 0 : All; break;            // all but NOT
++    case 0xF8 ... 0xF9: Writes = C; break;
++    case 0xFE: Writes = NotC; break;
++    case 0xFF: Writes = Reg < 2 ? NotC : 0; break;
++    default: break;
++    }
++
++    if (Reads & Unset) {
++      return true;
++    }
++    Unset &= ~Writes;
++  }
++  return false;
++}
++
++bool Decoder::FindReturnedFlagsRead() const {
++  using namespace FEXCore::X86Tables;
++  const auto Target = [](const DecodedInst& Inst) -> uint64_t {
++    return static_cast<uint32_t>(Inst.PC + Inst.InstSize + Inst.Src[0].Literal());
++  };
++  const auto FindBlock = [this](uint64_t Entry) -> const DecodedBlocks* {
++    const auto Block = std::find_if(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), [&](const auto& B) { return B.Entry == Entry; });
++    return Block == BlockInfo.Blocks.end() || !Block->NumInstructions ? nullptr : &*Block;
++  };
++  // A function whose flags are read itself: what it returns with counts as read.
++  const bool Kept = CTX->ReturnedFlagsFunctions.contains(EntryPoint);
++
++  // Blocks to look at, by the flags that are still the callee's there.
++  fextl::map<uint64_t, unsigned> Seen;
++  fextl::vector<std::pair<uint64_t, unsigned>> Todo;
++  const auto Add = [&](uint64_t Entry, unsigned Unset) {
++    auto& Known = Seen[Entry];
++    if (Unset & ~Known) {
++      Known |= Unset;
++      Todo.emplace_back(Entry, Unset);
++    }
++  };
++
++  const auto ReadBehindCall = [&](const DecodedInst& Call) {
++    const uint64_t Return = Call.PC + Call.InstSize;
++    if (!FindBlock(Return)) {
++      // Not decoded with the call: its first instruction.
++      const DecodedInst Behind {.PC = Return};
++      unsigned Unset = 3;
++      return ReadsFlagsFirst(CTX, &Behind, 1, Unset);
++    }
++
++    Seen.clear();
++    Todo.clear();
++    Add(Return, 3);
++    while (!Todo.empty()) {
++      auto [Entry, Unset] = Todo.back();
++      Todo.pop_back();
++      const auto* Block = FindBlock(Entry);
++      if (!Block) {
++        continue;
++      }
++      if (ReadsFlagsFirst(CTX, Block->DecodedInstructions, Block->NumInstructions, Unset)) {
++        return true;
++      }
++      if (!Unset) {
++        continue;
++      }
++
++      const auto& Last = Block->DecodedInstructions[Block->NumInstructions - 1];
++      if (!Last.TableInfo || !(Last.TableInfo->Flags & InstFlags::FLAGS_SETS_RIP)) {
++        Add(Last.PC + Last.InstSize, Unset);
++        continue;
++      }
++      if (Last.TableInfo->Flags & InstFlags::FLAGS_CALL) {
++        continue; // functions get none
++      }
++      switch (Last.OP) {
++      case 0x70 ... 0x7F:
++      case 0x80 ... 0x8F:
++      case 0xE0 ... 0xE3: Add(Last.PC + Last.InstSize, Unset); [[fallthrough]];
++      case 0xE9:
++      case 0xEB: Add(Target(Last), Unset); break;
++      case 0xC2:
++      case 0xC3:
++        if (Kept) {
++          return true;
++        }
++        break;
++      default: break;
++      }
++    }
++    return false;
++  };
++
++  bool Found = false;
++  for (const auto& Block : BlockInfo.Blocks) {
++    if (!Block.NumInstructions) {
++      continue;
++    }
++    const auto& Last = Block.DecodedInstructions[Block.NumInstructions - 1];
++    if (!Last.TableInfo || !(Last.TableInfo->Flags & InstFlags::FLAGS_SETS_RIP)) {
++      continue;
++    }
++    if (Last.TableInfo->Flags & InstFlags::FLAGS_CALL) {
++      const bool Known = Last.OP == 0xE8 && Last.Src[0].IsLiteral();
++      if (!(Known && CTX->ReturnedFlagsFunctions.contains(Target(Last))) && ReadBehindCall(Last)) {
++        CTX->AddReturnedFlagsFunction(Known ? std::optional(Target(Last)) : std::nullopt);
++        Found = true;
++      }
++    } else if (Kept) {
++      // Its last part, jumped to
++      switch (Last.OP) {
++      case 0x70 ... 0x7F:
++      case 0x80 ... 0x8F:
++      case 0xE9:
++      case 0xEB:
++        if (!FindBlock(Target(Last)) && !CTX->ReturnedFlagsFunctions.contains(Target(Last))) {
++          CTX->AddReturnedFlagsFunction(Target(Last));
++          Found = true;
++        }
++        break;
++      case 0xC2:
++      case 0xC3:
++        if (!CTX->ReturnKeepsFlags(Last.PC)) {
++          CTX->AddReturnedFlagsFunction(Block.Entry);
++          Found = true;
++        }
++        break;
++      default: break;
++      }
++    }
++  }
++  return Found;
++}
++
+ void Decoder::BranchTargetInMultiblockRange() {
+   if (!CTX->Config.Multiblock) {
+     return;
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index 3cb0290..cc6a075 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -75,6 +75,10 @@ public:
+     return &BlockInfo;
+   }
+ 
++  // haku: looks for calls with code behind them that reads the flags the function left, and tells the
++  // context the functions (AddReturnedFlagsFunction). True if there was one it didn't know.
++  bool FindReturnedFlagsRead() const;
++
+   uint64_t DecodedMinAddress {};
+   uint64_t DecodedMaxAddress {~0ULL};
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index e86a64b..82a697a 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -43,6 +43,29 @@ DEF_OP(CallbackReturn) {
+   ret();
+ }
+ 
++// TMP2: the host code for the guest address in RipReg, from the L1 cache, or the dispatcher.
++void Arm64JITCore::EmitTargetLookup(ARMEmitter::Register RipReg) {
++  ARMEmitter::ForwardLabel SkipFullLookup;
++
++  // L1 Cache
++  ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
++
++  // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
++  // L1Mask is pre-shifted.
++  and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
++  add(TMP1, TMP1, TMP2);
++
++  ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
++
++  // Note: sub+cbnz used over cmp+br to preserve flags.
++  sub(TMP1, TMP1, RipReg.X());
++  (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
++  ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
++  str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
++
++  (void)Bind(&SkipFullLookup);
++}
++
+ DEF_OP(ExitFunction) {
+   auto Op = IROp->C<IR::IROp_ExitFunction>();
+ 
+@@ -192,33 +215,20 @@ DEF_OP(ExitFunction) {
+     }
+ #endif
+   } else {
+-    ARMEmitter::ForwardLabel SkipFullLookup;
+     auto RipReg = GetReg(Op->NewRIP);
+ 
+     if (Op->Hint == IR::BranchHint::Return) {
+       // First try to pop from the call-ret stack, otherwise follow the normal path (but ending in a ret)
+       ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, 0x10);
+       sub(TMP1, TMP1, RipReg.X());
+-      (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
++      auto& Lookup = ReturnLookups[RipReg.Idx()];
++      Lookup.Used = true;
++      cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Lookup.Label);
++      ret(TMP2);
++      return;
+     }
+ 
+-    // L1 Cache
+-    ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.L1Pointer));
+-
+-    // Calculate (tmp1 + ((ripreg & L1_ENTRIES_MASK) << 4)) for the address
+-    // L1Mask is pre-shifted.
+-    and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, RipReg, ARMEmitter::ShiftType::LSL, FEXCore::ilog2(sizeof(LookupCache::LookupCacheEntry)));
+-    add(TMP1, TMP1, TMP2);
+-
+-    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP1, TMP1, 0);
+-
+-    // Note: sub+cbnz used over cmp+br to preserve flags.
+-    sub(TMP1, TMP1, RipReg.X());
+-    (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
+-    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+-    str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+-
+-    (void)Bind(&SkipFullLookup);
++    EmitTargetLookup(RipReg);
+     if (Op->Hint == IR::BranchHint::Call) {
+       ARMEmitter::ForwardLabel l_CallReturn;
+       if (!Op->CallReturnBlock.IsInvalid()) {
+@@ -231,8 +241,6 @@ DEF_OP(ExitFunction) {
+       }
+       blr(TMP2);
+       (void)Bind(&l_CallReturn);
+-    } else if (Op->Hint == IR::BranchHint::Return) {
+-      ret(TMP2);
+     } else {
+       br(TMP2);
+     }
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index fb2c816..c868c35 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -887,6 +887,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   JumpTargets.clear();
+   CallReturnTargets.clear();
+   PendingJumpThunks.clear();
++  ReturnLookups = {};
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+ 
+@@ -1019,6 +1020,14 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   }
+   PendingTargetLabel = nullptr;
+ 
++  for (uint32_t i = 0; i < ReturnLookups.size(); ++i) {
++    if (ReturnLookups[i].Used) {
++      BindOrRestart(&ReturnLookups[i].Label);
++      EmitTargetLookup(ARMEmitter::Register(i));
++      ret(TMP2);
++    }
++  }
++
+   ARMEmitter::ForwardLabel l_ExitLink;
+   for (auto& PendingJumpThunk : PendingJumpThunks) {
+     // Align as 64-bit atomics are used on the HostCode field.
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index cfaf393..1248cb1 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -112,6 +112,15 @@ private:
+   };
+   fextl::vector<PendingJumpThunk> PendingJumpThunks;
+ 
++  // haku: where a return goes when the shadow stack has another address on top, by the register its RIP is
++  // in: behind the block's code. Returns are frequent and this is rare.
++  struct ReturnLookup {
++    bool Used;
++    ARMEmitter::ForwardLabel Label;
++  };
++  std::array<ReturnLookup, 32> ReturnLookups;
++  void EmitTargetLookup(ARMEmitter::Register RipReg);
++
+   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
+ 
+   static uint64_t ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEXCore::Context::ExitFunctionLinkData* Record);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index da35ae9..b8860b9 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -114,6 +114,13 @@ void OpDispatchBuilder::RETOp(OpcodeArgs) {
+   // Store the new stack pointer
+   StoreGPRRegister(X86State::REG_RSP, SP);
+ 
++  if (!CTX->ReturnKeepsFlags(Op->PC)) {
++    // haku: nothing the function returns, as compilers have it. Known to be so: a caller that looks at
++    // them is found before it runs (Decoder::FindReturnedFlagsRead).
++    FlushRegisterCache();
++    _InvalidateFlags(AllEFLAGS);
++  }
++
+   // Store the new RIP
+   ExitFunction(NewRIP, BranchHint::Return);
+   BlockSetRIP = true;
+@@ -5398,10 +5405,7 @@ static void SystemExitIf(OpDispatchBuilder* OD, Ref Cond, uint64_t Address, uint
+   if (Kind == FEXCore::Core::SystemOpKind::Interrupt) {
+     // haku: the guest goes on at this block's first instruction, whatever happens in between: only
+     // the flags the block itself reads (BodyBlock) have to be right.
+-    constexpr uint64_t Flags = (1ULL << X86State::RFLAG_CF_RAW_LOC) | (1ULL << X86State::RFLAG_PF_RAW_LOC) |
+-                               (1ULL << X86State::RFLAG_AF_RAW_LOC) | (1ULL << X86State::RFLAG_ZF_RAW_LOC) |
+-                               (1ULL << X86State::RFLAG_SF_RAW_LOC) | (1ULL << X86State::RFLAG_OF_RAW_LOC);
+-    OD->_InvalidateFlags(Flags | IR::InvalidateEdgeX87CC | IR::InvalidateEdgeAX);
++    OD->_InvalidateFlags(OpDispatchBuilder::AllEFLAGS | IR::InvalidateEdgeX87CC | IR::InvalidateEdgeAX);
+   }
+   OD->_Syscall();
+ 
+@@ -5416,6 +5420,15 @@ void OpDispatchBuilder::InterruptCheck(uint64_t BlockEntry, uint64_t GuestRIP) {
+   SystemExitIf(this, Pending, BlockEntry, GuestRIP, FEXCore::Core::SystemOpKind::Interrupt, GetGPROpSize());
+ }
+ 
++void OpDispatchBuilder::ReturnedFlagsExit() {
++  const auto GPRSize = GetGPROpSize();
++  _StoreContextGPR(GPRSize, _EntrypointOffset(GPRSize, 0), offsetof(FEXCore::Core::CPUState, rip));
++  _StoreContextGPR(OpSize::i64Bit, Constant(static_cast<uint64_t>(FEXCore::Core::SystemOpKind::ReturnedFlags)),
++                   offsetof(FEXCore::Core::CpuStateFrame, SystemOpInfo));
++  FlushRegisterCache();
++  _Syscall();
++}
++
+ void OpDispatchBuilder::HookCheck(uint64_t InstAddress, uint64_t GuestRIP) {
+   // Mid-block: the flags must be in the context before leaving.
+   CalculateDeferredFlags();
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 842642e..270e1a9 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -930,6 +930,7 @@ public:
+   // InterruptPending is set. HookCheck precedes a hooked instruction: leave as
+   // SystemOpKind::Hook unless HookBypass names it (then clear HookBypass and run it).
+   void InterruptCheck(uint64_t BlockEntry, uint64_t GuestRIP);
++  void ReturnedFlagsExit(); // leaves at the function's entry as SystemOpKind::ReturnedFlags
+ 
+   // haku: before an exit to Target from the instruction at From, everything else of it done: tests
+   // InterruptPending if this goes back. A loop has such a jump, or one of a multiblock's loop targets.
+@@ -1479,6 +1480,9 @@ private:
+   bool CFInverted {};
+ 
+ public:
++  constexpr static uint64_t AllEFLAGS =
++    FullNZCVMask | (1U << FEXCore::X86State::RFLAG_PF_RAW_LOC) | (1U << FEXCore::X86State::RFLAG_AF_RAW_LOC);
++
+   // haku: the instructions behind the one being translated, in its block. They follow it in memory.
+   size_t InstsAfter {};
+ 
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+index 2444f56..0aff37f 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -28,7 +28,7 @@ $end_info$
+ #define FLAG_A (1U << 5)
+ 
+ // haku: not EFLAGS, but dead or alive the same way: what StoreEdgeX87CC and StoreEdgeAX write. No
+-// function gets or returns a comparison's leftovers in these: dead at calls and returns.
++// function gets a comparison's leftovers in these, or returns them in C0 to C3.
+ #define FLAG_ECC (1U << 6)
+ #define FLAG_EAX (1U << 7)
+ 
+@@ -169,6 +169,8 @@ private:
+   bool EliminateDeadCode(IREmitter* IREmit, Ref CodeNode, IROp_Header* IROp);
+   void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
+   CondClass X86ToArmFloatCond(CondClass X86);
++  static uint32_t FlagsReadAtExit(IROp_Header* ExitOp, ControlFlowGraph& CFG);
++  void SolveLiveness(IRListView& CurrentIR, ControlFlowGraph& CFG);
+   bool ProcessBlock(IREmitter* IREmit, IRListView& CurrentIR, Ref Block, ControlFlowGraph& CFG);
+   void OptimizeParity(IREmitter* IREmit, IRListView& CurrentIR, ControlFlowGraph& CFG);
+ };
+@@ -605,12 +607,78 @@ void DeadFlagCalculationEliminination::FoldBranch(IREmitter* IREmit, IRListView&
+   IREmit->Remove(CurrentIR.GetNode(PrevWrap));
+ }
+ 
++// The flags read behind the block ExitOp ends, with what CFG has for the blocks that follow.
++uint32_t DeadFlagCalculationEliminination::FlagsReadAtExit(IROp_Header* ExitOp, ControlFlowGraph& CFG) {
++  if (ExitOp->Op == IR::OP_CONDJUMP) {
++    auto Op = ExitOp->C<IR::IROp_CondJump>();
++    return CFG.Get(Op->TrueBlock)->Flags | CFG.Get(Op->FalseBlock)->Flags;
++  } else if (ExitOp->Op == IR::OP_JUMP) {
++    return CFG.Get(ExitOp->Args[0])->Flags;
++  } else if (ExitOp->Op == IR::OP_EXITFUNCTION) {
++    // haku: compiled code passes no flags into a function, and assembly
++    // returns at most N, Z, C and V.
++    const auto Hint = ExitOp->C<IR::IROp_ExitFunction>()->Hint;
++    if (Hint == IR::BranchHint::Call) {
++      return 0;
++    } else if (Hint == IR::BranchHint::Return) {
++      return FLAG_NZCV | FLAG_EAX;
++    }
++  }
++  return FLAG_ALL;
++}
++
++/**
++ * @brief haku: the flags each block reads from the ones before it, as they are.
++ *
++ * ProcessBlock only takes away from what it starts with, so from "all of them" a flag stays needed all
++ * round a loop that never looks at it: DEC and INC then keep the carry every time round (MRS, BFI, MSR).
++ * This starts from "none" and adds, before anything is removed.
++ */
++void DeadFlagCalculationEliminination::SolveLiveness(IRListView& CurrentIR, ControlFlowGraph& CFG) {
++  struct Transfer {
++    IROp_Header* Exit;
++    uint8_t Reads, Writes;
++  };
++  fextl::vector<Transfer> Blocks(CFG.BlockMap.size());
++
++  for (auto [Block, BlockHeader] : CurrentIR.GetBlocks()) {
++    auto BlockIROp = BlockHeader->C<IROp_CodeBlock>();
++    auto CodeBegin = CurrentIR.at(BlockIROp->Begin);
++    auto CodeLast = CurrentIR.at(BlockIROp->Last);
++    --CodeLast;
++
++    auto& T = Blocks[BlockIROp->ID];
++    T = {.Exit = CodeLast().Header};
++    while (true) {
++      auto [CodeNode, IROp] = CodeLast();
++      const auto Info = Classify(CurrentIR, CodeNode, IROp);
++      T.Reads = (T.Reads & ~Info.Write()) | Info.Read();
++      T.Writes |= Info.Write();
++      if (CodeLast == CodeBegin) {
++        break;
++      }
++      --CodeLast;
++    }
++    CFG.Get(BlockIROp->ID)->Flags = 0;
++  }
++
++  for (bool Changed = true; Changed;) {
++    Changed = false;
++    for (size_t ID = Blocks.size(); ID-- > 0;) {
++      if (!Blocks[ID].Exit) {
++        continue;
++      }
++      const uint8_t Flags = Blocks[ID].Reads | (FlagsReadAtExit(Blocks[ID].Exit, CFG) & ~Blocks[ID].Writes);
++      Changed |= Flags != CFG.Get(ID)->Flags;
++      CFG.Get(ID)->Flags = Flags;
++    }
++  }
++}
++
+ /**
+  * @brief This pass removes dead code locally.
+  */
+ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListView& CurrentIR, Ref Block, ControlFlowGraph& CFG) {
+-  uint32_t FlagsRead = FLAG_ALL;
+-
+   // Reverse iteration is not yet working with the iterators
+   auto BlockIROp = CurrentIR.GetOp<IR::IROp_CodeBlock>(Block);
+ 
+@@ -623,21 +691,7 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
+ 
+   // Initialize the FlagsRead mask according to the exit instruction.
+   auto [ExitNode, ExitOp] = CodeLast();
+-  if (ExitOp->Op == IR::OP_CONDJUMP) {
+-    auto Op = ExitOp->C<IR::IROp_CondJump>();
+-    FlagsRead = CFG.Get(Op->TrueBlock)->Flags | CFG.Get(Op->FalseBlock)->Flags;
+-  } else if (ExitOp->Op == IR::OP_JUMP) {
+-    FlagsRead = CFG.Get(ExitOp->Args[0])->Flags;
+-  } else if (ExitOp->Op == IR::OP_EXITFUNCTION) {
+-    // haku: compiled code passes no flags into a function, and assembly
+-    // returns at most N, Z, C and V.
+-    const auto Hint = ExitOp->C<IR::IROp_ExitFunction>()->Hint;
+-    if (Hint == IR::BranchHint::Call) {
+-      FlagsRead = 0;
+-    } else if (Hint == IR::BranchHint::Return) {
+-      FlagsRead = FLAG_NZCV;
+-    }
+-  }
++  uint32_t FlagsRead = FlagsReadAtExit(ExitOp, CFG);
+ 
+   // Iterate the block in reverse
+   while (true) {
+@@ -829,6 +883,8 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
+     CFG.Get(Block->ID)->Node = BlockNode;
+   }
+ 
++  SolveLiveness(CurrentIR, CFG);
++
+   // After processing a block, if we made progress, we must process its
+   // predecessors to propagate globally. A block will be reprocessed only if
+   // there is a loop backedge.
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index abbab97..cc5eee3 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -237,6 +237,14 @@ public:
+    */
+   FEX_DEFAULT_VISIBILITY virtual void EnableX87SinglePrecision() = 0;
+ 
++  /**
++   * @brief haku: for SystemOpKind::ReturnedFlags, on the guest's thread. In system mode the flags a function
++   * returns with are taken for garbage, as compilers do. Where the guest gets to a call with code behind it
++   * that reads them, it leaves first; this drops the translations of that function (of all, if the call is
++   * indirect), and the next ones return the flags as they are.
++   */
++  FEX_DEFAULT_VISIBILITY virtual void KeepReturnedFlags(FEXCore::Core::InternalThreadState* Thread) = 0;
++
+   /**
+    * @brief haku: hooked guest addresses (system mode). Fn is asked at translation time
+    * for every guest instruction address; before one it answers true for, the JIT leaves
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index dee130f..a9eac0a 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -477,6 +477,9 @@ enum class SystemOpKind : uint8_t {
+   // Not an instruction: State.rip is a hooked instruction (Context::SetHookQuery)
+   // that hasn't run; the size is 0.
+   Hook,
++  // Not an instruction: the code at State.rip, not run yet, looks at the flags a function returned, which
++  // that one's translation drops: call Context::KeepReturnedFlags. The size is 0.
++  ReturnedFlags,
+ };
+ 
+ // Each guest JIT frame has one of these

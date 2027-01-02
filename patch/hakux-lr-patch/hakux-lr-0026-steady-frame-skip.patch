@@ -1,0 +1,105 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Steady frame skip: hysteresis to prevent rubber-banding
+
+Add hysteresis to the skip decision so frame pacing stays steady while
+frames are skipped.
+
+---
+ hw/xbox/hle/pb/pbdraw.c   | 46 ++++++++++++++++++++++++++++++++++++++++------
+ native/libretro/options.c |  2 +-
+ 2 files changed, 41 insertions(+), 7 deletions(-)
+
+diff --git a/hw/xbox/hle/pb/pbdraw.c b/hw/xbox/hle/pb/pbdraw.c
+index 404741617c..84ffdb2005 100644
+--- a/hw/xbox/hle/pb/pbdraw.c
++++ b/hw/xbox/hle/pb/pbdraw.c
+@@ -2025,18 +2025,26 @@ static uint32_t scanned_frame(uint32_t pa)
+  * title runs on at up to twice the pace. */
+ #define FS_FRAMES 16                    /* the frames measured */
+ #define FS_AGAIN 4                      /* a target drawn again within as many is a frame's */
++#define FS_HOLD 120                     /* minimum swaps before active state flips (hysteresis) */
+ static struct {
+     bool on;                            /* this frame is left out */
+-    unsigned n;
++    bool active;                        /* skipping mode engaged (latched with hysteresis) */
++    unsigned n, hold;
++    int64_t prev_ns;                    /* timestamp of previous swap */
++    int64_t draw_ema_ns;                /* smoothed duration of drawn frames only */
+     int64_t at[FS_FRAMES];              /* when the last swaps came */
+     unsigned frames;                    /* left out since the log's last line (atomic) */
+ } g_fs;
+ 
+ /* At a swap: whether the frame that begins is left out. Never two in a row,
+- * nor below 10 a second: a loading screen. */
++ * nor below 10 a second: a loading screen. Measure only drawn-frame duration
++ * (draw_ema_ns) with hysteresis so enabling skip does not feed back into the
++ * threshold and rubber-band speed on and off every few frames. */
+ static void frame_skip_next(void)
+ {
+     const int64_t now = hle_now_ns(), took = now - g_fs.at[g_fs.n % FS_FRAMES];
++    const int64_t dt = g_fs.prev_ns ? now - g_fs.prev_ns : 0;
++    g_fs.prev_ns = now;
+     g_fs.at[g_fs.n++ % FS_FRAMES] = now;
+     __atomic_fetch_add(&g_fs.frames, g_fs.on, __ATOMIC_RELAXED);
+     static int env = -1;
+@@ -2044,17 +2052,43 @@ static void frame_skip_next(void)
+         const char *e = getenv("HAKUX_HLE_FRAMESKIP");
+         env = e ? atoi(e) != 0 : 2;
+     }
+-    if (g_fs.on || !(env == 2 ? hle_host_frame_skip() : env)) {
++    if (!(env == 2 ? hle_host_frame_skip() : env)) {
+         g_fs.on = false;
++        g_fs.active = false;
++        g_fs.hold = 0;
++        g_fs.draw_ema_ns = 0;
+         return;
+     }
+     uint32_t pitch, xfmt;
+     unsigned hz = 0;
+     hle_pb_display_mode_get(&pitch, &xfmt, &hz);
+-    /* more than a frame late over the frames measured: one that came late by
+-     * itself is no reason */
+     const int64_t frame = 1000000000ll / (hz >= 50 && hz <= 60 ? hz : 60);
+-    g_fs.on = took > (FS_FRAMES + 1) * frame + frame / 4 && took < FS_FRAMES * 100000000ll;
++    if (took >= FS_FRAMES * 100000000ll) {  /* below 10 fps: loading screen */
++        g_fs.active = false;
++        g_fs.on = false;
++        g_fs.hold = 0;
++        g_fs.draw_ema_ns = 0;
++        return;
++    }
++    if (!g_fs.on && dt > 0 && dt < 200000000ll) {
++        g_fs.draw_ema_ns = g_fs.draw_ema_ns ? (g_fs.draw_ema_ns * 7 + dt) / 8 : dt;
++    }
++    if (g_fs.hold) {
++        g_fs.hold--;
++    } else if (!g_fs.active) {
++        /* Engage when drawn frames average clearly over one display frame (< ~52 fps at 60 Hz). */
++        if (g_fs.draw_ema_ns > frame + frame * 3 / 20) {
++            g_fs.active = true;
++            g_fs.hold = FS_HOLD;
++        }
++    } else {
++        /* Disengage only once drawn frames themselves fit comfortably in one display frame. */
++        if (g_fs.draw_ema_ns && g_fs.draw_ema_ns < frame - frame / 10) {
++            g_fs.active = false;
++            g_fs.hold = FS_HOLD;
++        }
++    }
++    g_fs.on = g_fs.active && !g_fs.on;
+ }
+ 
+ /* Whether this draw or clear is left out: on a target the last frames drew on
+diff --git a/native/libretro/options.c b/native/libretro/options.c
+index 444bbee6a2..cdcf0137e4 100644
+--- a/native/libretro/options.c
++++ b/native/libretro/options.c
+@@ -213,7 +213,7 @@ static struct retro_core_option_v2_definition g_defs[OPT_COUNT + 1] = {
+         "down with its frame rate plays closer to full speed then, with fewer pictures a second. Auto: "
+         "only in games known to need it (Burnout 3). On: in every game, where it may cause picture faults.",
+         NULL, NULL,
+-        {{"auto", "Auto"}, {"enabled", "On"}, {"disabled", "Off"}, {NULL, NULL}},
++        {{"disabled", "Off"}, {"auto", "Auto"}, {"enabled", "On"}, {NULL, NULL}},
+         "auto"},
+     [OPT_REPEAT] = {
+         "hakux_repeat_frames", "Repeat Frames", NULL,

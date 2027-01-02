@@ -1,0 +1,549 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Settle per-pixel shader decisions in the pixel shader's key
+
+The shader asked for texel coordinates, point sampling and scaled images at
+every pixel; the key holds them now. Compute the dither matrix instead of
+reading it from a table, and leave out an alpha test that no pixel can fail,
+which keeps the GPU from skipping hidden pixels. The picture is the same.
+
+---
+ hw/xbox/hle/front/cmd.h  |    5 +-
+ hw/xbox/hle/pb/pbres.c   |   21 +++++++
+ hw/xbox/hle/shader/psh.c |  148 +++++++++++++++++++++++++++++++++++++++++++---
+ hw/xbox/hle/shader/psh.h |   14 ++++
+ hw/xbox/hle/vk/draw.c    |   31 ++++++++++
+ hw/xbox/hle/pb/pbdraw.c  |   58 ++++++++++++++++++
+ tests/hle/test_psh.c     |   63 +++++++++++++++++++-
+ 7 files changed, 327 insertions(+), 13 deletions(-)
+
+diff --git a/hw/xbox/hle/front/cmd.h b/hw/xbox/hle/front/cmd.h
+index a8972c0694..15bed88e56 100644
+--- a/hw/xbox/hle/front/cmd.h
++++ b/hw/xbox/hle/front/cmd.h
+@@ -307,7 +307,7 @@ typedef struct HleCmdTex {
+     uint32_t sign;              /* colour sign bits its texels were converted for:
+                                    those 8-bit channels offset binary (tex/xdk_res.h
+                                    hle_fmt_sign_xor) */
+-    uint32_t pad;               /* 8-byte words */
++    uint32_t a255;              /* every texel's alpha is known to be 255 */
+ } HleCmdTex;
+ 
+ #define HLE_DRAW_MAX_BIND 16
+@@ -334,6 +334,9 @@ typedef struct HleCmdDraw {
+                                            (width 28:16, height 12:0); 0 for the others */
+     /* vertex programs and declarations (P4, pulled forward) */
+     uint64_t vsh;               /* program hash (HLE_OP_VSH); 0 = fixed function */
++    float valpha;               /* the vertices' diffuse alpha, where the program makes
++                                   it one constant (> 0); else 0 */
++    uint32_t pad_valpha;        /* the struct in 8-byte words */
+     uint32_t consts_off;        /* program draws: arena, 192 vec4 constants */
+     float zscale;               /* 1 / depth-buffer maximum (programs, W-buffering);
+                                    2^-n for the integer formats (HLE_ZNORM_GLSL) */
+diff --git a/hw/xbox/hle/pb/pbres.c b/hw/xbox/hle/pb/pbres.c
+index 2b8118162a..539d659240 100644
+--- a/hw/xbox/hle/pb/pbres.c
++++ b/hw/xbox/hle/pb/pbres.c
+@@ -315,6 +315,26 @@ static bool tex_desc(const uint32_t h5[5], HleResDesc *dp, HleResInfo *rip)
+     return true;
+ }
+ 
++/* Whether every texel's alpha is 255: of the formats with 8 bits of it that D3D
++ * titles keep opaque pictures in, as the guest stores them (borders and all). */
++static bool tex_a255(uint32_t fmt, const uint8_t *src, uint32_t bytes, const uint32_t *pal, uint32_t npal)
++{
++    const uint32_t *w = (const uint32_t *)src;
++    uint32_t n = bytes / 4;
++    if (fmt == HLE_XFMT_P8) {
++        w = pal;
++        n = npal;
++    } else if (fmt != HLE_XFMT_A8R8G8B8 && fmt != HLE_XFMT_LIN_A8R8G8B8) {
++        return false;
++    }
++    for (uint32_t i = 0; i < n; i++) {
++        if (w[i] < 0xFF000000u) {
++            return false;
++        }
++    }
++    return n != 0;
++}
++
+ /* The texels of texture d (header words h5; P8: palette pal, npal entries)
+  * unswizzled or converted into the arena as object id's image (HLE_OP_TEX);
+  * false if they can't be (format, memory, arena). */
+@@ -518,6 +538,7 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
+     c->arena_off = off;
+     c->arena_len = total;
+     c->sign = !sxor ? 0 : wide ? wide : sign;
++    c->a255 = !sxor && tex_a255(d.fmt, src, ri.bytes, pal, npal);
+     return true;
+ }
+ 
+diff --git a/hw/xbox/hle/shader/psh.c b/hw/xbox/hle/shader/psh.c
+index 892bada696..039f103f5d 100644
+--- a/hw/xbox/hle/shader/psh.c
++++ b/hw/xbox/hle/shader/psh.c
+@@ -209,6 +209,129 @@ static void stage(Buf *b, const HlePshKey *k, unsigned s)
+     put(b, "  }\n");
+ }
+ 
++/* Bounds of a value, for hle_psh_alpha_passes */
++typedef struct Rng {
++    float lo, hi;
++} Rng;
++
++static Rng rng(float a, float b)
++{
++    return (Rng){ fminf(a, b), fmaxf(a, b) };
++}
++
++static Rng rng_clamp(Rng v, float lo, float hi)
++{
++    return (Rng){ fminf(fmaxf(v.lo, lo), hi), fminf(fmaxf(v.hi, lo), hi) };
++}
++
++/* in_expr's input mappings: each is monotone */
++static Rng rng_in(Rng x, uint32_t in)
++{
++    const Rng p = rng_clamp(x, 0.0f, 1.0e30f), u = rng_clamp(x, 0.0f, 1.0f);
++    const float half = 128.0f / 255.0f;
++    switch ((in >> 5) & 7) {
++    case 0: return p;
++    case 1: return rng(1.0f - u.lo, 1.0f - u.hi);
++    case 2: return rng(2.0f * p.lo - 1.0f, 2.0f * p.hi - 1.0f);
++    case 3: return rng(1.0f - 2.0f * p.lo, 1.0f - 2.0f * p.hi);
++    case 4: return rng(p.lo - half, p.hi - half);
++    case 5: return rng(half - p.lo, half - p.hi);
++    case 6: return x;
++    default: return rng(-x.lo, -x.hi);
++    }
++}
++
++static Rng rng_mul(Rng a, Rng b)
++{
++    const Rng x = rng(a.lo * b.lo, a.lo * b.hi), y = rng(a.hi * b.lo, a.hi * b.hi);
++    return (Rng){ fminf(x.lo, y.lo), fmaxf(x.hi, y.hi) };
++}
++
++/* out_expr's output mappings, and the combiner's clamp */
++static Rng rng_out(Rng v, uint32_t out)
++{
++    float add = 0.0f, mul = 1.0f;
++    switch ((out >> 15) & 7) {
++    case 1: add = -128.0f / 255.0f; break;
++    case 2: mul = 2.0f; break;
++    case 3: add = -128.0f / 255.0f; mul = 2.0f; break;
++    case 4: mul = 4.0f; break;
++    case 6: mul = 0.5f; break;
++    default: break;
++    }
++    return rng_clamp(rng((v.lo + add) * mul, (v.hi + add) * mul), -1.0f, 1.0f);
++}
++
++bool hle_psh_alpha_passes(const HlePshKey *k, uint8_t opaque, float v0a, uint32_t ref)
++{
++    const Rng zero = { 0.0f, 0.0f }, one = { 1.0f, 1.0f }, unit = { 0.0f, 1.0f }, any = { -1.0f, 1.0f };
++    if (k->poly_smooth) {                   /* (coverage scales the alpha) */
++        return false;
++    }
++    /* the registers' alpha, by the combiners' numbers; blue is not followed */
++    Rng a[16];
++    for (unsigned i = 0; i < 16; i++) {
++        a[i] = i == 0 || i == 6 || i == 7 || i >= 14 ? zero : i == 13 ? zero : unit;
++    }
++    if (v0a > 0.0f && !k->two_side) {       /* as the vertex shaders write it: to 8 bits */
++        const float c = fminf(v0a, 1.0f), q = floorf(c * 255.0f + 0.5f) / 255.0f;
++        a[4] = rng(c, q);
++    }
++    for (unsigned s = 0; s < 4; s++) {
++        const uint32_t m = (k->tex_modes >> (5 * s)) & 0x1F;
++        if (m == HLE_PST_PROJECT2D) {
++            a[8 + s] = (opaque >> s) & 1 ? one : any;
++        } else {
++            a[8 + s] = any;
++        }
++    }
++    a[12] = a[8];
++    const unsigned n = k->count & 0xFF;
++    for (unsigned s = 0; s < n && s < 8; s++) {
++        const uint32_t ai = k->alpha_in[s], ao = k->alpha_out[s], ro = k->rgb_out[s];
++        Rng in[4];
++        for (unsigned i = 0; i < 4; i++) {
++            const uint32_t b = (ai >> (24 - 8 * i)) & 0xFF, r = b & 15;
++            const bool z = r == 0 || r == 6 || r == 7 || r >= 14;
++            in[i] = rng_in(z ? zero : (b & 0x10) ? a[r] : any, b);
++        }
++        const Rng ab = rng_mul(in[0], in[1]), cd = rng_mul(in[2], in[3]);
++        const Rng ms = (ao & 0x4000) ? (Rng){ fminf(ab.lo, cd.lo), fmaxf(ab.hi, cd.hi) }
++                                     : (Rng){ ab.lo + cd.lo, ab.hi + cd.hi };
++        const Rng v[3] = { rng_out(ab, ao), rng_out(cd, ao), rng_out(ms, ao) };
++        static const unsigned k_shift[3] = { 4, 0, 8 };
++        for (unsigned i = 0; i < 3; i++) {
++            if (dst(ao >> k_shift[i])) {
++                a[(ao >> k_shift[i]) & 15] = v[i];
++            }
++        }
++        if ((ro & 0x80000) && dst(ro >> 4)) {
++            a[(ro >> 4) & 15] = any;
++        }
++        if ((ro & 0x40000) && dst(ro)) {
++            a[ro & 15] = any;
++        }
++    }
++    Rng g = a[12];
++    if (k->final_abcd || k->final_efg) {
++        const uint32_t b = (k->final_efg >> 8) & 0xFF, r = b & 15;
++        g = rng_in((b & 0x10) ? a[r] : any, b);
++    }
++    g = rng_clamp(g, 0.0f, 1.0f);
++    /* the 8-bit values compared, a margin wide for the GPU's own rounding */
++    const int lo = (int)(g.lo * 255.0f + 0.5f - 0.05f), hi = (int)(g.hi * 255.0f + 0.5f + 0.05f), r = (int)ref;
++    switch (k->alpha_func) {
++    case 1: return hi < r;
++    case 2: return lo == r && hi == r;
++    case 3: return hi <= r;
++    case 4: return lo > r;
++    case 5: return lo > r || hi < r;
++    case 6: return lo >= r;
++    case 7: return true;
++    default: return false;
++    }
++}
++
+ static void final_combiner(Buf *b, const HlePshKey *k)
+ {
+     uint32_t abcd = k->final_abcd, efg = k->final_efg;
+@@ -670,6 +793,11 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
+                  "    uv = (f + floor((p - f) * 256.0) / 256.0 + 0.50048828125) / sz;\n"
+                  "  }\n", bin);
+     }
++    if (k->samp_flags & HLE_PSH_SAMP_KEYED) {
++        put(&b, "#define SFLAGS 0x%xu\n", k->samp_flags & 0xFFFu);
++    } else {
++        put(&b, "#define SFLAGS pc.flags\n");
++    }
+     put(&b, "layout(set = 0, binding = 0) uniform texture2D uTex2D[];\n"
+             "layout(set = 0, binding = 1) uniform sampler uSmp[];\n"
+             "layout(set = 0, binding = 2) uniform textureCube uTexCube[];\n"
+@@ -696,8 +824,8 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
+             "  if (bord[s].x > 0.0)\n"
+             "    uv = clamp(uv * bord[s].xy + 4.0, vec2(0.5), bord[s].xy + 7.5) / sz;\n"
+             "#endif\n"
+-            "  if ((pc.flags & (1u << s)) != 0u)\n"
+-            "    uv /= sz / ((pc.flags & (256u << s)) != 0u ? float(pc.flags >> 24) : 1.0);\n"
++            "  if ((SFLAGS & (1u << s)) != 0u)\n"
++            "    uv /= sz / ((SFLAGS & (256u << s)) != 0u ? float(pc.flags >> 24) : 1.0);\n"
+             /* a scaled surface holds a texel's own sample in its block's first pixel
+              * (ff.h HLE_TEXEL_EDGE_GLSL): a filtered lookup's coordinates follow it
+              * there. A point-sampled one takes the texel the console's pixel would:
+@@ -706,7 +834,7 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
+              * derivatives; on a texel's edge the texel after it, as below), and in
+              * that texel's block the pixel as far from its first as this fragment is
+              * from its block's. */
+-            "  bool spt = (pc.flags & (256u << s)) != 0u && (pc.flags & (16u << s)) != 0u;\n"
++            "  bool spt = (SFLAGS & (256u << s)) != 0u && (SFLAGS & (16u << s)) != 0u;\n"
+             "  if (spt) {\n"
+             "    float sc = float(pc.flags >> 24), rs = float(max((pc.flags >> 16) & 255u, 1u));\n"
+             "    vec2 fj = mod(floor(gl_FragCoord.xy), rs);\n"
+@@ -717,7 +845,7 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
+             "    vec2 q = floor(uv0 * sz / sc + 0.000244140625);\n"
+             "    uv = (q * sc + 0.5) / sz + (uv - uv0);\n"
+             "    return textureGrad(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), %s, gx, gy);\n"
+-            "  } else if ((pc.flags & (256u << s)) != 0u) {\n"
++            "  } else if ((SFLAGS & (256u << s)) != 0u) {\n"
+             "    uv -= (0.5 * float(pc.flags >> 24) - 0.5) / sz;\n"
+             "  }\n"
+             "%s"
+@@ -727,7 +855,7 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
+              * texels over 640 pixels: every column and most rows at an
+              * edge); interpolated here it falls a few units in the last place
+              * to either side, by the triangle. 1/4096 texel settles it. */
+-            "  if ((pc.flags & (16u << s)) != 0u && !spt)\n"
++            "  if ((SFLAGS & (16u << s)) != 0u && !spt)\n"
+             "    uv += 0.000244140625 / sz;\n"
+             "  return %s;\n"
+             "}\n"
+@@ -1269,11 +1397,13 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
+          * the blend where the shader blends (fblend); else before the
+          * fixed-function blend, which scales it by the blend factors (an
+          * approximation) */
+-        put(&b, "  { const float bm[16] = float[16](0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0,\n"
+-                "      3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);\n"
+-                "    ivec2 p = ivec2(gl_FragCoord.xy / float(max((pc.flags >> 16) & 255u, 1u))) & 3;\n"
+-                "    float dt = (bm[p.y * 4 + p.x] + 0.5) / 16.0 - 0.5;\n"
++        /* (the matrix from the coordinates' bits: 0 8 2 10, 12 4 14 6,
++         * 3 11 1 9, 15 7 13 5; a table in the shader is a memory read) */
++        put(&b, "  { ivec2 p = ivec2(%s);\n"
++                "    int x = p.x ^ p.y;\n"
++                "    float dt = float(((x & 1) << 3) | ((p.y & 1) << 2) | (x & 2) | ((p.y & 2) >> 1)) / 16.0 - 0.46875;\n"
+                 "    oColor.rgb = clamp(oColor.rgb + dt / %s, 0.0, 1.0); }\n",
++            k->rs1 ? "gl_FragCoord.xy" : "gl_FragCoord.xy / float(max((pc.flags >> 16) & 255u, 1u))",
+             k->dither == 1 ? "vec3(31.0, 63.0, 31.0)" : "vec3(31.0)");
+     }
+     /* the replaced depth replaces W-buffering's too: the fragment's, whatever
+diff --git a/hw/xbox/hle/shader/psh.h b/hw/xbox/hle/shader/psh.h
+index bcec3e6db1..1bea93a45a 100644
+--- a/hw/xbox/hle/shader/psh.h
++++ b/hw/xbox/hle/shader/psh.h
+@@ -155,7 +155,16 @@ typedef struct HlePshKey {
+                                            the range, else a fragment outside it rejected
+                                            (0 for every other draw: no split key) */
+     uint8_t poly_smooth;                /* Smooth triangle edges using barycentric coverage. */
++    /* What a 2D lookup asks of the draw's flags (HleFfPush.flags bits 0-11:
++     * per stage texel coordinates, point sampled, scaled image), settled here
++     * instead of at every pixel: SAMP_KEYED and the bits of the stages that
++     * sample; and whether the target is at the guest's resolution. A mobile
++     * GPU spent more on asking than on the rest of a simple shader. */
++    uint16_t samp_flags;
++    uint8_t rs1;
++    uint8_t pad[5];                     /* 8 bytes in all: PipeKey keeps its padding */
+ } HlePshKey;
++#define HLE_PSH_SAMP_KEYED 0x8000u
+ #define HLE_PSH_RECT 0x10u              /* One stage, packed in fog.w. */
+ #define HLE_PSH_RECTS 0x20u             /* Per-stage bounds in pc.bump. */
+ 
+@@ -191,6 +200,11 @@ void hle_psh_key(const uint32_t *rs, HlePshKey *k);
+  * BRDF and DOT_ZW below stage 2). DOT_RFLCT_SPEC_CONST's eye vector is in
+  * stage 3's bump words (pc.bump3, pc.bumpl[2]: float bits), which a stage in
+  * that mode doesn't use. */
++/* Whether every fragment passes k's alpha test against ref (0 .. 255), by
++ * the bounds of the shader's final alpha: opaque, a bit a stage, the 2D
++ * textures whose alpha is 1 everywhere; v0a, the diffuse alpha where it is
++ * one value over the draw (<= 0: not known). */
++bool hle_psh_alpha_passes(const HlePshKey *k, uint8_t opaque, float v0a, uint32_t ref);
+ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsupported);
+ 
+ #endif
+diff --git a/hw/xbox/hle/vk/draw.c b/hw/xbox/hle/vk/draw.c
+index b13a89c4e9..dddd9c7d64 100644
+--- a/hw/xbox/hle/vk/draw.c
++++ b/hw/xbox/hle/vk/draw.c
+@@ -117,6 +117,7 @@ typedef struct HleVkTex {
+     uint8_t sgn;                /* view channels (bit 0 r .. 3 a) uploaded offset binary:
+                                    colour sign (tex/xdk_res.h hle_fmt_sign_rgba) */
+     uint16_t sw;                /* its views' component mapping (hle_sw_pack) */
++    bool a255;                  /* every texel's alpha is 255 (HleCmdTex.a255) */
+ } HleVkTex;
+ 
+ /* A pipeline table entry's state: made (VK_NULL_HANDLE: it failed, not tried
+@@ -1178,6 +1179,7 @@ void hle_draw_cmd_tex(const HleCmdTex *c, VkCommandBuffer cb)
+         write_tex_slot(t);
+     }
+     t->gfmt = c->gfmt;
++    t->a255 = c->a255 != 0;
+     t->sgn = (uint8_t)hle_fmt_sign_rgba(c->xfmt, c->sign);
+     VkImageMemoryBarrier2 b = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+@@ -4441,6 +4443,35 @@ static void draw_faces(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id,
+         } else if (rect) {
+             k.pk.vol |= HLE_PSH_RECT;
+         }
++        k.pk.samp_flags = HLE_PSH_SAMP_KEYED;
++        for (unsigned st = 0; st < 4; st++) {
++            if ((k.pk.tex_modes >> (5 * st)) & 0x1F) {
++                k.pk.samp_flags |= (uint16_t)(pc.flags & (0x111u << st));
++            }
++        }
++        k.pk.rs1 = k.pk.dither && (rt ? rt->scale : ds ? ds->scale : 0) == 1;
++        if (k.pk.alpha_test && c->valpha > 0.0f) {
++            /* a test nothing can fail (D3D titles leave GREATER 0 on for opaque
++             * meshes) goes: with a discard in its shader a tile-based GPU has to
++             * shade what later draws cover */
++            uint8_t opaque = 0;
++            for (unsigned st = 0; st < 4; st++) {
++                const HleVkTex *t = c->tex[st] ? tex_find(c->tex[st]) : NULL;
++                const uint32_t *ts = s->tss[st];
++                const uint32_t sa = t ? t->sw >> 9 & 7 : 0;     /* the view's alpha (hle_sw_pack) */
++                const bool a1 = t && !t->vol &&
++                                (sa == VK_COMPONENT_SWIZZLE_ONE || (!sa && t->a255) ||
++                                 (!sa && t->fmt == VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK));
++                if (a1 && ts[TSS_ADDRESSU] != 4 && ts[TSS_ADDRESSV] != 4 && ts[TSS_ADDRESSW] != 4 &&
++                    !(k.pk.ckey >> (2 * st) & 3) && !((k.pk.sgn_ob | k.pk.sgn_raw) >> (4 * st) & 15) &&
++                    !(k.pk.shadow >> st & 1) && !(k.pk.fbfetch >> st & 1) && !(k.pk.conv >> (2 * st) & 3)) {
++                    opaque |= 1u << st;
++                }
++            }
++            if (opaque && hle_psh_alpha_passes(&k.pk, opaque, c->valpha, s->rs[RS_ALPHAREF] & 0xFF)) {
++                k.pk.alpha_test = k.pk.alpha_func = 0;
++            }
++        }
+         if (k.pk.shadow) {
+             uint32_t f = s->rs[RS_SHADOWFUNC];
+             static int lit = -1;                /* debug: HAKUX_HLE_SHADOWLIT, always lit */
+diff --git a/hw/xbox/hle/pb/pbdraw.c b/hw/xbox/hle/pb/pbdraw.c
+index fcc1ccbd80..8fdf5bb2b9 100644
+--- a/hw/xbox/hle/pb/pbdraw.c
++++ b/hw/xbox/hle/pb/pbdraw.c
+@@ -2612,6 +2612,63 @@ static uint64_t program(void)
+     return h;
+ }
+ 
++/* The constant word program h moves to its diffuse alpha (oD0.w), in every
++ * vertex: the slot * 4 + component; -2: nothing writes it, and it is 1
++ * (shader/vsh.c); or -1: something else does. */
++static int prog_alpha_const(void)
++{
++    uint32_t start = R(NV097_SET_TRANSFORM_PROGRAM_START), n = 0;
++    while (start + n < HLE_VSH_MAX_SLOTS && !(g_pd.pmem[start + n++][3] & 1)) {
++    }
++    int from = -2;
++    for (uint32_t i = 0; i < n; i++) {
++        Nv2aVshStep st;
++        memset(&st, 0, sizeof(st));
++        if (nv2a_vsh_parse_step(&st, g_pd.pmem[start + i]) != NV2AVPR_SUCCESS) {
++            return -1;
++        }
++        const Nv2aVshOperation *const ops[2] = { &st.mac, &st.ilu };
++        for (unsigned o = 0; o < 2; o++) {
++            for (unsigned k = 0; k < 2; k++) {
++                const Nv2aVshOutput *out = &ops[o]->outputs[k];
++                if (out->type == NV2ART_CONTEXT) {
++                    return -1;          /* the program changes constants itself */
++                }
++                if (out->type != NV2ART_OUTPUT || out->index != 3 || !(out->writemask & NV2AWM_W)) {
++                    continue;
++                }
++                const Nv2aVshInput *in = &ops[o]->inputs[0];
++                if (from >= 0 || ops[o]->opcode != NV2AOP_MOV || in->type != NV2ART_CONTEXT ||
++                    in->is_relative || in->is_negated || in->index >= HLE_VSH_CONSTANTS) {
++                    return -1;
++                }
++                from = (int)(4 * in->index + (in->swizzle[3] & 3));
++            }
++        }
++    }
++    return from;
++}
++
++/* HleCmdDraw.valpha for the current program, h (program()'s) */
++static float prog_alpha(uint64_t h)
++{
++    static struct { uint64_t h; int from; } s_known[64];
++    if (!h) {
++        return 0.0f;
++    }
++    typeof(s_known[0]) *e = &s_known[(h ^ (h >> 32)) & 63];
++    if (e->h != h) {
++        e->from = prog_alpha_const();
++        e->h = h;
++    }
++    if (e->from < 0) {
++        return e->from == -2 ? 1.0f : 0.0f;
++    }
++    float v;
++    memcpy(&v, &g_pd.consts[e->from >> 2][e->from & 3], 4);
++    return v > 0.0f ? v : 0.0f;
++}
++
+ /* ---- the fixed-function vertex stage (shader/ffhw.h) ---- */
+ 
+ /* n method words from m on, as floats */
+@@ -4441,6 +4508,7 @@ static void emit(HleCmdDraw *d)
+     state();
+     uint32_t zf = (R(NV097_SET_SURFACE_FORMAT) >> 4) & 0xF;
+     d->vsh = ff ? ff_program() : program();
++    d->valpha = ff ? 0.0f : prog_alpha(d->vsh);
+     d->consts_off = c_off;
+     /* the integer formats' 2^-n, the shaders adding the rest (HLE_ZNORM_GLSL);
+      * a float format's own (zfloat_scale) */
+diff --git a/tests/hle/test_psh.c b/tests/hle/test_psh.c
+index 478d766a5b..a9d7b8898e 100644
+--- a/tests/hle/test_psh.c
++++ b/tests/hle/test_psh.c
+@@ -890,7 +890,7 @@ static void test_convolution(void)
+     /* Point sampling biases texel edges in guest space for scaled surfaces
+      * and adjusts UVs directly for unscaled surfaces. */
+     HT_CHECK(strstr(buf, "vec2 q = floor(uv0 * sz / sc + 0.000244140625);") != NULL);
+-    HT_CHECK(strstr(buf, "  if ((pc.flags & (16u << s)) != 0u && !spt)\n"
++    HT_CHECK(strstr(buf, "  if ((SFLAGS & (16u << s)) != 0u && !spt)\n"
+                          "    uv += 0.000244140625 / sz;") != NULL);
+     /* no descriptor indexing: the draw set's samplers (vk/draw.c fixed_bind),
+      * the taps' at 1 + HLE_FF_STAGES + s, inside the sized array */
+@@ -960,6 +960,56 @@ static void test_aa_control(void)
+ }
+ 
+ /* dithering into a 16-bit target: the ordered offset by its channel steps */
++/* An alpha test no fragment can fail: from the alpha of the textures and of the
++ * diffuse colour, through the combiners. */
++static void test_alpha_passes(void)
++{
++    uint32_t rs[HLE_PS_REGS] = { 0 };
++    rs[HLE_PS_RGB_IN] = IN4(R_T0, R_V0, R_ZERO, R_ZERO);
++    rs[HLE_PS_RGB_OUT] = R_R0 << 4;
++    rs[HLE_PS_ALPHA_IN] = IN4(R_T0 | CH_A, R_V0 | CH_A, R_ZERO, R_ZERO);
++    rs[HLE_PS_ALPHA_OUT] = R_R0 << 4;
++    rs[HLE_PS_COUNT] = 1;
++    rs[HLE_PS_TEXMODES] = HLE_PST_PROJECT2D;
++    HlePshKey k;
++    hle_psh_key(rs, &k);
++    k.alpha_func = 4;                                   /* GREATER */
++    HT_CHECK(hle_psh_alpha_passes(&k, 1, 1.0f, 0));
++    HT_CHECK(hle_psh_alpha_passes(&k, 1, 0.5f, 126));
++    HT_CHECK(!hle_psh_alpha_passes(&k, 1, 0.5f, 128));
++    HT_CHECK(!hle_psh_alpha_passes(&k, 1, 1.0f, 255));
++    HT_CHECK(!hle_psh_alpha_passes(&k, 0, 1.0f, 0));    /* the texture's alpha unknown */
++    HT_CHECK(!hle_psh_alpha_passes(&k, 1, -1.0f, 0));   /* the diffuse one */
++    k.alpha_func = 6;                                   /* GEQUAL */
++    HT_CHECK(hle_psh_alpha_passes(&k, 1, 1.0f, 255));
++    HT_CHECK(hle_psh_alpha_passes(&k, 0, -1.0f, 0));
++    k.two_side = 1;                                     /* v0 may be the back colour */
++    HT_CHECK(!hle_psh_alpha_passes(&k, 1, 1.0f, 1));
++    k.two_side = 0;
++    /* 1 - t0.a: nothing is left */
++    rs[HLE_PS_ALPHA_IN] = IN4(R_T0 | CH_A | INVERT, R_V0 | CH_A, R_ZERO, R_ZERO);
++    hle_psh_key(rs, &k);
++    k.alpha_func = 4;
++    HT_CHECK(!hle_psh_alpha_passes(&k, 1, 1.0f, 0));
++}
++
++/* The sampling flags settled in the key: no question left for the fragment. */
++static void test_samp_keyed(void)
++{
++    uint32_t rs[HLE_PS_REGS] = { 0 };
++    rs[HLE_PS_RGB_IN] = IN4(R_T0, R_V0, R_ZERO, R_ZERO);
++    rs[HLE_PS_RGB_OUT] = R_R0 << 4;
++    rs[HLE_PS_COUNT] = 1;
++    rs[HLE_PS_TEXMODES] = HLE_PST_PROJECT2D;
++    HlePshKey k;
++    hle_psh_key(rs, &k);
++    HT_CHECK(hle_psh_glsl(&k, buf, sizeof(buf), NULL) > 0);
++    HT_CHECK(strstr(buf, "#define SFLAGS pc.flags\n") != NULL);
++    k.samp_flags = HLE_PSH_SAMP_KEYED | 0x10;
++    HT_CHECK(hle_psh_glsl(&k, buf, sizeof(buf), NULL) > 0);
++    HT_CHECK(strstr(buf, "#define SFLAGS 0x10u\n") != NULL);
++}
++
+ static void test_dither(void)
+ {
+     uint32_t rs[HLE_PS_REGS] = { 0 };
+@@ -978,7 +1028,12 @@ static void test_dither(void)
+              != NULL);
+     /* by guest pixel: the target's resolution scale divided out */
+     HT_CHECK(strstr(buf, "ivec2 p = ivec2(gl_FragCoord.xy / float(max((pc.flags >> 16) & 255u, "
+-                         "1u))) & 3;") != NULL);
++                         "1u)));") != NULL);
++    k.rs1 = 1;                                          /* a target at the guest's resolution */
++    HT_CHECK(hle_psh_glsl(&k, buf, sizeof(buf), NULL) > 0);
++    HT_CHECK(strstr(buf, "ivec2 p = ivec2(gl_FragCoord.xy);") != NULL);
++    k.rs1 = 0;
++    HT_CHECK(hle_psh_glsl(&k, buf, sizeof(buf), NULL) > 0);
+     HT_CHECK(strstr(buf, "subpassLoad") == NULL);       /* blending: the pipeline's */
+     k.dither = 2;
+     HT_CHECK(hle_psh_glsl(&k, buf, sizeof(buf), NULL) > 0);
+@@ -1186,7 +1241,7 @@ static void test_precision_mode(void)
+ {
+     uint32_t rs[HLE_PS_REGS] = { 0 };
+     HlePshKey k;
+-    HT_EQ_U32(sizeof(HlePshKey), 216);
++    HT_EQ_U32(sizeof(HlePshKey), 224);
+     HT_EQ_U32(offsetof(HlePshKey, precise), offsetof(HlePshKey, fb_op) + sizeof(uint16_t));
+     HT_EQ_U32(offsetof(HlePshKey, shadow_point), offsetof(HlePshKey, precise) + 1);
+     HT_EQ_U32(offsetof(HlePshKey, fb_const), 208);
+@@ -1253,6 +1308,8 @@ int main(void)
+     HT_RUN(test_convolution);
+     HT_RUN(test_sign);
+     HT_RUN(test_sign_color_key);
++    HT_RUN(test_alpha_passes);
++    HT_RUN(test_samp_keyed);
+     HT_RUN(test_dither);
+     HT_RUN(test_aa_control);
+     HT_RUN(test_poly_smooth);

@@ -1,0 +1,64 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Emulate device register compares with a CPU register without a fault
+
+This was already done for compares with a constant. DirectSound waits for room
+in the voice queue with one against a register.
+
+---
+ native/kernel/x86mmio.c |   22 +++++++++++++++++++---
+ 1 file changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/native/kernel/x86mmio.c b/native/kernel/x86mmio.c
+index 7cc1645242..f64ebb9d48 100644
+--- a/native/kernel/x86mmio.c
++++ b/native/kernel/x86mmio.c
+@@ -7,8 +7,8 @@
+  * that faulted becomes a hooked address instead: its block is translated
+  * again with an exit to the kernel before it, and the kernel emulates the
+  * move (MOV/MOVZX between a register or immediate and memory) against the
+- * device directly, or the compare (TEST/CMP of memory with an immediate:
+- * the flags from the register's value). An instruction that turns out to touch ordinary memory,
++ * device directly, or the compare (TEST/CMP of memory with an immediate or
++ * a register: the flags from the device register's value). An instruction that turns out to touch ordinary memory,
+  * or isn't a move this decodes, goes back to running as translated.
+  */
+ #include "native/kernel/kernel.h"
+@@ -136,6 +136,8 @@ typedef struct Op {
+     int reg;          /* the register operand (x86 encoding), -1 for moffs (EAX) */
+     bool zx;          /* MOVZX */
+     int cmp;          /* 1 TEST, 2 CMP: memory against immv, the flags set */
++    bool cmpreg;      /* against the register operand instead */
++    bool rev;         /* CMP reg, mem: the register is the first operand */
+     uint32_t addr;
+ } Op;
+ 
+@@ -251,6 +253,18 @@ static bool decode(NcKernel *k, NcFrame *f, const uint8_t *p, Op *op)
+         }
+         break;
+     }
++    case 0x39: case 0x38:                       /* CMP r/m, reg: DirectSound's wait for the voice FIFO */
++    case 0x3B: case 0x3A:                       /* CMP reg, r/m */
++    case 0x85: case 0x84:                       /* TEST r/m, reg */
++        if (!modrm_addr(f, p + i, &mlen, &op->addr, &op->reg)) {
++            return false;
++        }
++        i += mlen;
++        op->cmp = opc >= 0x84 ? 1 : 2;
++        op->cmpreg = true;
++        op->rev = opc == 0x3B || opc == 0x3A;
++        op->bytes = (opc & 1) ? (op16 ? 2 : 4) : 1;
++        break;
+     case 0xA1: case 0xA3: case 0xA0: case 0xA2:
+         op->addr = rd32(p + i);
+         i += 4;
+@@ -350,7 +364,9 @@ bool nc_x86mmio_hook(NcKernel *k, NcFrame *f, uint32_t eip)
+         return true;    /* EIP stays: it stores again, interrupts taken between */
+     }
+     if (op.cmp) {
+-        nc_frame_set_eflags(f, cmp_flags(nc_frame_eflags(f), op.cmp, (uint32_t)v, op.immv, op.bytes));
++        const uint32_t other = op.cmpreg ? get_reg(f, reg, op.bytes) : op.immv;
++        nc_frame_set_eflags(f, cmp_flags(nc_frame_eflags(f), op.cmp, op.rev ? other : (uint32_t)v,
++                                         op.rev ? (uint32_t)v : other, op.bytes));
+         nc_frame_set_eip(f, eip + op.len);
+         return true;
+     }

@@ -1,0 +1,161 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Make voice processing and the Fast audio mode cheaper
+
+Run the voices' 8-point filter with NEON (the same output, to rounding), work
+out a voice's steps once while its pitch stays the same, and wake the helper
+thread from 24 voices on. The Fast audio mode doesn't play what the GP makes, so
+run its program one frame in four there.
+
+---
+ native/dev/apu/dsp/gp_ep.c   |   12 +++++++++++
+ native/dev/apu/vp/resample.c |   44 +++++++++++++++++++++++++++++++++++-------
+ native/dev/apu/vp/vp.c       |   10 ++++++----
+ 3 files changed, 54 insertions(+), 12 deletions(-)
+
+diff --git a/native/dev/apu/dsp/gp_ep.c b/native/dev/apu/dsp/gp_ep.c
+index 30f9be69c3..6815201175 100644
+--- a/native/dev/apu/dsp/gp_ep.c
++++ b/native/dev/apu/dsp/gp_ep.c
+@@ -475,6 +475,16 @@ static void frame_limit(DSPState *dsp)
+     }
+ }
+ 
++/* Fast processing plays the voice processor's own mix and nothing the GP
++ * makes: its program only has to go on, for the titles that wait for it, and
++ * already did so at a fraction of its speed. Three frames in four it rests,
++ * unless a vCPU waits for it right now. */
++static bool gp_rests(MCPXAPUState *d)
++{
++    return d->monitor.point == MCPX_APU_DEBUG_MON_VP && !d->gp.realtime && (d->ep_frame_div & 3) &&
++           apu_ld(&d->gp_boost_until_us) <= apu_host_us();
++}
++
+ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
+ {
+     /* Write VP results to the GP DSP MIXBUF (X:GP_DSP_MIXBUF_BASE is the
+@@ -501,7 +511,7 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
+ 
+     /* Run GP */
+     if ((d->gp.regs[NV_PAPU_GPRST] & NV_PAPU_GPRST_GPRST) &&
+-        (d->gp.regs[NV_PAPU_GPRST] & NV_PAPU_GPRST_GPDSPRST)) {
++        (d->gp.regs[NV_PAPU_GPRST] & NV_PAPU_GPRST_GPDSPRST) && !gp_rests(d)) {
+         dsp_start_frame(d->gp.dsp);
+         /* hakuX: while a vCPU waits (mcpx_apu_spin_wait), up to one
+          * hardware frame of cycles (160 MHz / 1500 Hz) */
+diff --git a/native/dev/apu/vp/resample.c b/native/dev/apu/vp/resample.c
+index 13bb4afdff..7ed12bcd05 100644
+--- a/native/dev/apu/vp/resample.c
++++ b/native/dev/apu/vp/resample.c
+@@ -24,6 +24,11 @@
+  */
+ #define STUB_MAX_CHANNELS 2
+ #define STUB_BUFFER_FRAMES 128
++#define HW_WINDOW 40
++
++#ifndef MIN
++#define MIN(a, b) ((a) < (b) ? (a) : (b))
++#endif
+ 
+ struct VpResampler {
+     int quality;       /* VP_RESAMPLE_*: the linear fields below, sinc, or hardware */
+@@ -39,9 +44,12 @@ struct VpResampler {
+     int input_len;     /* frames currently live in input_buf */
+     float input_pos;   /* fractional read cursor in frames; >=0, < input_len */
+ 
+-    /* Hardware mode keeps eight frames around the 16.16 cursor at interp[3].
+-     * hw_pos and hw_len track the callback buffer. */
+-    float interp[8][STUB_MAX_CHANNELS];
++    /* Hardware mode keeps eight frames around the 16.16 cursor, which is at
++     * the fourth: interp[interp_at ... + 7], moved back to the start when the
++     * array ends. hw_pos and hw_len track the callback buffer. */
++    float interp[HW_WINDOW][STUB_MAX_CHANNELS];
++    int interp_at;
++    int interp_same;    /* the newest frames in a row whose two channels are equal */
+     uint32_t interp_pos;
+     const float *hw_buf;
+     int hw_len, hw_pos;
+@@ -72,6 +80,8 @@ static void lagrange_init(void)
+ static void hardware_reset(VpResampler *r)
+ {
+     memset(r->interp, 0, sizeof(r->interp));
++    r->interp_at = 0;
++    r->interp_same = 8;
+     r->interp_pos = 5 << 16;            /* the first output is the first frame */
+     r->hw_buf = NULL;
+     r->hw_len = r->hw_pos = 0;
+@@ -94,22 +104,42 @@ static long hardware_read(VpResampler *r, const uint32_t *steps, double ratio, l
+                 r->hw_len = (int)got;
+                 r->hw_pos = 0;
+             }
+-            memmove(r->interp[0], r->interp[1], sizeof(r->interp[0]) * 7);
++            if (++r->interp_at + 8 > HW_WINDOW) {
++                memcpy(r->interp[0], r->interp[r->interp_at], sizeof(r->interp[0]) * 7);
++                r->interp_at = 0;
++            }
++            float *in = r->interp[r->interp_at + 7];
+             for (int c = 0; c < ch; c++) {
+-                r->interp[7][c] = r->hw_buf[r->hw_pos * ch + c];
++                in[c] = r->hw_buf[r->hw_pos * ch + c];
+             }
++            r->interp_same = ch == 2 && in[0] == in[1] ? MIN(r->interp_same + 1, 8) : 0;
+             r->hw_pos++;
+             r->interp_pos -= 0x10000;
+         }
+         const uint32_t frac = r->interp_pos;
+         const float *lo = g_lagrange[frac >> 8], *hi = g_lagrange[(frac >> 8) + 1];
+         const float a = (frac & 0xFF) / 256.0f;
++        const float (*w)[STUB_MAX_CHANNELS] = (const float (*)[STUB_MAX_CHANNELS])r->interp[r->interp_at];
++#if defined(__aarch64__)
++        if (frac && ch == 2) {
++            const float32x4_t l0 = vld1q_f32(lo), l1 = vld1q_f32(lo + 4);
++            const float32x4_t w0 = vfmaq_n_f32(l0, vsubq_f32(vld1q_f32(hi), l0), a);
++            const float32x4_t w1 = vfmaq_n_f32(l1, vsubq_f32(vld1q_f32(hi + 4), l1), a);
++            const float32x4x2_t x0 = vld2q_f32(w[0]), x1 = vld2q_f32(w[4]);
++            const float l = vaddvq_f32(vfmaq_f32(vmulq_f32(w0, x0.val[0]), w1, x1.val[0]));
++            data[n * 2] = l;
++            data[n * 2 + 1] = r->interp_same >= 8 ? l :     /* a mono voice */
++                              vaddvq_f32(vfmaq_f32(vmulq_f32(w0, x0.val[1]), w1, x1.val[1]));
++            r->interp_pos += steps ? steps[n] : step;
++            continue;
++        }
++#endif
+         for (int c = 0; c < ch; c++) {
+-            float acc = r->interp[3][c];
++            float acc = w[3][c];
+             if (frac) {
+                 acc = 0.0f;
+                 for (int k = 0; k < 8; k++) {
+-                    acc += (lo[k] + (hi[k] - lo[k]) * a) * r->interp[k][c];
++                    acc += (lo[k] + (hi[k] - lo[k]) * a) * w[k][c];
+                 }
+             }
+             data[n * ch + c] = acc;
+diff --git a/native/dev/apu/vp/vp.c b/native/dev/apu/vp/vp.c
+index d3fb29a806..623c4a374c 100644
+--- a/native/dev/apu/vp/vp.c
++++ b/native/dev/apu/vp/vp.c
+@@ -1799,9 +1799,10 @@ static void voice_process(MCPXAPUState *d, uint8_t *c,
+     MCPXAPUVoiceFilter *vfl = &d->vp.filters[v];
+     double pitch_from = vfl->pitched ? vfl->pitch : pitch;
+     uint32_t steps[NUM_SAMPLES_PER_FRAME];
+-    for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
++    steps[0] = exp2(pitch_from / 4096.0) * 65536.0;
++    for (int i = 1; i < NUM_SAMPLES_PER_FRAME; i++) {
+         double p_i = pitch_from + (pitch - pitch_from) * i / 32.0;
+-        steps[i] = exp2(p_i / 4096.0) * 65536.0;
++        steps[i] = pitch == pitch_from ? steps[0] : (uint32_t)(exp2(p_i / 4096.0) * 65536.0);
+     }
+     vfl->pitch = pitch;
+     vfl->pitched = true;
+@@ -2491,8 +2492,9 @@ static void voice_work_release_voice_locks(MCPXAPUState *d)
+ }
+ 
+ /* Fewer voices than this a frame: all the frame thread's, no helper woken
+- * (a wake and a merge cost more than the voices). */
+-#define VOICES_INLINE 8
++ * (a wake and a merge cost more than the voices: on a Cortex-A35 eleven
++ * voices and the DSPs are a third of a core). */
++#define VOICES_INLINE 24
+ 
+ static void voice_work_schedule(MCPXAPUState *d, uint8_t *c)
+ {

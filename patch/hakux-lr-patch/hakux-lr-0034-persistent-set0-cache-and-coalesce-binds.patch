@@ -1,0 +1,200 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Persist set0 descriptor cache across frames and coalesce set0/set1 binds
+
+Keep non-bindless texture descriptor sets cached across frames instead
+of resetting every frame, and combine set0+set1 binds into a single
+vkCmdBindDescriptorSets call.
+
+---
+ hw/xbox/hle/vk/back_int.h |  1 +
+ hw/xbox/hle/vk/draw.c     | 75 +++++++++++++++++++++++++++++++++++++----------
+ hw/xbox/hle/vk/surf.c     |  6 ++++
+ 3 files changed, 67 insertions(+), 15 deletions(-)
+
+diff --git a/hw/xbox/hle/vk/back_int.h b/hw/xbox/hle/vk/back_int.h
+index d8853c9eaf..51c0ff6bfd 100644
+--- a/hw/xbox/hle/vk/back_int.h
++++ b/hw/xbox/hle/vk/back_int.h
+@@ -190,6 +190,7 @@ void hle_draw_rec_begin(VkCommandBuffer cb);
+ /* It is frame slot's (its last submission has completed): the per-slot push
+  * blocks and fbfetch sets (caps.push / caps.push_desc off) start over. */
+ void hle_draw_slot(unsigned slot);
++void hle_draw_fx_invalidate(void);
+ /* The command buffer's pipeline / dynamic state is no longer what the draws
+  * recorded: a new command buffer, or another pipeline bound into it. */
+ void hle_draw_state_lost(void);
+diff --git a/hw/xbox/hle/vk/draw.c b/hw/xbox/hle/vk/draw.c
+index 8b88588538..89cf54d152 100644
+--- a/hw/xbox/hle/vk/draw.c
++++ b/hw/xbox/hle/vk/draw.c
+@@ -169,9 +169,11 @@ static struct {
+     struct {
+         VkDescriptorPool pool[FX_POOLS];
+         unsigned npool, cur;
++        uint64_t last_val;              /* last submitted timeline value using this bank */
+         GHashTable *sets;               /* FixedKey -> VkDescriptorSet */
+     } fx[HLE_FRAMES];
+     unsigned fxslot;
++    bool fx_stale;
+     uint32_t fxepoch;                   /* the sets made since the last hle_draw_slot */
+     uint64_t fx_sets;                   /* made */
+     VkPipelineLayout layout;
+@@ -366,9 +368,17 @@ static void write_slot_layout3(uint32_t slot, VkImageView view, VkImageView cube
+         { .imageView = vol ? vol : g_dr.white_3d.view, .imageLayout = vol ? layout : ro },
+     };
+     if (!g_hvk.caps.bindless) {         /* the draws' sets take them from here (fixed_bind) */
++        bool changed = false;
+         for (unsigned i = 0; i < 3 && slot < HLE_MAX_IMAGES; i++) {
+-            g_dr.mirror[slot].v[i] = ii[i].imageView;
+-            g_dr.mirror[slot].layout[i] = ii[i].imageLayout;
++            if (g_dr.mirror[slot].v[i] != ii[i].imageView ||
++                g_dr.mirror[slot].layout[i] != (uint32_t)ii[i].imageLayout) {
++                g_dr.mirror[slot].v[i] = ii[i].imageView;
++                g_dr.mirror[slot].layout[i] = (uint32_t)ii[i].imageLayout;
++                changed = true;
++            }
++        }
++        if (changed) {
++            g_dr.fxepoch++;
+         }
+         return;
+     }
+@@ -455,6 +465,7 @@ static bool make_image(HleVkTex *t, const TexFmt *tf, VkImageUsageFlags usage)
+     if (!ok) {
+         /* no image rather than one without views (a null view bound) */
+         if (view) {
++            hle_draw_fx_invalidate();
+             T.vkDestroyImageView(g_hvk.dev, t->view, NULL);
+         }
+         t->view = VK_NULL_HANDLE;
+@@ -677,17 +688,41 @@ void hle_draw_slot(unsigned slot)
+     if (g_dr.fb_pooled && g_dr.fbpool[g_dr.fbslot]) {
+         T.vkResetDescriptorPool(g_hvk.dev, g_dr.fbpool[g_dr.fbslot], 0);
+     }
+-    if (!g_hvk.caps.bindless && g_dr.mirror) {  /* its previous recording has completed */
+-        __typeof__(g_dr.fx[0]) *f = &g_dr.fx[g_dr.fxslot = slot % HLE_FRAMES];
+-        g_hash_table_remove_all(f->sets);
+-        for (unsigned i = 0; i < f->npool; i++) {
+-            T.vkResetDescriptorPool(g_hvk.dev, f->pool[i], 0);
++    if (!g_hvk.caps.bindless && g_dr.mirror) {
++        /* Previous command buffer was submitted; record its timeline value on the
++         * active bank, and only rotate/reset a bank when a view was destroyed or
++         * the active bank ran out of pools. */
++        g_dr.fx[g_dr.fxslot].last_val = hle_tl_submitted();
++        if (g_dr.fx_stale || g_dr.fx[g_dr.fxslot].cur >= FX_POOLS) {
++            g_dr.fx_stale = false;
++            g_dr.fxslot = (g_dr.fxslot + 1) % HLE_FRAMES;
++            __typeof__(g_dr.fx[0]) *f = &g_dr.fx[g_dr.fxslot];
++            if (f->last_val && hle_tl_completed() < f->last_val) {
++                hle_tl_wait(f->last_val);
++            }
++            g_hash_table_remove_all(f->sets);
++            for (unsigned i = 0; i < f->npool; i++) {
++                T.vkResetDescriptorPool(g_hvk.dev, f->pool[i], 0);
++            }
++            f->cur = 0;
++            f->last_val = 0;
++            g_dr.fxepoch++;
+         }
+-        f->cur = 0;
+-        g_dr.fxepoch++;
+     }
+ }
+ 
++void hle_draw_fx_invalidate(void)
++{
++    if (g_hvk.caps.bindless || !g_dr.mirror) {
++        return;
++    }
++    /* Drop cached hash entries immediately so no destroyed/reused VkImageView
++     * handle can ever hit; defer the Vulkan pool reset to hle_draw_slot(). */
++    g_hash_table_remove_all(g_dr.fx[g_dr.fxslot].sets);
++    g_dr.fx_stale = true;
++    g_dr.fxepoch++;
++}
++
+ static void accuracy_resolve(void);
+ 
+ int hle_draw_init(void)
+@@ -1042,6 +1077,7 @@ void hle_draw_tex_reap(uint64_t completed)
+         if (g_retire[i].cube_view) {
+             T.vkDestroyImageView(g_hvk.dev, g_retire[i].cube_view, NULL);
+         }
++        hle_draw_fx_invalidate();
+         T.vkDestroyImageView(g_hvk.dev, g_retire[i].view, NULL);
+         T.vkDestroyImage(g_hvk.dev, g_retire[i].img, NULL);
+         T.vkFreeMemory(g_hvk.dev, g_retire[i].mem, NULL);
+@@ -4312,8 +4348,22 @@ static void record_state(VkCommandBuffer cb, const DrawState *w, uint32_t set1_o
+             T.vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);  /* on only inside strip batches */
+         }
+     }
+-    if (w->set1 && (all || r->set1 != w->set1 || g_rec.set1_off != set1_off)) {
++    const bool need_set0 = w->set0 && (all || r->set0 != w->set0);
++    const bool need_set1 = w->set1 && (all || r->set1 != w->set1 || g_rec.set1_off != set1_off);
++    if (need_set0 && need_set1) {
++        VkDescriptorSet sets[2] = { w->set0, w->set1 };
++        r->set0 = w->set0;
++        r->set1 = w->set1;
++        g_rec.set1_off = set1_off;
++        T.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dr.layout, 0, 2, sets,
++                                  1, &set1_off);
++        g_dr.emits[EM_SET1]++;
++    } else if (need_set1) {
+         record_set1(cb, w->set1, set1_off);
++    } else if (need_set0) {
++        r->set0 = w->set0;
++        T.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dr.layout, 0, 1, &w->set0,
++                                  0, NULL);
+     }
+     if (all || memcmp(&r->vp, &w->vp, sizeof(w->vp))) {
+         r->vp = w->vp;
+@@ -4325,11 +4375,6 @@ static void record_state(VkCommandBuffer cb, const DrawState *w, uint32_t set1_o
+         T.vkCmdSetScissor(cb, 0, 1, &w->sc);
+         g_dr.emits[EM_SC]++;
+     }
+-    if (w->set0 && (all || r->set0 != w->set0)) {
+-        r->set0 = w->set0;
+-        T.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dr.layout, 0, 1, &w->set0,
+-                                  0, NULL);
+-    }
+     if (all || memcmp(&r->pc, &w->pc, sizeof(w->pc))) {
+         r->pc = w->pc;
+         if (g_hle_push_ssbo) {
+diff --git a/hw/xbox/hle/vk/surf.c b/hw/xbox/hle/vk/surf.c
+index 79c6f42652..199648ddd3 100644
+--- a/hw/xbox/hle/vk/surf.c
++++ b/hw/xbox/hle/vk/surf.c
+@@ -85,6 +85,7 @@ static void retire_view(VkImageView v)
+     const VkResult r = T.vkDeviceWaitIdle(g_hvk.dev);   /* full: rare, and safe */
+     hle_vk_queue_unlock();
+     hle_vk_check(r, "vkDeviceWaitIdle (views)");
++    hle_draw_fx_invalidate();
+     T.vkDestroyImageView(g_hvk.dev, v, NULL);
+ }
+ 
+@@ -193,6 +194,9 @@ static void destroy_now(HleVkSurf *s)
+                     "recording", s->id);
+         }
+     }
++    if (s->view || s->sview || s->oview || s->zr_depth || s->zr_stencil || s->cube_view) {
++        hle_draw_fx_invalidate();
++    }
+     if (s->view) {
+         T.vkDestroyImageView(g_hvk.dev, s->view, NULL);
+     }
+@@ -502,6 +506,7 @@ void hle_surf_reap(uint64_t completed)
+     for (unsigned i = 0; i < HLE_MAX_VIEW_RETIRE; i++) {
+         if (g_vretire[i].v && g_vretire[i].after != HLE_SURF_PARKED &&
+             g_vretire[i].after <= completed) {
++            hle_draw_fx_invalidate();
+             T.vkDestroyImageView(g_hvk.dev, g_vretire[i].v, NULL);
+             g_vretire[i].v = VK_NULL_HANDLE;
+         }
+@@ -711,6 +716,7 @@ void hle_surf_destroy_all(void)
+     }
+     for (unsigned i = 0; i < HLE_MAX_VIEW_RETIRE; i++) {
+         if (g_vretire[i].v) {
++            hle_draw_fx_invalidate();
+             T.vkDestroyImageView(g_hvk.dev, g_vretire[i].v, NULL);
+             g_vretire[i].v = VK_NULL_HANDLE;
+         }

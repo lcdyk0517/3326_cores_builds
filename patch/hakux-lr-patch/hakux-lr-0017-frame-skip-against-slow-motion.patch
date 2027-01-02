@@ -1,0 +1,309 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Add optional frame skip core option to avoid slow motion
+
+Add hakux_frame_skip option that skips drawing alternating frames when
+a 60 fps title cannot keep up with real time.
+
+---
+ hw/xbox/hle/host.h        |    3 ++
+ hw/xbox/hle/pb/pbdraw.c   |   85 ++++++++++++++++++++++++++++++++++++++++++---
+ native/hle/hle_native.h   |    3 ++
+ native/hle/host_native.c  |   12 ++++++
+ native/libretro/options.c |   38 +++++++++++++++++++-
+ 5 files changed, 133 insertions(+), 8 deletions(-)
+
+diff --git a/hw/xbox/hle/host.h b/hw/xbox/hle/host.h
+index a06707e6b5..d4e3d68373 100644
+--- a/hw/xbox/hle/host.h
++++ b/hw/xbox/hle/host.h
+@@ -152,6 +152,9 @@ int hle_host_render_scale_720p(void);
+ /* The decoder's frame pace: the game slows to the render pace instead of
+  * simulating ahead of the screen (pb/pbdraw.c g_pace). */
+ int hle_host_frame_pace(void);
++/* Whether a title that runs behind the display's rate has every second frame
++ * left undrawn (pb/pbdraw.c g_fs). */
++bool hle_host_frame_skip(void);
+ /* vkGetInstanceProcAddr of the Vulkan driver to use (a custom driver's or
+  * the system's), as a void pointer; NULL if none. */
+ void *hle_host_vk_loader(void);
+diff --git a/hw/xbox/hle/pb/pbdraw.c b/hw/xbox/hle/pb/pbdraw.c
+index a883e5f95a..27afb8b3fb 100644
+--- a/hw/xbox/hle/pb/pbdraw.c
++++ b/hw/xbox/hle/pb/pbdraw.c
+@@ -175,6 +175,8 @@ typedef struct PbObj {
+     uint32_t mn_epoch;                  /* coh_mem_newer's answer (mn) as of this write epoch */
+     bool mn;
+     bool learned;                       /* the guest reads it: landed at fences (coh_fence) */
++    uint64_t fs_cur, fs_prev;           /* the last two frames that drew on it (left_out) */
++    bool fs_left, fs_left_prev;         /* ... and whether their draws were left out */
+     bool want;                          /* ... drawn into since its last landing */
+     uint8_t unread;                     /* its landings in a row the guest didn't take */
+     bool display;                       /* shown: the front-buffer path keeps its memory */
+@@ -1325,6 +1327,7 @@ static bool covers_display(const PbObj *o)
+  * and the draws went into the target as it was last bound, whole. The
+  * targets stay as they were bound. */
+ static bool g_clip_empty;
++static bool left_out(void);
+ 
+ /* The targets the surface methods describe, bound when they changed. */
+ static void sync_rt(void)
+@@ -1760,7 +1763,7 @@ static void zbase(PbObj *o)
+ static void clear(uint32_t flags)
+ {
+     sync_rt();
+-    if (g_clip_empty) {
++    if (g_clip_empty || left_out()) {
+         return;
+     }
+     uint32_t hr = R(NV097_SET_CLEAR_RECT_HORIZONTAL), vr = R(NV097_SET_CLEAR_RECT_VERTICAL);
+@@ -2012,6 +2015,70 @@ static uint32_t scanned_frame(uint32_t pa)
+     return id;
+ }
+ 
++/* Frame skip, for titles that advance a fixed step a frame (Burnout 3): they
++ * run in slow motion where the console can't draw all their frames. While the
++ * last frames came slower than the display's rate, every second frame's draws
++ * and clears are left out and its swap shows the frame before once more: the
++ * title runs on at up to twice the pace. */
++#define FS_FRAMES 16                    /* the frames measured */
++#define FS_AGAIN 4                      /* a target drawn again within as many is a frame's */
++static struct {
++    bool on;                            /* this frame is left out */
++    unsigned n;
++    int64_t at[FS_FRAMES];              /* when the last swaps came */
++    unsigned frames;                    /* left out since the log's last line (atomic) */
++} g_fs;
++
++/* At a swap: whether the frame that begins is left out. Never two in a row,
++ * nor below 10 a second: a loading screen. */
++static void frame_skip_next(void)
++{
++    const int64_t now = hle_now_ns(), took = now - g_fs.at[g_fs.n % FS_FRAMES];
++    g_fs.at[g_fs.n++ % FS_FRAMES] = now;
++    __atomic_fetch_add(&g_fs.frames, g_fs.on, __ATOMIC_RELAXED);
++    static int env = -1;
++    if (env < 0) {
++        const char *e = getenv("HAKUX_HLE_FRAMESKIP");
++        env = e ? atoi(e) != 0 : 2;
++    }
++    if (g_fs.on || !(env == 2 ? hle_host_frame_skip() : env)) {
++        g_fs.on = false;
++        return;
++    }
++    uint32_t pitch, xfmt;
++    unsigned hz = 0;
++    hle_pb_display_mode_get(&pitch, &xfmt, &hz);
++    /* more than a frame late over the frames measured: one that came late by
++     * itself is no reason */
++    const int64_t frame = 1000000000ll / (hz >= 50 && hz <= 60 ? hz : 60);
++    g_fs.on = took > (FS_FRAMES + 1) * frame + frame / 4 && took < FS_FRAMES * 100000000ll;
++}
++
++/* Whether this draw or clear is left out: on a target the last frames drew on
++ * too, so the next one does it again. A target other than the display's
++ * buffers, which take turns, never twice in a row (one drawn every second
++ * frame would stay as it is); a cube map's faces and visibility tests never. */
++static bool left_out(void)
++{
++    PbObj *o = g_pd.rt_obj ? g_pd.rt_obj : g_pd.ds_obj;
++    if (!o) {
++        return false;
++    }
++    const uint64_t f = g_pd.swaps + 1;      /* 0: never drawn on */
++    if (o->fs_cur != f) {
++        o->fs_prev = o->fs_cur;
++        o->fs_cur = f;
++        o->fs_left_prev = o->fs_left;
++        o->fs_left = false;
++    }
++    if (!g_fs.on || o->cube || g_pd.vis_open || !o->fs_prev || f - o->fs_prev > FS_AGAIN ||
++        (o->fs_left_prev && !scan_addr_seen(o->d.pa))) {
++        return false;
++    }
++    o->fs_left = true;
++    return true;
++}
++
+ /* FLIP_INCREMENT_WRITE: the frame in the colour target is done; it goes to
+  * the display (D3D's vblank handler shows it there too). The display scans
+  * out D3D's back buffer, whatever is bound: a target smaller than the
+@@ -2083,6 +2150,14 @@ static void swap(void)
+                 (unsigned long long)g_pd.swaps + 1, id, g_pd.rt, (unsigned long long)g_pd.clears,
+                 (unsigned long long)g_pd.draws);
+     }
++    const uint32_t pa = fo ? fo->d.pa : 0;
++    PbObj *before = g_fs.on ? obj_of(g_pd.shown_id) : NULL;
++    if (before) {                           /* this one was left out */
++        id = g_pd.shown_id;
++        fo = before;
++        ax = g_pd.shown_ax;
++        ay = g_pd.shown_ay;
++    }
+     g_pd.shown_id = id;
+     g_pd.shown_ax = ax;
+     g_pd.shown_ay = ay;
+@@ -2102,7 +2177,6 @@ static void swap(void)
+     c->dump_off = HLE_SWAP_NO_DUMP;
+     hle_hitch_pb_swap(c->swap_id);          /* before the back end stamps its stages */
+     hle_fe_commit();
+-    const uint32_t pa = fo ? fo->d.pa : 0;
+     const uint32_t flipped = __atomic_exchange_n(&g_pd.flipped_pa, 0, __ATOMIC_ACQ_REL);
+     uint32_t head = g_pd.pend_head;
+     if (head - __atomic_load_n(&g_pd.pend_tail, __ATOMIC_ACQUIRE) < ARRAY_SIZE(g_pd.pend)) {
+@@ -2113,6 +2187,7 @@ static void swap(void)
+     }
+     g_pd.swap_wseq = g_pd.wseq;
+     __atomic_store_n(&g_pd.ahead_pa, 0, __ATOMIC_RELEASE);
++    frame_skip_next();
+ }
+ 
+ void hle_pbd_trap(void)
+@@ -2138,9 +2213,9 @@ static void fps_log(void)
+         g_fps.t0 = now;
+         g_fps.n0 = g_fps.n;
+     } else if (now - g_fps.t0 >= 5000000) {
+-        hle_log("hakuX-lr-hle-fps", "%.1f fps (%u frames in %.2f s)",
++        hle_log("hakuX-lr-hle-fps", "%.1f fps (%u frames in %.2f s, %u left out)",
+                 (g_fps.n - g_fps.n0) * 1e6 / (double)(now - g_fps.t0), g_fps.n - g_fps.n0,
+-                (now - g_fps.t0) / 1e6);
++                (now - g_fps.t0) / 1e6, __atomic_exchange_n(&g_fs.frames, 0, __ATOMIC_RELAXED));
+         g_fps.t0 = now;
+         g_fps.n0 = g_fps.n;
+     }
+@@ -5348,7 +5423,7 @@ static void draw(void)
+         }
+         return;
+     }
+-    if (g_clip_empty) {
++    if (g_clip_empty || left_out()) {
+         /* no pixel is drawn; the vertices are still fetched, and the
+          * attribute registers hold the last one's values after it */
+         vb_land();
+diff --git a/native/hle/hle_native.h b/native/hle/hle_native.h
+index 314d5238b3..4594816ea0 100644
+--- a/native/hle/hle_native.h
++++ b/native/hle/hle_native.h
+@@ -45,6 +45,9 @@ void nc_hle_set_render_scale_720p(int scale);
+  * it waits for the GPU to finish the swap depth (1-3) before it; 0 off.
+  * Any time: the decoder reads it at each swap. */
+ void nc_hle_set_frame_pace(int depth);
++/* Leave every second frame undrawn while the title runs behind the display's
++ * rate. Any time: the decoder reads it at each swap. */
++void nc_hle_set_frame_skip(bool on);
+ /* Before boot, for a front end that leaves the environment alone: where the
+  * HLE keeps its caches (over HAKUX_NATIVE_BASE), and its posture ("replace";
+  * HAKUX_HLE_MODE, when set, still decides). */
+diff --git a/native/hle/host_native.c b/native/hle/host_native.c
+index 44f9b18b65..1896a09655 100644
+--- a/native/hle/host_native.c
++++ b/native/hle/host_native.c
+@@ -223,6 +223,18 @@ int hle_host_frame_pace(void)
+     return __atomic_load_n(&g_frame_pace, __ATOMIC_RELAXED);
+ }
+ 
++static bool g_frame_skip;               /* (pb/pbdraw.c g_fs) */
++
++void nc_hle_set_frame_skip(bool on)
++{
++    __atomic_store_n(&g_frame_skip, on, __ATOMIC_RELAXED);
++}
++
++bool hle_host_frame_skip(void)
++{
++    return __atomic_load_n(&g_frame_skip, __ATOMIC_RELAXED);
++}
++
+ /* A custom Vulkan driver's entry point (the app loads Turnip through
+  * adrenotools), or the system driver's. */
+ static PFN_vkGetInstanceProcAddr g_custom_gipa;
+diff --git a/native/libretro/options.c b/native/libretro/options.c
+index 86732b8030..444bbee6a2 100644
+--- a/native/libretro/options.c
++++ b/native/libretro/options.c
+@@ -60,7 +60,7 @@ static bool steam_deck(const char *dir)
+ #endif
+ 
+ enum { OPT_SCALE, OPT_ACCURACY, OPT_CROP, OPT_FORMAT, OPT_480P, OPT_720P, OPT_SCALE_720P, OPT_LANGUAGE, OPT_REGION, OPT_RUMBLE, OPT_NETWORK,
+-       OPT_COMMUNICATOR, OPT_MIC_GATE, OPT_RESAMPLER, OPT_PROCESSING, OPT_PRECISION, OPT_PACE,
++       OPT_COMMUNICATOR, OPT_MIC_GATE, OPT_RESAMPLER, OPT_PROCESSING, OPT_PRECISION, OPT_PACE, OPT_SKIP,
+        OPT_REPEAT, OPT_MODS, OPT_RAM, OPT_RAM_PATCH, OPT_COUNT };
+ 
+ /* The language values follow XC_LANGUAGE after auto: english is 1. */
+@@ -207,6 +207,14 @@ static struct retro_core_option_v2_definition g_defs[OPT_COUNT + 1] = {
+         NULL, NULL,
+         {{"disabled", "Off"}, {"2", "On"}, {"1", "Lowest Latency"}, {NULL, NULL}},
+         "2"},
++    [OPT_SKIP] = {
++        "hakux_frame_skip", "Frame Skip", NULL,
++        "Draws only every second frame while a game runs below the display's rate. A game that slows "
++        "down with its frame rate plays closer to full speed then, with fewer pictures a second. Auto: "
++        "only in games known to need it (Burnout 3). On: in every game, where it may cause picture faults.",
++        NULL, NULL,
++        {{"auto", "Auto"}, {"enabled", "On"}, {"disabled", "Off"}, {NULL, NULL}},
++        "auto"},
+     [OPT_REPEAT] = {
+         "hakux_repeat_frames", "Repeat Frames", NULL,
+         "Send the previous frame again when the game has no new one. Enable for RetroArch "
+@@ -437,6 +445,24 @@ static void screen_auto(bool patch, uint32_t title_id)
+                               : "a widescreen title, the display's size isn't known");
+ }
+ 
++/* Frame Skip's Auto: the titles that advance a fixed step a frame, and so run
++ * in slow motion below the display's rate. */
++static uint32_t g_title;                /* atomic: the XBE booted last */
++
++static void skip_apply(void)
++{
++    const char *skip = g_defs[OPT_SKIP].values[g_applied[OPT_SKIP]].value;
++    const bool needs = __atomic_load_n(&g_title, __ATOMIC_ACQUIRE) == 0x4541005BU;  /* Burnout 3 - Takedown */
++    nc_hle_set_frame_skip(!strcmp(skip, "enabled") || (!strcmp(skip, "auto") && needs));
++}
++
++static void title_booted(bool patch, uint32_t title_id)
++{
++    __atomic_store_n(&g_title, title_id, __ATOMIC_RELEASE);
++    skip_apply();
++    screen_auto(patch, title_id);
++}
++
+ void nc_lr_options_apply(void)
+ {
+     for (int i = 0; i < OPT_COUNT; i++) {
+@@ -468,7 +494,7 @@ void nc_lr_options_apply(void)
+     /* Auto: normal until the booting XBE says widescreen (screen_auto) */
+     display_query();
+     __atomic_store_n(&g_format_auto, !strcmp(format, "auto"), __ATOMIC_RELEASE);
+-    nc_mods_set_screen_hook(screen_auto);
++    nc_mods_set_screen_hook(title_booted);
+ 
+     const int language = g_applied[OPT_LANGUAGE] ? g_applied[OPT_LANGUAGE] : auto_language();
+     nc_kernel_set_language(language);
+@@ -498,6 +524,7 @@ void nc_lr_options_apply(void)
+     const char *resampler = g_defs[OPT_RESAMPLER].values[g_applied[OPT_RESAMPLER]].value;
+     nc_dev_apu_set_resampler(resampler);
+     nc_hle_set_frame_pace(pace_depth(g_applied[OPT_PACE]));
++    skip_apply();
+     /* The accuracy level, resolved once for the run (accuracy.h). Custom:
+      * the individual settings, which are Combiner Precision and, for the
+      * rest, every path on, as before the level existed. */
+@@ -551,6 +578,11 @@ void nc_lr_options_run(void)
+         nc_hle_set_frame_pace(pace_depth(pace));
+         nc_log("hakuX-lr", "options: frame pacing %s", pace_text(pace));
+     }
++    const int skip = value_of(OPT_SKIP);
++    if (skip != g_applied[OPT_SKIP]) {
++        g_applied[OPT_SKIP] = skip;
++        skip_apply();
++    }
+     const int repeat = value_of(OPT_REPEAT);
+     if (repeat != g_applied[OPT_REPEAT]) {
+         g_applied[OPT_REPEAT] = repeat;
+@@ -559,7 +591,7 @@ void nc_lr_options_run(void)
+     char names[256] = "";
+     size_t n = 0;
+     for (int i = 0; i < OPT_COUNT; i++) {
+-        if (i != OPT_CROP && i != OPT_RUMBLE && i != OPT_PACE && i != OPT_REPEAT && value_of(i) != g_applied[i] &&
++        if (i != OPT_CROP && i != OPT_RUMBLE && i != OPT_PACE && i != OPT_SKIP && i != OPT_REPEAT && value_of(i) != g_applied[i] &&
+             n < sizeof(names)) {
+             n += (size_t)snprintf(names + n, sizeof(names) - n, "%s%s", n ? ", " : "", g_defs[i].desc);
+         }

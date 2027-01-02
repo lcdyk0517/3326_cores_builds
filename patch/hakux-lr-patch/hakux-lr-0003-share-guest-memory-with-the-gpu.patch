@@ -1,0 +1,245 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Share the Xbox's memory with the GPU
+
+Allocate it from the system dma-buf heap and import it into Vulkan, so the GPU
+reads the vertices where the game wrote them. Without the heap, or the right to
+open it, they are copied as before.
+
+---
+ hw/xbox/hle/uma/uma.c      |   54 +++++++++++++++++++++++++++++++
+ hw/xbox/hle/uma/uma.h      |    4 ++
+ hw/xbox/hle/vk/guest_ram.c |   76 +++++++++++++++++++++++++++++++++++++++++++-
+ hw/xbox/hle/vk/vkdev.c     |   10 ++++++
+ hw/xbox/hle/vk/vkdev.h     |    2 +
+ 5 files changed, 144 insertions(+), 2 deletions(-)
+
+diff --git a/hw/xbox/hle/uma/uma.c b/hw/xbox/hle/uma/uma.c
+index f9cd4d5e62..96e83b9144 100644
+--- a/hw/xbox/hle/uma/uma.c
++++ b/hw/xbox/hle/uma/uma.c
+@@ -352,15 +352,69 @@ int hle_uma_ram_fd(size_t size)
+ 
+ #else
+ 
++#include <errno.h>
++#include <fcntl.h>
++#include <linux/dma-heap.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include "hw/xbox/hle/hle.h"
++
++/* Linux: guest RAM from the kernel's system DMA heap. Its pages are cached
++ * for the CPU and the driver imports the same dma-buf (vk/guest_ram.c); the
++ * barrier cleans the CPU's lines over what the GPU uses, as with an AHB. */
++static int g_uma_fd = -1;
++static size_t g_uma_size;
++
+ struct AHardwareBuffer *hle_uma_ahb(void)
+ {
+     return NULL;
+ }
+ 
++int hle_uma_dmabuf(void)
++{
++    return g_uma_fd;
++}
++
+ int hle_uma_ram_fd(size_t size)
+ {
++#if defined(__aarch64__)                /* the barrier's cache cleaning */
++    if (g_uma_fd >= 0 && g_uma_size != size) {
++        close(g_uma_fd);
++        g_uma_fd = -1;
++    }
++    if (g_uma_fd < 0) {
++        const int heap = open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC);
++        struct dma_heap_allocation_data a = { .len = size, .fd_flags = O_RDWR | O_CLOEXEC };
++        if (heap < 0 || ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &a) != 0) {
++            hle_log("hakuX-lr-hle", "uma: no system DMA heap (%s): guest RAM is copied for the GPU",
++                    strerror(errno));
++            if (heap >= 0) {
++                close(heap);
++            }
++            return -1;
++        }
++        close(heap);
++        g_uma_fd = (int)a.fd;
++        g_uma_size = size;
++    }
++    /* cleared: a new memfd's contents, also for a relaunch's same buffer */
++    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, g_uma_fd, 0);
++    if (p == MAP_FAILED) {
++        hle_log("hakuX-lr-hle", "uma: the DMA heap's buffer doesn't map (%s)", strerror(errno));
++        close(g_uma_fd);
++        g_uma_fd = -1;
++        return -1;
++    }
++    memset(p, 0, size);
++    munmap(p, size);
++    return fcntl(g_uma_fd, F_DUPFD_CLOEXEC, 0);
++#else
+     (void)size;
+     return -1;
++#endif
+ }
+ 
+ #endif
+diff --git a/hw/xbox/hle/uma/uma.h b/hw/xbox/hle/uma/uma.h
+index f18bd32467..9a142ce08c 100644
+--- a/hw/xbox/hle/uma/uma.h
++++ b/hw/xbox/hle/uma/uma.h
+@@ -18,5 +18,9 @@ struct AHardwareBuffer *hle_uma_ahb(void);
+  * second call with the same size (a relaunch) gives the same buffer,
+  * cleared. */
+ int hle_uma_ram_fd(size_t size);
++#ifndef __ANDROID__
++/* Linux: the dma-buf behind guest RAM, for the Vulkan import; -1: a memfd */
++int hle_uma_dmabuf(void);
++#endif
+ 
+ #endif
+diff --git a/hw/xbox/hle/vk/guest_ram.c b/hw/xbox/hle/vk/guest_ram.c
+index f036ded071..7618ee22c5 100644
+--- a/hw/xbox/hle/vk/guest_ram.c
++++ b/hw/xbox/hle/vk/guest_ram.c
+@@ -5,6 +5,9 @@
+ 
+ #ifdef __ANDROID__
+ #include <android/hardware_buffer.h>
++#else
++#include <fcntl.h>
++#include <unistd.h>
+ #endif
+ #include "hw/xbox/hle/hle.h"
+ #include "hw/xbox/hle/mem/guestmem.h"
+@@ -81,6 +84,71 @@ static bool import(AHardwareBuffer *ahb, bool bda)
+             g_hvk.mem.memoryTypes[mt].propertyFlags, props.memoryTypeBits, bda ? "yes" : "no");
+     return true;
+ }
++#else
++static bool import_dmabuf(int ram_fd)
++{
++    if (!g_hvk.get_fd_props) {
++        return false;
++    }
++    const VkExternalMemoryHandleTypeFlagBits type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++    VkMemoryFdPropertiesKHR props = { .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR };
++    if (g_hvk.get_fd_props(g_hvk.dev, type, ram_fd, &props) != VK_SUCCESS) {
++        return false;
++    }
++    VkExternalMemoryBufferCreateInfo ext = {
++        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = type };
++    VkBufferCreateInfo bci = {
++        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &ext,
++        .size = g_hram.size,
++        .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
++                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
++                 VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
++                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
++                 (g_hvk.caps.bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0),
++        .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
++    if (T.vkCreateBuffer(g_hvk.dev, &bci, NULL, &g_hram.buf) != VK_SUCCESS) {
++        g_hram.buf = VK_NULL_HANDLE;
++        return false;
++    }
++    VkMemoryRequirements req;
++    T.vkGetBufferMemoryRequirements(g_hvk.dev, g_hram.buf, &req);
++    const uint32_t types = props.memoryTypeBits & req.memoryTypeBits;
++    int mt = hle_vk_memtype(types, VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
++    if (mt < 0) {
++        mt = hle_vk_memtype(types, 0, 0);
++    }
++    VkMemoryDedicatedAllocateInfo ded = {
++        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .buffer = g_hram.buf };
++    VkImportMemoryFdInfoKHR imp = {
++        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, .pNext = &ded, .handleType = type,
++        .fd = fcntl(ram_fd, F_DUPFD_CLOEXEC, 0) };      /* the driver's once imported */
++    VkMemoryAllocateFlagsInfo fl = {
++        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .pNext = &imp,
++        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT };
++    VkMemoryAllocateInfo mai = {
++        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++        .pNext = g_hvk.caps.bda ? (const void *)&fl : (const void *)&imp,
++        .allocationSize = MAX(req.size, (VkDeviceSize)g_hram.size), .memoryTypeIndex = (uint32_t)mt };
++    if (mt < 0 || imp.fd < 0 || T.vkAllocateMemory(g_hvk.dev, &mai, NULL, &g_hram.mem) != VK_SUCCESS) {
++        if (imp.fd >= 0) {
++            close(imp.fd);
++        }
++        T.vkDestroyBuffer(g_hvk.dev, g_hram.buf, NULL);
++        g_hram.buf = VK_NULL_HANDLE;
++        g_hram.mem = VK_NULL_HANDLE;
++        return false;
++    }
++    T.vkBindBufferMemory(g_hvk.dev, g_hram.buf, g_hram.mem, 0);
++    if (g_hvk.caps.bda) {
++        VkBufferDeviceAddressInfo ai = {
++            .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = g_hram.buf };
++        g_hram.bda = T.vkGetBufferDeviceAddress(g_hvk.dev, &ai);
++    }
++    hle_log("hakuX-lr-hle-back", "guest RAM imported zero-copy: %llu MiB dma-buf, memtype %d "
++            "flags 0x%x (of types 0x%x)", (unsigned long long)(g_hram.size >> 20), mt,
++            g_hvk.mem.memoryTypes[mt].propertyFlags, props.memoryTypeBits);
++    return true;
++}
+ #endif
+ 
+ int hle_vk_guest_ram_init(void)
+@@ -94,8 +162,12 @@ int hle_vk_guest_ram_init(void)
+                 ahb ? "import failed" : "RAM is not an AHB");
+     }
+ #else
+-    g_hram.zero_copy = false;
+-    hle_log("hakuX-lr-hle-back", "Linux guest RAM: copy fallback (no external-memory import)");
++    const int fd = hle_uma_dmabuf();
++    g_hram.zero_copy = fd >= 0 && import_dmabuf(fd);
++    if (!g_hram.zero_copy) {
++        hle_log("hakuX-lr-hle-back", "guest RAM not imported (%s): copy fallback",
++                fd >= 0 ? "import failed" : "RAM is not a dma-buf");
++    }
+ #endif
+     return 0;
+ }
+diff --git a/hw/xbox/hle/vk/vkdev.c b/hw/xbox/hle/vk/vkdev.c
+index 4b3ee3061e..712db746f8 100644
+--- a/hw/xbox/hle/vk/vkdev.c
++++ b/hw/xbox/hle/vk/vkdev.c
+@@ -959,6 +959,13 @@ static int vk_init(PFN_vkGetInstanceProcAddr gipa_shared, VkInstance inst_shared
+         exts[nx++] = VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME;
+         exts[nx++] = VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME;
+     }
++#else
++    const bool u_dmabuf = has_ext(ext, ne, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
++                          has_ext(ext, ne, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
++    if (u_dmabuf) {
++        exts[nx++] = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
++        exts[nx++] = VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME;
++    }
+ #endif
+     if (c->eds3) exts[nx++] = VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
+     if (c->gpl) {
+@@ -1035,6 +1042,9 @@ static int vk_init(PFN_vkGetInstanceProcAddr gipa_shared, VkInstance inst_shared
+ #ifdef __ANDROID__
+     v->get_ahb_props = c->ahb ? (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)
+         vkGetDeviceProcAddr(v->dev, "vkGetAndroidHardwareBufferPropertiesANDROID") : NULL;
++#else
++    v->get_fd_props = u_dmabuf ? (PFN_vkGetMemoryFdPropertiesKHR)
++        vkGetDeviceProcAddr(v->dev, "vkGetMemoryFdPropertiesKHR") : NULL;
+ #endif
+     return 0;
+ }
+diff --git a/hw/xbox/hle/vk/vkdev.h b/hw/xbox/hle/vk/vkdev.h
+index bfb2db38c0..37d248ae5a 100644
+--- a/hw/xbox/hle/vk/vkdev.h
++++ b/hw/xbox/hle/vk/vkdev.h
+@@ -143,6 +143,8 @@ typedef struct HleVk {
+     VkPhysicalDeviceMemoryProperties mem;
+ #ifdef __ANDROID__
+     PFN_vkGetAndroidHardwareBufferPropertiesANDROID get_ahb_props;
++#else
++    PFN_vkGetMemoryFdPropertiesKHR get_fd_props;    /* NULL: no dma-buf import */
+ #endif
+     HleCaps caps;
+     bool shared;                /* inst and dev are a frontend's (hle_vk_init_shared) */

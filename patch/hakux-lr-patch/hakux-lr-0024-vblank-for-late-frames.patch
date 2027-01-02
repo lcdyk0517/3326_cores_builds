@@ -1,0 +1,173 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Give late frames in Burnout 3 a vblank right away
+
+The game does one step per frame shown, so waiting for the next vblank made the
+race itself slower: 31 instead of 43 steps a second in a heavy scene. Never
+above 60. Not for games that count vblanks for the time, as Halo does.
+
+---
+ hw/xbox/hle/host.h      |    2 ++
+ hw/xbox/hle/pb/pbmode.c |   24 ++++++++++++++++++++++++
+ hw/xbox/hle/pb/pbmode.h |    2 ++
+ native/dev/nv2a.c       |   45 +++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 73 insertions(+)
+
+diff --git a/hw/xbox/hle/host.h b/hw/xbox/hle/host.h
+index a06707e6b5..20827f2128 100644
+--- a/hw/xbox/hle/host.h
++++ b/hw/xbox/hle/host.h
+@@ -134,6 +134,8 @@ void hle_host_gpu_trace_dump(const char *why, uint32_t mark);
+ /* Push-buffer mode: channel 0's DMA_PUT writes kick the HLE (hle_pb_kick),
+  * and the FIFO's status follows the GET it reports. */
+ void hle_host_pb_mode(bool on);
++/* The decoder came to a FLIP_STALL (hle_pb_late_vblank's titles only). */
++void hle_host_flip_waiting(void);
+ /* The GPU device is lost (vk/vkdev.c hle_vk_lose): nothing more is drawn,
+  * so the game can't go on; why says what failed. Any thread, once. */
+ void hle_host_gpu_lost(const char *why);
+diff --git a/hw/xbox/hle/pb/pbmode.c b/hw/xbox/hle/pb/pbmode.c
+index 7d82a7efe1..4d88362b23 100644
+--- a/hw/xbox/hle/pb/pbmode.c
++++ b/hw/xbox/hle/pb/pbmode.c
+@@ -267,6 +267,26 @@ bool hle_pb_flip_waiting(void)
+     return __atomic_load_n(&g_pb.flip_wait, __ATOMIC_ACQUIRE);
+ }
+ 
++/* A title that does one step of its game per frame it shows, whatever the
++ * time: a frame too late for a vblank runs the game slower twice over, with
++ * the wait for the next one (a race at 30 steps a second for 20 ms of work
++ * a step). Such a frame gets a vblank of its own (nv2a.c wait_vblank).
++ * Not for titles that count vblanks for the time (Halo). */
++static bool g_late_vblank;
++static bool late_vblank(uint32_t title)
++{
++    const char *e = getenv("HAKUX_HLE_LATE_VBLANK"); /* debug (A/B): 0 / 1 */
++    if (e && (*e == '0' || *e == '1')) {
++        return *e == '1';
++    }
++    return title == 0x4541005B;                     /* Burnout 3 */
++}
++
++bool hle_pb_late_vblank(void)
++{
++    return __atomic_load_n(&g_late_vblank, __ATOMIC_RELAXED);
++}
++
+ static const uint32_t *fetch(void *ctx, uint32_t pa, uint32_t n)
+ {
+     return (const uint32_t *)hle_pa_ptr(pa, 4 * n);
+@@ -374,6 +394,9 @@ static int kelvin(uint32_t m, uint32_t v)
+             g_pb.flip_wait = true;
+             g_pb.flip_wait_ns = hle_now_ns();
+             g_pb.flip_mark = hle_host_gpu_trace_mark();
++            if (g_late_vblank) {
++                hle_host_flip_waiting();
++            }
+             return HLE_PB_STALL;
+         }
+         break;
+@@ -1979,6 +2002,7 @@ void hle_pb_start(void)
+     g_sc_on = false;                    /* until the first GET_REPORT */
+     hle_barrier_set_report_scout(g_sc_vis == VIS_WAIT ? scout : NULL, decoder_held);
+     hle_thread_create(&g_pb.th, "hle-pb", decode_thread, NULL, HLE_THREAD_JOINABLE);
++    __atomic_store_n(&g_late_vblank, late_vblank(g_hle.title.xbe.title_id), __ATOMIC_RELAXED);
+     hle_host_pb_mode(true);
+     hle_log("hakuX-lr-hle-pb", "push-buffer mode: the title's D3D runs; its push buffer is decoded");
+ }
+diff --git a/hw/xbox/hle/pb/pbmode.h b/hw/xbox/hle/pb/pbmode.h
+index 862a3026e6..bf82589d74 100644
+--- a/hw/xbox/hle/pb/pbmode.h
++++ b/hw/xbox/hle/pb/pbmode.h
+@@ -71,6 +71,8 @@ void hle_pb_subroutine_written(uint32_t v);
+ void hle_pb_gamma(const uint8_t rgb[3][256]);
+ /* PGRAPH waits in FLIP_STALL for a flip (any thread). */
+ bool hle_pb_flip_waiting(void);
++/* The title takes a vblank as soon as a late frame waits for one. */
++bool hle_pb_late_vblank(void);
+ /* The base of the DMA object a context method names (its handle), 0 for
+  * none: Kelvin's surface, texture and vertex offsets add it. */
+ uint32_t hle_pb_dma_base(uint32_t handle);
+diff --git a/native/dev/nv2a.c b/native/dev/nv2a.c
+index dccc58670d..72aa0008df 100644
+--- a/native/dev/nv2a.c
++++ b/native/dev/nv2a.c
+@@ -103,6 +103,7 @@ static uint64_t g_vblanks;
+ static uint64_t g_frame_ns = FRAME_NS;
+ static uint64_t g_frame_rem = 20000, g_frame_den = 60000;
+ static uint64_t g_last_vblank_ns;     /* when the last vblank came (the raster counts from it) */
++static uint64_t g_last_flip_ns;       /* when the title last flipped (push-buffer mode) */
+ 
+ /* Synchronize guest vblank to the display when its refresh is near a whole multiple of the
+  * guest rate. Free-running at 59.94 Hz on a 60 Hz panel periodically puts two guest frames in
+@@ -662,6 +663,7 @@ static void nv2a_write(void *opaque, uint32_t off, uint64_t value, unsigned size
+                 nc_log("hakuX-lr-native", "nv2a: flip read -> %u (write %u, display %08x)",
+                        (n >> 24) & 7, (n >> 20) & 7, ld(NV_PCRTC_START));
+             }
++            __atomic_store_n(&g_last_flip_ns, now_ns(), __ATOMIC_RELEASE);
+             hle_host_gpu_trace(HLE_GTR_INCREMENT, (n >> 24) & 7);
+             hle_pb_flipped(ld(NV_PCRTC_START));
+             hle_pb_kick();
+@@ -863,6 +865,41 @@ static bool uncapped(void)
+ #define EARLY_GAP_NS 1000000ull     /* uncapped: early vblanks at most this often */
+ #define EARLY_POLL_NS 250000ull
+ 
++static pthread_mutex_t g_late_mu = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t g_late_cv;        /* the decoder came to a FLIP_STALL (monotonic) */
++
++void hle_host_flip_waiting(void)
++{
++    pthread_mutex_lock(&g_late_mu);
++    pthread_cond_signal(&g_late_cv);
++    pthread_mutex_unlock(&g_late_mu);
++}
++
++/* hle_pb_late_vblank's titles: a frame that comes when its vblank is over (a
++ * frame's time since the last flip) gets one at once, never sooner. */
++static uint64_t wait_vblank_late(uint64_t next, uint64_t last)
++{
++    pthread_mutex_lock(&g_late_mu);
++    for (uint64_t t; (t = now_ns()) < next;) {
++        uint64_t until = next;
++        if (hle_pb_flip_waiting()) {
++            uint64_t due = __atomic_load_n(&g_last_flip_ns, __ATOMIC_ACQUIRE) +
++                           __atomic_load_n(&g_frame_ns, __ATOMIC_RELAXED);
++            due = due > last + EARLY_GAP_NS ? due : last + EARLY_GAP_NS;
++            if (t >= due && !(ld(NV_PCRTC_INTR_0) & PCRTC_VBLANK)) {
++                next = t;
++                break;
++            }
++            due = due > t ? due : t + EARLY_GAP_NS;     /* the last one not taken yet */
++            until = due < next ? due : next;
++        }
++        const struct timespec ts = {(time_t)(until / 1000000000ull), (long)(until % 1000000000ull)};
++        pthread_cond_timedwait(&g_late_cv, &g_late_mu, &ts);
++    }
++    pthread_mutex_unlock(&g_late_mu);
++    return next;
++}
++
+ /* Uncapped push-buffer mode: the title's own D3D flips in its vblank
+  * handler (and with a presentation interval of n, every n vblanks), so
+  * while PGRAPH waits in FLIP_STALL (the buffer it would draw next is still
+@@ -872,6 +909,9 @@ static bool uncapped(void)
+  * there. Returns when the vblank is due: next, or earlier. */
+ static uint64_t wait_vblank(uint64_t next, uint64_t last)
+ {
++    if (g_pbmode && hle_pb_late_vblank() && !uncapped()) {
++        return wait_vblank_late(next, last);
++    }
+     if (g_pbmode && uncapped()) {
+         nc_online_modified(NC_ONLINE_UNCAPPED, "an uncapped frame rate");
+         for (uint64_t t = now_ns(); t < next; t = now_ns()) {
+@@ -958,6 +998,11 @@ void nc_dev_nv2a_init(uint32_t ram)
+         const NcMmioDirect pgraph = {NV2A_BASE + page, g_regs + page, 0};
+         nc_mmio_direct(&pgraph);
+     }
++    pthread_condattr_t ca;
++    pthread_condattr_init(&ca);
++    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
++    pthread_cond_init(&g_late_cv, &ca);
++    pthread_condattr_destroy(&ca);
+     g_vbt.quit = 0;
+     g_vbt.started = pthread_create(&g_vbt.th, NULL, vblank_thread, NULL) == 0;
+ }

@@ -1,0 +1,867 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Fuse x87 compares with the jump that follows them
+
+Turn FCOM, FNSTSW AX, TEST AH, imm and the jump behind them into one compare
+and one conditional branch, if nothing else looks at AX or the flags.
+
+Test for interrupts only where the guest jumps back or to an unknown address
+instead of at every block, and find the block a fault was in from the code
+instead of storing it at every entry.
+
+---
+ FEXCore/Source/Interface/Context/Context.h         |    2 
+ FEXCore/Source/Interface/Core/CPUBackend.cpp       |   32 ++++
+ FEXCore/Source/Interface/Core/CPUBackend.h         |    8 +
+ FEXCore/Source/Interface/Core/Core.cpp             |   28 +++-
+ FEXCore/Source/Interface/Core/Frontend.cpp         |    9 +
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp          |    8 +
+ FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp    |   15 ++
+ FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp |   25 +++
+ FEXCore/Source/Interface/Core/OpcodeDispatcher.h   |   23 +++
+ .../Source/Interface/Core/OpcodeDispatcher/X87.cpp |    4 +
+ .../Interface/Core/OpcodeDispatcher/X87F64.cpp     |  158 ++++++++++++++++++++
+ FEXCore/Source/Interface/IR/IR.h                   |    4 +
+ FEXCore/Source/Interface/IR/IR.json                |   11 +
+ .../Passes/RedundantFlagCalculationElimination.cpp |  119 +++++++++++++++
+ .../IR/Passes/x87StackOptimizationPass.cpp         |   18 ++
+ FEXCore/Source/Utils/ArchHelpers/Arm64.cpp         |    9 +
+ 16 files changed, 453 insertions(+), 20 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 5bc9756..98be1f8 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -150,6 +150,8 @@ public:
+   bool IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size) override;
+   bool IsCurrentBlockSingleInst(FEXCore::Core::InternalThreadState* Thread) override;
+   uint64_t GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thread) override;
++  // haku: the translated block HostPC is in, or null
++  const CPU::CPUBackend::JITCodeHeader* FindBlockHeader(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC);
+ 
+   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
+   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) override;
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.cpp b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+index ac39051..dec1fe5 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.cpp
++++ b/FEXCore/Source/Interface/Core/CPUBackend.cpp
+@@ -356,5 +356,37 @@ namespace CPU {
+     return false;
+   }
+ 
++  const CPUBackend::JITCodeHeader* CPUBackend::FindBlockHeader(uintptr_t Address) const {
++    const auto Find = [](const CodeBuffer& Buffer, uintptr_t Address) -> const JITCodeHeader* {
++      const auto Base = reinterpret_cast<uintptr_t>(Buffer.GetBufferBase());
++      if (Address < Base || Address >= Base + Buffer.UsableSize()) {
++        return nullptr;
++      }
++      // Blocks are 16-byte aligned, one behind the other.
++      for (uintptr_t At = Address & ~uintptr_t {15}; At >= Base; At -= 16) {
++        const auto* Header = reinterpret_cast<const JITCodeHeader*>(At);
++        if (Header->Magic != JITCodeHeader::MAGIC || (Header->OffsetToBlockTail % alignof(JITCodeTail)) != (-At % alignof(JITCodeTail)) ||
++            At + Header->OffsetToBlockTail + sizeof(JITCodeTail) > Base + Buffer.UsableSize()) {
++          continue;
++        }
++        const auto* Tail = reinterpret_cast<const JITCodeTail*>(At + Header->OffsetToBlockTail);
++        if (Tail->OffsetToRIPEntries == sizeof(JITCodeTail) && Header->OffsetToBlockTail < Tail->Size) {
++          return Address < At + Tail->Size ? Header : nullptr;
++        }
++      }
++      return nullptr;
++    };
++
++    if (const auto* Header = Find(*CurrentCodeBuffer, Address)) {
++      return Header;
++    }
++    for (const auto& Buffer : SignalHandlerCodeBuffers) {
++      if (const auto* Header = Find(*Buffer, Address)) {
++        return Header;
++      }
++    }
++    return nullptr;
++  }
++
+ } // namespace CPU
+ } // namespace FEXCore
+diff --git a/FEXCore/Source/Interface/Core/CPUBackend.h b/FEXCore/Source/Interface/Core/CPUBackend.h
+index 1d19bc1..a018c64 100644
+--- a/FEXCore/Source/Interface/Core/CPUBackend.h
++++ b/FEXCore/Source/Interface/Core/CPUBackend.h
+@@ -67,6 +67,9 @@ namespace CPU {
+       // Offset from the start of this header to where the tail lives.
+       // Only 32-bit since the tail block won't ever be more than 4GB away.
+       uint32_t OffsetToBlockTail;
++      // haku: marks a block's start for FindBlockHeader.
++      uint32_t Magic;
++      static constexpr uint32_t MAGIC = 0xB10C'F3E5;
+     };
+ 
+     // Header that can live at the end of the JIT block.
+@@ -133,6 +136,11 @@ namespace CPU {
+ 
+     bool IsAddressInCodeBuffer(uintptr_t Address) const;
+ 
++    // haku: the block Address is in, found from the code itself (async-signal-safe); null if in none.
++    // In system mode blocks don't store their header in the frame (EmitEntryPoint): every entry paid for
++    // what only a fault asks.
++    const JITCodeHeader* FindBlockHeader(uintptr_t Address) const;
++
+     // Updates the CodeBuffer if needed and returns a reference to the old one.
+     // The returned reference should be kept alive carefully to avoid early deletion of resources.
+     [[nodiscard]]
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 9d3bb9a..60e676a 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -132,6 +132,13 @@ static GetFrameBlockInfoResult GetFrameBlockInfo(FEXCore::Core::CpuStateFrame* F
+   return {InlineHeader, nullptr};
+ }
+ 
++const CPU::CPUBackend::JITCodeHeader* ContextImpl::FindBlockHeader(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
++  if (SystemOps) {
++    return Thread->CPUBackend->FindBlockHeader(HostPC);
++  }
++  return reinterpret_cast<const CPU::CPUBackend::JITCodeHeader*>(Thread->CurrentFrame->State.InlineJITBlockHeader);
++}
++
+ bool ContextImpl::IsAddressInCurrentBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t Address, uint64_t Size) {
+   auto [_, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
+   return InlineTail && (Address + Size > InlineTail->RIP && Address < InlineTail->RIP + InlineTail->GuestSize);
+@@ -149,17 +156,19 @@ uint64_t ContextImpl::GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thr
+ 
+ uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+   const auto Frame = Thread->CurrentFrame;
+-  const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
+-  auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
++  const auto* InlineHeader = FindBlockHeader(Thread, HostPC);
+ 
+   if (InlineHeader) {
++    const uint64_t BlockBegin = reinterpret_cast<uint64_t>(InlineHeader);
++    const auto* InlineTail = reinterpret_cast<const CPU::CPUBackend::JITCodeTail*>(BlockBegin + InlineHeader->OffsetToBlockTail);
++
+     // Check if the host PC is currently within a code block.
+     // If it is then RIP can be reconstructed from the beginning of the code block.
+     // This is currently as close as FEX can get RIP reconstructions.
+     if (HostPC >= reinterpret_cast<uint64_t>(BlockBegin) && HostPC < reinterpret_cast<uint64_t>(BlockBegin + InlineTail->Size)) {
+ 
+       auto RIPEntry =
+-        reinterpret_cast<const uint8_t*>(Frame->State.InlineJITBlockHeader + InlineHeader->OffsetToBlockTail + InlineTail->OffsetToRIPEntries);
++        reinterpret_cast<const uint8_t*>(BlockBegin + InlineHeader->OffsetToBlockTail + InlineTail->OffsetToRIPEntries);
+ 
+       // Reconstruct RIP from JIT entries for this block.
+       uint64_t StartingHostPC = BlockBegin;
+@@ -605,11 +614,12 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+ 
+       const uint64_t InstsInBlock = Block.NumInstructions;
+ 
+-      // haku: in system mode every guest block that can be entered from outside
+-      // or that a branch goes back to, so that loops are covered, starts by
++      // haku: in system mode every guest block that a branch goes back to starts by
+       // testing InterruptPending. When set, the block leaves through the syscall path as SystemOpKind::Interrupt with
+-      // RIP at its first instruction, before anything in it has run.
+-      if (SystemOps && InstsInBlock && (Block.IsEntryPoint || Block.IsLoopTarget)) {
++      // RIP at its first instruction, before anything in it has run. Exits test it where they jump back or
++      // to an unknown address (InterruptCheckForJump, JUMPAbsoluteOp): no guest runs on for long without
++      // doing one of these. Calls and returns are the most frequent entries, and need no test.
++      if (SystemOps && InstsInBlock && Block.IsLoopTarget) {
+         Thread->OpDispatcher->InterruptCheck(Block.Entry, GuestRIP);
+       }
+       if (InstsInBlock == 0) {
+@@ -625,7 +635,9 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+ 
+         TableInfo = Block.DecodedInstructions[i].TableInfo;
+         DecodedInfo = &Block.DecodedInstructions[i];
+-        Thread->OpDispatcher->InstsAfter = InstsInBlock - 1 - i; // haku
++        // haku (none with SMC_FULL: its checks split the block between instructions)
++        Thread->OpDispatcher->InstsAfter =
++          Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection ? 0 : InstsInBlock - 1 - i;
+ 
+ #ifdef ZYDIS_DISASSEMBLER
+         if (FEXCore::Config::Get_X86DISASSEMBLE()) {
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 7c7abd3..dafb427 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1199,6 +1199,13 @@ void Decoder::BranchTargetInMultiblockRange() {
+     TargetRIP = InstEnd + DecodeInst->Src[0].Literal();
+     Conditional = false;
+     break;
++  case 0xE0 ... 0xE3: // LOOPcc, JrCXZ
++    // haku: no members of the multiblock by themselves, but they can go back to one
++    TargetRIP = InstEnd + DecodeInst->Src[0].Literal();
++    if (TargetRIP < InstEnd) {
++      LoopTargets.insert(TargetRIP);
++    }
++    return;
+   case 0xC2: // RET imm
+   case 0xC3: // RET
+   default: return; break;
+@@ -1778,7 +1785,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+ 
+   for (auto& Block : BlockInfo.Blocks) {
+     Block.IsEntryPoint = BlockInfo.EntryPoints.contains(Block.Entry);
+-    Block.IsLoopTarget = LoopTargets.contains(Block.Entry);
++    Block.IsLoopTarget = !CTX->Config.Multiblock || LoopTargets.contains(Block.Entry);
+   }
+ 
+   // now that multiblock has settled down, remove any branch masks we put down that didn't end the block
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 5175087..fb2c816 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -805,8 +805,11 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
+ void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF) {
+   // Get the address of the JITCodeHeader and store in to the core state.
+   // Two instruction cost, each 1 cycle.
+-  adr_OrRestart(TMP1, &HeaderLabel);
+-  str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, InlineJITBlockHeader));
++  // haku: not in system mode (FindBlockHeader)
++  if (!CTX->SystemOps) {
++    adr_OrRestart(TMP1, &HeaderLabel);
++    str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, InlineJITBlockHeader));
++  }
+ 
+   if (CheckTF) {
+     EmitTFCheck();
+@@ -1053,6 +1056,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   Align(alignof(JITCodeTail));
+   const auto JITBlockTailLocation = GetCursorAddress<uint8_t*>();
+   CodeHeader->OffsetToBlockTail = JITBlockTailLocation - CodeData.BlockBegin;
++  CodeHeader->Magic = JITCodeHeader::MAGIC;
+ 
+   JITCodeTail JITBlockTail {
+     .RIP = Entry,
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index 118a5b3..7a90531 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -198,6 +198,21 @@ DEF_OP(StoreRegister) {
+   }
+ }
+ 
++// haku: see X87FusedJump
++DEF_OP(StoreEdgeX87CC) {
++  const auto Op = IROp->C<IR::IROp_StoreEdgeX87CC>();
++  constexpr auto Flags = offsetof(FEXCore::Core::CPUState, flags);
++  static_assert(X86State::X87FLAG_C1_LOC == X86State::X87FLAG_C0_LOC + 1 && ((Flags + X86State::X87FLAG_C0_LOC) & 1) == 0);
++  strh(GetReg(Op->C0), STATE, Flags + X86State::X87FLAG_C0_LOC); // C1 is the upper byte: 0
++  strb(GetReg(Op->C2), STATE, Flags + X86State::X87FLAG_C2_LOC);
++  strb(GetReg(Op->C3), STATE, Flags + X86State::X87FLAG_C3_LOC);
++}
++
++DEF_OP(StoreEdgeAX) {
++  const auto Op = IROp->C<IR::IROp_StoreEdgeAX>();
++  bfxil(ARMEmitter::Size::i64Bit, StaticRegisters[X86State::REG_RAX], GetReg(Op->Value), 0, 16);
++}
++
+ DEF_OP(StorePF) {
+   const auto Op = IROp->C<IR::IROp_StorePF>();
+   const auto reg = StaticRegisters[StaticRegisters.size() - 2];
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 3839253..da35ae9 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -643,6 +643,11 @@ void OpDispatchBuilder::CMOVOp(OpcodeArgs) {
+ }
+ 
+ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
++  if (X87Fused.Jump == Op) {
++    X87FusedJump(Op);
++    return;
++  }
++
+   // Calculate flags early.
+   CalculateDeferredFlags();
+ 
+@@ -691,6 +696,7 @@ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
+       SetTrueJumpTarget(CondJump_, JumpTarget);
+       SetCurrentCodeBlock(JumpTarget);
+       StartNewBlock();
++      InterruptCheckForJump(Op->PC, Target);
+ 
+       // Store the new RIP
+       ExitRelocatedPC(Op, TargetOffset);
+@@ -742,6 +748,7 @@ void OpDispatchBuilder::CondJUMPRCXOp(OpcodeArgs) {
+       SetTrueJumpTarget(CondJump_, JumpTarget);
+       SetCurrentCodeBlock(JumpTarget);
+       StartNewBlock();
++      InterruptCheckForJump(Op->PC, Target);
+ 
+       // Store the new RIP
+       ExitRelocatedPC(Op, Op->Src[0].Literal());
+@@ -812,6 +819,7 @@ void OpDispatchBuilder::LoopOp(OpcodeArgs) {
+       SetTrueJumpTarget(CondJump_, JumpTarget);
+       SetCurrentCodeBlock(JumpTarget);
+       StartNewBlock();
++      InterruptCheckForJump(Op->PC, Target);
+ 
+       // Store the new RIP
+       ExitRelocatedPC(Op, Op->Src[0].Literal());
+@@ -873,9 +881,11 @@ void OpDispatchBuilder::JUMPOp(OpcodeArgs) {
+       SetJumpTarget(Jump_, JumpTarget);
+       SetCurrentCodeBlock(JumpTarget);
+       StartNewBlock();
++      InterruptCheckForJump(Op->PC, TargetRIP);
+       ExitRelocatedPC(Op, TargetOffset);
+     }
+   } else {
++    InterruptCheckForJump(Op->PC, TargetRIP);
+     ExitRelocatedPC(Op, TargetOffset);
+   }
+ }
+@@ -888,6 +898,9 @@ void OpDispatchBuilder::JUMPAbsoluteOp(OpcodeArgs) {
+   // This is just an unconditional jump
+   // This uses ModRM to determine its location
+   // No way to use this effectively in multiblock
++  if (CTX->SystemOps) {
++    InterruptCheck(Op->PC, Entry); // haku: it may go back (InterruptCheckForJump); before anything of it is done
++  }
+   auto RIPOffset = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
+ 
+   // Store the new RIP
+@@ -970,6 +983,10 @@ void OpDispatchBuilder::RETFARIndirectOp(OpcodeArgs) {
+ }
+ 
+ void OpDispatchBuilder::TESTOp(OpcodeArgs, uint32_t SrcIndex, bool DestRAX) {
++  if (X87Fused.Test == Op) {
++    return; // haku: X87FusedEdge does it, where its flags are read
++  }
++
+   // TEST is an instruction that does an AND between the sources
+   // Result isn't stored in result, only writes to flags
+   Ref Src = LoadSourceGPR(Op, Op->Src[SrcIndex], Op->Flags, {.AllowUpperGarbage = true});
+@@ -5378,6 +5395,14 @@ static void SystemExitIf(OpDispatchBuilder* OD, Ref Cond, uint64_t Address, uint
+   OD->_StoreContextGPR(IR::OpSize::i64Bit, OD->Constant(static_cast<uint64_t>(Kind)),
+                        offsetof(FEXCore::Core::CpuStateFrame, SystemOpInfo));
+   OD->FlushRegisterCache();
++  if (Kind == FEXCore::Core::SystemOpKind::Interrupt) {
++    // haku: the guest goes on at this block's first instruction, whatever happens in between: only
++    // the flags the block itself reads (BodyBlock) have to be right.
++    constexpr uint64_t Flags = (1ULL << X86State::RFLAG_CF_RAW_LOC) | (1ULL << X86State::RFLAG_PF_RAW_LOC) |
++                               (1ULL << X86State::RFLAG_AF_RAW_LOC) | (1ULL << X86State::RFLAG_ZF_RAW_LOC) |
++                               (1ULL << X86State::RFLAG_SF_RAW_LOC) | (1ULL << X86State::RFLAG_OF_RAW_LOC);
++    OD->_InvalidateFlags(Flags | IR::InvalidateEdgeX87CC | IR::InvalidateEdgeAX);
++  }
+   OD->_Syscall();
+ 
+   auto BodyBlock = OD->CreateNewCodeBlockAfter(CurrentBlock);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 00aa7de..842642e 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -163,6 +163,7 @@ public:
+     MMXState = MMXState_X87;
+     C1Clear = false;
+     X87CC = {};
++    X87Fused = {};
+     PFBits = 0xFF;
+ 
+     // New block needs to reset segment telemetry.
+@@ -929,6 +930,14 @@ public:
+   // InterruptPending is set. HookCheck precedes a hooked instruction: leave as
+   // SystemOpKind::Hook unless HookBypass names it (then clear HookBypass and run it).
+   void InterruptCheck(uint64_t BlockEntry, uint64_t GuestRIP);
++
++  // haku: before an exit to Target from the instruction at From, everything else of it done: tests
++  // InterruptPending if this goes back. A loop has such a jump, or one of a multiblock's loop targets.
++  void InterruptCheckForJump(uint64_t From, uint64_t Target) {
++    if (CTX->SystemOps && Target <= From) {
++      InterruptCheck(Target, Entry);
++    }
++  }
+   void HookCheck(uint64_t InstAddress, uint64_t GuestRIP);
+ 
+   ///< Helper for PSHUD and VPERMILPS(imm) since they are the same instruction
+@@ -1485,6 +1494,20 @@ private:
+     Ref C0, C2, C3;
+   } X87CC {};
+ 
++  // haku: a compare whose result only the jump at this block's end looks at (FindX87Fused): the
++  // FNSTSW AX, TEST AH, imm and Jcc behind it.
++  struct {
++    const X86Tables::DecodedInst* FSW;
++    const X86Tables::DecodedInst* Test;
++    const X86Tables::DecodedInst* Jump;
++    uint8_t Mask;
++    uint8_t Pops; // FSTPs behind the FNSTSW: it saw TOP before them
++    CondClass Cond;
++  } X87Fused {};
++  bool FindX87Fused(OpcodeArgs);
++  void X87FusedJump(OpcodeArgs);
++  void X87FusedEdge(Ref Edge, uint8_t Mask, uint8_t Pops, uint64_t Target, OpcodeArgs, int64_t Offset);
++
+   // FEX convention for CF at the end of blocks: INVERTED.
+   const bool CFInvertedABI {true};
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
+index 9228efc..1998c56 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
+@@ -858,6 +858,10 @@ void OpDispatchBuilder::X87KeepExceptions() {
+ // There's no load Status Word instruction but you can load it through frstor
+ // or fldenv.
+ void OpDispatchBuilder::X87FNSTSW(OpcodeArgs, bool DestRAX) {
++  if (X87Fused.FSW == Op) {
++    return; // haku: X87FusedEdge does it, where AX is read
++  }
++
+   // haku: a compiled comparison is FCOM, FNSTSW AX, TEST AH with FSTPs in between at most: it
+   // looks at the condition bits in AH and nothing at the exception flags in AL.
+   bool Compare = false;
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
+index 9577b75..017fd05 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87F64.cpp
+@@ -339,7 +339,161 @@ void OpDispatchBuilder::FSUBF64(OpcodeArgs, IR::OpSize Width, bool Integer, bool
+   StoreX87FIP(Op);
+ }
+ 
++// haku: compilers of the time turn a float comparison into FCOM, FNSTSW AX, TEST AH, imm and a jump on
++// the parity or zero flag, with FSTP st(i)s in between. That is one compare and one conditional branch
++// here. Notes the instructions if the ones behind Op are of this kind.
++bool OpDispatchBuilder::FindX87Fused(OpcodeArgs) {
++  X87Fused = {};
++  if (!ReducedPrecisionMode || CTX->HostFeatures.SupportsFlagM2) {
++    return false;
++  }
++
++  const X86Tables::DecodedInst *FSW {}, *Test {};
++  uint8_t Pops = 0;
++  for (size_t i = 1; i <= InstsAfter; ++i) {
++    const auto* Next = &Op[i];
++    if (CTX->HookQuery && CTX->HookQuery(CTX->HookQueryOpaque, Next->PC)) {
++      return false; // left in the middle: the guest's state has to be complete
++    }
++
++    const auto* Code = CTX->GuestToHost<const uint8_t>(Next->PC);
++    if (Next->InstSize == 2 && Code[0] == 0xDD && Code[1] >= 0xD8 && Code[1] <= 0xDF) {
++      Pops += FSW ? 1 : 0;
++      continue; // FSTP st(i): no flags, no memory
++    }
++    if (!FSW) {
++      if (Next->InstSize != 2 || Code[0] != 0xDF || Code[1] != 0xE0) {
++        return false;
++      }
++      FSW = Next;
++      continue;
++    }
++    if (!Test) {
++      if (Next->InstSize != 3 || Code[0] != 0xF6 || Code[1] != 0xC4) {
++        return false;
++      }
++      Test = Next;
++      continue;
++    }
++
++    uint8_t JCC;
++    if (Next->InstSize == 2 && (Code[0] & 0xF0) == 0x70) {
++      JCC = Code[0] & 0xF;
++    } else if (Next->InstSize == 6 && Code[0] == 0x0F && (Code[1] & 0xF0) == 0x80) {
++      JCC = Code[1] & 0xF;
++    } else {
++      return false;
++    }
++    if (i != InstsAfter) {
++      return false;
++    }
++
++    // The outcomes the jump is taken for: C0, C2 and C3 in AH for less, equal, greater and unordered
++    const uint8_t Mask = CTX->GuestToHost<const uint8_t>(Test->PC)[2];
++    if (Mask & ~0x45) {
++      return false;
++    }
++    constexpr std::array<uint8_t, 4> AH {0x01, 0x40, 0x00, 0x45};
++    unsigned Taken = 0;
++    for (size_t Outcome = 0; Outcome < AH.size(); ++Outcome) {
++      const uint8_t Bits = AH[Outcome] & Mask;
++      bool Jumps;
++      switch (JCC) {
++      case 0x4: Jumps = Bits == 0; break;                        // JE
++      case 0x5: Jumps = Bits != 0; break;                        // JNE
++      case 0xA: Jumps = (std::popcount(Bits) & 1) == 0; break;   // JP
++      case 0xB: Jumps = (std::popcount(Bits) & 1) != 0; break;   // JNP
++      default: return false;
++      }
++      Taken |= Jumps ? 1U << Outcome : 0;
++    }
++
++    enum : unsigned { L = 1, E = 2, G = 4, U = 8 };
++    CondClass Cond;
++    switch (Taken) {
++    case E: Cond = CondClass::EQ; break;
++    case L | G | U: Cond = CondClass::NEQ; break;
++    case L: Cond = CondClass::MI; break;
++    case E | G | U: Cond = CondClass::PL; break;
++    case L | U: Cond = CondClass::SLT; break;
++    case E | G: Cond = CondClass::SGE; break;
++    case G: Cond = CondClass::SGT; break;
++    case L | E | U: Cond = CondClass::SLE; break;
++    case G | U: Cond = CondClass::UGT; break;
++    case L | E: Cond = CondClass::ULE; break;
++    case U: Cond = CondClass::VS; break;
++    case L | E | G: Cond = CondClass::VC; break;
++    default: return false; // two conditions, or none
++    }
++    X87Fused = {FSW, Test, Next, Mask, Pops, Cond};
++    // The compare replaces EFLAGS, all dead behind the TEST: no carry to turn over at the block's end.
++    HandleNZCVWrite();
++    CFInverted = CFInvertedABI;
++    return true;
++  }
++  return false;
++}
++
++// The jump of a fused compare, on the host's flags as FCMP left them. What the instructions left out
++// write besides (C0 to C3, AX, EFLAGS) is written on the way to each target; the pass that removes
++// dead flags empties these ways where the target reads none of it.
++void OpDispatchBuilder::X87FusedJump(OpcodeArgs) {
++  BlockSetRIP = true;
++
++  const int64_t Offset = static_cast<int32_t>(Op->Src[0].Literal());
++  const uint64_t Next = Op->PC + Op->InstSize;
++  const auto Fused = X87Fused;
++
++  auto Jump = CondJumpNZCV(Fused.Cond);
++  auto TrueEdge = CreateNewCodeBlockAtEnd();
++  auto FalseEdge = CreateNewCodeBlockAtEnd();
++  SetTrueJumpTarget(Jump, TrueEdge);
++  SetFalseJumpTarget(Jump, FalseEdge);
++
++  X87FusedEdge(TrueEdge, Fused.Mask, Fused.Pops, (Next + Offset) & 0xFFFFFFFFU, Op, Offset);
++  X87FusedEdge(FalseEdge, Fused.Mask, Fused.Pops, Next & 0xFFFFFFFFU, Op, 0);
++}
++
++void OpDispatchBuilder::X87FusedEdge(Ref Edge, uint8_t Mask, uint8_t Pops, uint64_t Target, OpcodeArgs, int64_t Offset) {
++  SetCurrentCodeBlock(Edge);
++  StartNewBlock();
++
++  // As ConvertNZCVToX87
++  Ref C2 = _NZCVSelect01(CondClass::VS);
++  Ref C0 = _NZCVSelect01(CondClass::SLT);
++  Ref C3 = _Or(OpSize::i32Bit, _NZCVSelect01(CondClass::EQ), C2);
++  _StoreEdgeX87CC(C0, C2, C3);
++
++  Ref AH = _Orlshl(OpSize::i64Bit, _Orlshl(OpSize::i64Bit, C0, C2, 2), C3, 6);
++  Ref Top = GetX87Top();
++  if (Pops) {
++    Top = _And(OpSize::i32Bit, _Sub(OpSize::i32Bit, Top, Constant(Pops)), Constant(7));
++  }
++  _StoreEdgeAX(_Orlshl(OpSize::i64Bit, _Lshl(OpSize::i64Bit, AH, Constant(8)), Top, 11));
++
++  // TEST AH, Mask
++  Ref Res = _And(OpSize::i32Bit, AH, Constant(Mask));
++  CalculatePF(Res);
++  PFBits = Mask;
++  SetNZ_ZeroCV(OpSize::i32Bit, Res);
++  InvalidateAF();
++  CalculateDeferredFlags();
++
++  if (auto It = JumpTargets.find(Target); It != JumpTargets.end()) {
++    Jump(It->second.BlockEntry);
++  } else {
++    InterruptCheckForJump(Op->PC, Target);
++    ExitRelocatedPC(Op, Offset);
++  }
++}
++
+ void OpDispatchBuilder::FTSTF64(OpcodeArgs) {
++  if (FindX87Fused(Op)) {
++    _F80StackTest(0);
++    StoreX87FIP(Op);
++    return;
++  }
++
+   // We are going to clobber NZCV, make sure it's in a GPR first.
+   SaveNZCV();
+ 
+@@ -378,7 +532,9 @@ void OpDispatchBuilder::FCOMIF64(OpcodeArgs, IR::OpSize Width, bool Integer, OpD
+   // haku: FCOM, FCOMI and FICOM are signaling compares (a quiet NaN is an invalid operation);
+   // the FUCOM family isn't.
+   const bool Signaling = std::string_view(Op->TableInfo->Name).substr(0, 2) != "FU";
+-  if (WhichFlags == FCOMIFlags::FLAGS_X87) {
++  if (WhichFlags == FCOMIFlags::FLAGS_X87 && FindX87Fused(Op)) {
++    _F80CmpValue(b, Signaling);
++  } else if (WhichFlags == FCOMIFlags::FLAGS_X87) {
+     // We are going to clobber NZCV, make sure it's in a GPR first.
+     SaveNZCV();
+ 
+diff --git a/FEXCore/Source/Interface/IR/IR.h b/FEXCore/Source/Interface/IR/IR.h
+index 5d41dbf..e894025 100644
+--- a/FEXCore/Source/Interface/IR/IR.h
++++ b/FEXCore/Source/Interface/IR/IR.h
+@@ -675,6 +675,10 @@ inline NodeID NodeWrapperBase<Type>::ID() const {
+ [[nodiscard]]
+ bool IsBlockExit(FEXCore::IR::IROps Op);
+ 
++// haku: InvalidateFlags' bits beside the EFLAGS ones: what StoreEdgeX87CC and StoreEdgeAX write
++constexpr uint64_t InvalidateEdgeX87CC = 1ULL << 62;
++constexpr uint64_t InvalidateEdgeAX = 1ULL << 63;
++
+ void Dump(fextl::ostringstream* out, const IRListView* IR);
+ 
+ constexpr auto format_as(FEXCore::IR::NodeID ID) {
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index b8ddec3..ba4290a 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -390,6 +390,17 @@
+         "DestSize": "Size"
+       },
+ 
++      "StoreEdgeX87CC GPR:$C0, GPR:$C2, GPR:$C3": {
++        "HasSideEffects": true,
++        "Desc": ["haku: stores the x87's condition bits (0 or 1 each, C1 cleared) on the way out of a",
++                 "fused compare and jump (X87FusedJump). Dropped where nothing reads them any more"]
++      },
++
++      "StoreEdgeAX GPR:$Value": {
++        "HasSideEffects": true,
++        "Desc": ["haku: the status word FNSTSW put into AX, on the way out of a fused compare and jump"]
++      },
++
+       "StorePF GPR:$Value, OpSize:#Size": {
+         "HasSideEffects": true,
+         "Desc": ["Stores raw PF"],
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+index 852b6ec..2444f56 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -9,6 +9,7 @@ $end_info$
+ #include "Interface/IR/IREmitter.h"
+ #include "Interface/IR/Passes.h"
+ #include "Interface/IR/PassManager.h"
++#include "Interface/IR/RegisterAllocationData.h"
+ 
+ #include <FEXCore/Core/X86Enums.h>
+ #include <FEXCore/IR/IR.h>
+@@ -26,9 +27,14 @@ $end_info$
+ #define FLAG_P (1U << 4)
+ #define FLAG_A (1U << 5)
+ 
++// haku: not EFLAGS, but dead or alive the same way: what StoreEdgeX87CC and StoreEdgeAX write. No
++// function gets or returns a comparison's leftovers in these: dead at calls and returns.
++#define FLAG_ECC (1U << 6)
++#define FLAG_EAX (1U << 7)
++
+ #define FLAG_ZCV (FLAG_Z | FLAG_C | FLAG_V)
+ #define FLAG_NZCV (FLAG_N | FLAG_ZCV)
+-#define FLAG_ALL (FLAG_NZCV | FLAG_A | FLAG_P)
++#define FLAG_ALL (FLAG_NZCV | FLAG_A | FLAG_P | FLAG_ECC | FLAG_EAX)
+ 
+ namespace FEXCore::IR {
+ 
+@@ -153,7 +159,12 @@ public:
+   void Run(IREmitter* IREmit) override;
+ 
+ private:
+-  FlagInfo Classify(IROp_Header* Node);
++  FlagInfo Classify(IRListView& CurrentIR, Ref CodeNode, IROp_Header* Node);
++  FlagInfo ClassifyRAX(IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp);
++  void SkipEmptyBlocks(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
++
++  // haku: the load of RAX whose only use is the insert of a new AL or AX into it
++  Ref RAXPassedOn {};
+   unsigned FlagsForCondClassType(CondClass Cond);
+   bool EliminateDeadCode(IREmitter* IREmit, Ref CodeNode, IROp_Header* IROp);
+   void FoldBranch(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
+@@ -322,6 +333,14 @@ static constexpr FlagInfo ClassifyConst(IROps Op) {
+   case OP_STOREPF: return FlagInfo::Pack({.Write = FLAG_P, .CanEliminate = true});
+   case OP_STOREAF: return FlagInfo::Pack({.Write = FLAG_A, .CanEliminate = true});
+ 
++  case OP_STOREEDGEX87CC: return FlagInfo::Pack({.Write = FLAG_ECC, .CanEliminate = true});
++  case OP_STOREEDGEAX: return FlagInfo::Pack({.Write = FLAG_EAX, .CanEliminate = true});
++  case OP_LOADCONTEXTPAIR: return FlagInfo::Pack({.Read = FLAG_ECC});
++
++  case OP_LOADCONTEXT:
++  case OP_STORECONTEXT:
++  case OP_LOADREGISTER:
++  case OP_STOREREGISTER:
+   case OP_NZCVSELECT:
+   case OP_NZCVSELECTV:
+   case OP_NZCVSELECTINCREMENT:
+@@ -345,13 +364,71 @@ constexpr auto FlagInfos = [] {
+   return ret;
+ }();
+ 
+-FlagInfo DeadFlagCalculationEliminination::Classify(IROp_Header* IROp) {
++// haku: a compare's status word in AX (StoreEdgeAX) is dead once AX or EAX is written. A write of AL
++// alone neither ends nor reads it.
++FlagInfo DeadFlagCalculationEliminination::ClassifyRAX(IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp) {
++  if (IROp->Op == OP_LOADREGISTER) {
++    const auto Op = IROp->C<IR::IROp_LoadRegister>();
++    const bool Reads = Op->Class == RegClass::GPR && Op->Reg == X86State::REG_RAX && CodeNode != RAXPassedOn;
++    return FlagInfo::Pack({.Read = Reads ? FLAG_EAX : 0U});
++  }
++
++  if (CodeNode->Reg != PhysicalRegister(RegClass::GPRFixed, X86State::REG_RAX).Raw) {
++    return FlagInfo::Pack({});
++  }
++
++  const auto Value = CurrentIR.GetNode(IROp->Args[0]);
++  const auto ValueOp = CurrentIR.GetOp<IR::IROp_Header>(IROp->Args[0]);
++  bool ALOnly = false, Insert = false;
++  if (ValueOp->Op == OP_BFI) {
++    const auto Bfi = ValueOp->C<IR::IROp_Bfi>();
++    ALOnly = Bfi->lsb == 0 && Bfi->Width == 8;
++    Insert = ALOnly || (Bfi->lsb == 0 && Bfi->Width == 16);
++  } else if (ValueOp->Op == OP_AND || ValueOp->Op == OP_OR) {
++    // The same with a constant (ARef::BfiInto)
++    const auto Mask = CurrentIR.GetOp<IR::IROp_Header>(ValueOp->Args[1]);
++    ALOnly = Insert = Mask->Op == OP_INLINECONSTANT &&
++                      Mask->C<IR::IROp_InlineConstant>()->Constant == (ValueOp->Op == OP_AND ? ~0xFFULL : 0xFFULL);
++  }
++
++  if (Insert) {
++    const auto Old = CurrentIR.GetNode(ValueOp->Args[0]);
++    const auto OldOp = CurrentIR.GetOp<IR::IROp_Header>(ValueOp->Args[0]);
++    if (OldOp->Op == OP_LOADREGISTER && OldOp->C<IR::IROp_LoadRegister>()->Class == RegClass::GPR &&
++        OldOp->C<IR::IROp_LoadRegister>()->Reg == X86State::REG_RAX && Old->GetUses() == 1 && Value->GetUses() == 1) {
++      RAXPassedOn = Old;
++      return FlagInfo::Pack({.Write = ALOnly ? 0U : FLAG_EAX});
++    }
++  }
++  return FlagInfo::Pack({.Write = FLAG_EAX});
++}
++
++FlagInfo DeadFlagCalculationEliminination::Classify(IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp) {
+   FlagInfo Info = FlagInfos[IROp->Op];
+   if (!Info.Special()) {
+     return Info;
+   }
+ 
++  // haku: C0 to C3 in the context. A compare writes them all, C3 last.
++  constexpr uint32_t CCFirst = offsetof(FEXCore::Core::CPUState, flags) + X86State::X87FLAG_C0_LOC;
++  constexpr uint32_t CCLast = offsetof(FEXCore::Core::CPUState, flags) + X86State::X87FLAG_C3_LOC;
++
+   switch (IROp->Op) {
++  case OP_LOADREGISTER:
++  case OP_STOREREGISTER: return ClassifyRAX(CurrentIR, CodeNode, IROp);
++
++  case OP_LOADCONTEXT: {
++    const auto Offset = IROp->C<IR::IROp_LoadContext>()->Offset;
++    const bool Top = Offset == offsetof(FEXCore::Core::CPUState, flags) + X86State::X87FLAG_TOP_LOC && IROp->Size == OpSize::i8Bit;
++    const bool Reads = Offset <= CCLast && Offset + IR::OpSizeToSize(IROp->Size) > CCFirst && !Top;
++    return FlagInfo::Pack({.Read = Reads ? FLAG_ECC : 0U});
++  }
++
++  case OP_STORECONTEXT: {
++    const auto Offset = IROp->C<IR::IROp_StoreContext>()->Offset;
++    return FlagInfo::Pack({.Write = Offset == CCLast ? FLAG_ECC : 0U});
++  }
++
+   case OP_NZCVSELECT:
+   case OP_NZCVSELECTINCREMENT: {
+     auto Op = IROp->C<IR::IROp_NZCVSelect>();
+@@ -430,6 +507,14 @@ FlagInfo DeadFlagCalculationEliminination::Classify(IROp_Header* IROp) {
+       Flags |= FLAG_A;
+     }
+ 
++    if (Op->Flags & IR::InvalidateEdgeX87CC) {
++      Flags |= FLAG_ECC;
++    }
++
++    if (Op->Flags & IR::InvalidateEdgeAX) {
++      Flags |= FLAG_EAX;
++    }
++
+     // The mental model of InvalidateFlags is writing undefined values to all
+     // of the selected flags, allowing the write-after-write optimizations to
+     // optimize invalidate-after-write for free.
+@@ -575,7 +660,7 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
+       // This order is important: instructions that read-modify-write flags
+       // (like adcs) first read flags, then write flags. Since we're iterating
+       // the block backwards, that means we handle the write first.
+-      struct FlagInfo Info = Classify(IROp);
++      struct FlagInfo Info = Classify(CurrentIR, CodeNode, IROp);
+ 
+       if (!Info.Trivial()) {
+         bool Eliminated = false;
+@@ -691,6 +776,31 @@ void DeadFlagCalculationEliminination::OptimizeParity(IREmitter* IREmit, IRListV
+   }
+ }
+ 
++// haku: a jump to a block that only jumps on goes where that one goes (X87FusedJump's ways to its
++// targets, once nothing is left to do on them).
++void DeadFlagCalculationEliminination::SkipEmptyBlocks(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode) {
++  const auto Follow = [&](OrderedNodeWrapper Target) -> Ref {
++    for (unsigned Hops = 0; Hops < 4; ++Hops) {
++      auto BlockIROp = CurrentIR.GetOp<IR::IROp_CodeBlock>(Target);
++      auto First = CurrentIR.at(BlockIROp->Begin);
++      ++First;
++      auto [Node, IROp] = First();
++      if (IROp->Op != OP_JUMP) {
++        break;
++      }
++      Target = IROp->Args[0];
++    }
++    return CurrentIR.GetNode(Target);
++  };
++
++  if (auto True = Follow(Op->TrueBlock); True != CurrentIR.GetNode(Op->TrueBlock)) {
++    IREmit->ReplaceNodeArgument(CodeNode, Op->TrueBlock_Index, True);
++  }
++  if (auto False = Follow(Op->FalseBlock); False != CurrentIR.GetNode(Op->FalseBlock)) {
++    IREmit->ReplaceNodeArgument(CodeNode, Op->FalseBlock_Index, False);
++  }
++}
++
+ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
+   FEXCORE_PROFILE_SCOPED("PassManager::DFE");
+ 
+@@ -751,6 +861,7 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
+       if ((FlagsOut & FLAG_NZCV) == 0 && Op->FromNZCV) {
+         FoldBranch(IREmit, CurrentIR, Op, ExitNode);
+       }
++      SkipEmptyBlocks(IREmit, CurrentIR, Op, ExitNode);
+     }
+   }
+ 
+diff --git a/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp b/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
+index 22a27e6..85f2fa2 100644
+--- a/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
+@@ -1413,8 +1413,24 @@ void X87StackOptimization::Run(IREmitter* Emit) {
+ 
+         Ref CmpNode {};
+         if (ReducedPrecisionMode) {
++          // haku: two floats, both widened to doubles only for this: compared as they are.
++          const auto Single = [&](Ref Node) -> Ref {
++            const auto* Header = CurrentIR.GetOp<IROp_Header>(Node);
++            if (Header->Op != OP_FLOAT_FTOF || Header->Size != OpSize::i64Bit ||
++                Header->C<IROp_Float_FToF>()->SrcElementSize != OpSize::i32Bit) {
++              return nullptr;
++            }
++            return CurrentIR.GetNode(Header->Args[0]);
++          };
++          Ref Left = Single(StackNode), Right = Single(Value);
++          const bool Singles = Left && Right;
++          const auto Size = Singles ? OpSize::i32Bit : OpSize::i64Bit;
++          if (!Singles) {
++            Left = StackNode;
++            Right = Value;
++          }
+           // haku: FCOM's invalid operation for a quiet NaN
+-          CmpNode = Op->Signaling ? IREmit->_FCmpE(OpSize::i64Bit, StackNode, Value) : IREmit->_FCmp(OpSize::i64Bit, StackNode, Value);
++          CmpNode = Op->Signaling ? IREmit->_FCmpE(Size, Left, Right) : IREmit->_FCmp(Size, Left, Right);
+         } else {
+           CmpNode = IREmit->_F80Cmp(StackNode, Value);
+         }
+diff --git a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+index 01e5bb2..b4afe5c 100644
+--- a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
++++ b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+@@ -2046,9 +2046,12 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+   }
+ 
+   const auto Frame = Thread->CurrentFrame;
+-  const uint64_t BlockBegin = Frame->State.InlineJITBlockHeader;
+-  auto InlineHeader = reinterpret_cast<const CPU::CPUBackend::JITCodeHeader*>(BlockBegin);
+-  auto InlineTail = reinterpret_cast<CPU::CPUBackend::JITCodeTail*>(Frame->State.InlineJITBlockHeader + InlineHeader->OffsetToBlockTail);
++  const auto* InlineHeader = static_cast<Context::ContextImpl*>(Thread->CTX)->FindBlockHeader(Thread, ProgramCounter);
++  if (!InlineHeader) {
++    LogMan::Msg::EFmt("Unhandled JIT SIGBUS outside of any block: PC: 0x{:x}", ProgramCounter);
++    return std::nullopt;
++  }
++  auto InlineTail = reinterpret_cast<CPU::CPUBackend::JITCodeTail*>(reinterpret_cast<uint64_t>(InlineHeader) + InlineHeader->OffsetToBlockTail);
+ 
+   // Check some instructions first that don't do any backpatching.
+   if ((Instr & ArchHelpers::Arm64::CASPAL_MASK) == ArchHelpers::Arm64::CASPAL_INST) { // CASPAL

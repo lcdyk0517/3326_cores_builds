@@ -1,0 +1,339 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Encode ETC2 blocks with NEON
+
+The result is bit for bit what the plain code gives. On a Cortex-A35 a colour
+block takes 1.4 us instead of 7.6 us and an alpha block 1.4 us instead of
+8.9 us. A new area's textures, converted from DXT all at once, stopped the
+picture for seconds.
+
+---
+ hw/xbox/hle/tex/etc2_enc.c |  287 +++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 282 insertions(+), 5 deletions(-)
+
+diff --git a/hw/xbox/hle/tex/etc2_enc.c b/hw/xbox/hle/tex/etc2_enc.c
+index 04166e9575..cd4608d924 100644
+--- a/hw/xbox/hle/tex/etc2_enc.c
++++ b/hw/xbox/hle/tex/etc2_enc.c
+@@ -22,22 +22,241 @@
+ 
+ #include <limits.h>
+ #include <string.h>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ 
+ static const int k_tab[8][2] = {
+     { 2, 8 }, { 5, 17 }, { 9, 29 }, { 13, 42 }, { 18, 60 }, { 24, 80 }, { 33, 106 }, { 47, 183 },
+ };
+ 
++static inline int clamp255(int v)
++{
++    return v < 0 ? 0 : v > 255 ? 255 : v;
++}
++
++#if defined(__aarch64__)
++
++/* The same search, to the bit, on a block's 16 texels at once: a flip's
++ * texels are put in the order of its halves, half 0 in lanes 0-7 and half 1
++ * in lanes 8-15. The four modifiers are symmetric, so a table's error needs
++ * only the difference's size: the nearer of a and b. */
++static const uint8_t k_order[16] = { 0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15 };
++/* [flip]: the lane of each texel in the block's bit order (x * 4 + y) */
++static const uint8_t k_lane[2][16] = {
++    { 0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15 },
++    { 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15 },
++};
++
++typedef struct Texels {
++    uint8x16_t c[3], opaque;        /* red, green, blue; 0xFF: counts */
++    int16x8_t sum[2];               /* a half's texels' three channels added up */
++    int mean[2][3];
++} Texels;
++
++typedef struct Fit {
++    uint32_t err;
++    bool diff, flip;
++    int c[2][3];                    /* the halves' quantized base colours (4 or 5 bits) */
++    unsigned table[2];
++    uint8x16_t sel;                 /* the texels' modifier indices, by lane */
++} Fit;
++
++static inline uint8x16_t halves(int a, int b)
++{
++    return vcombine_u8(vdup_n_u8((uint8_t)a), vdup_n_u8((uint8_t)b));
++}
++
++static inline void squares(uint32x4_t *acc, uint8x16_t e)
++{
++    *acc = vpadalq_u16(*acc, vmull_u8(vget_low_u8(e), vget_low_u8(e)));
++    *acc = vpadalq_u16(*acc, vmull_high_u8(e, e));
++}
++
++static inline void texels(const uint8x16x4_t *px, bool flip, bool punch, Texels *t)
++{
++    const uint8x16_t order = vld1q_u8(k_order);
++    for (unsigned c = 0; c < 3; c++) {
++        t->c[c] = flip ? px->val[2 - c] : vqtbl1q_u8(px->val[2 - c], order);
++    }
++    t->sum[0] = vreinterpretq_s16_u16(vaddw_u8(vaddl_u8(vget_low_u8(t->c[0]), vget_low_u8(t->c[1])),
++                                               vget_low_u8(t->c[2])));
++    t->sum[1] = vreinterpretq_s16_u16(vaddw_high_u8(vaddl_high_u8(t->c[0], t->c[1]), t->c[2]));
++    if (!punch) {
++        for (unsigned c = 0; c < 3; c++) {
++            t->mean[0][c] = (vaddlv_u8(vget_low_u8(t->c[c])) + 4) / 8;
++            t->mean[1][c] = (vaddlv_u8(vget_high_u8(t->c[c])) + 4) / 8;
++        }
++        return;
++    }
++    const uint8x16_t o = vcltzq_s8(vreinterpretq_s8_u8(px->val[3]));
++    t->opaque = flip ? o : vqtbl1q_u8(o, order);
++    const int n0 = -vaddv_s8(vget_low_s8(vreinterpretq_s8_u8(t->opaque)));
++    const int n1 = -vaddv_s8(vget_high_s8(vreinterpretq_s8_u8(t->opaque)));
++    for (unsigned c = 0; c < 3; c++) {
++        const uint8x16_t v = vandq_u8(t->c[c], t->opaque);
++        t->mean[0][c] = n0 ? (vaddlv_u8(vget_low_u8(v)) + n0 / 2) / n0 : 0;
++        t->mean[1][c] = n1 ? (vaddlv_u8(vget_high_u8(v)) + n1 / 2) / n1 : 0;
++    }
++}
++
++static inline int q4(int v)         /* 8-bit -> 4-bit, rounded */
++{
++    return (v * 15 + 127) / 255;
++}
++
++static inline int q5(int v)         /* 8-bit -> 5-bit, rounded */
++{
++    return (v * 31 + 127) / 255;
++}
++
++/* Both halves fitted in one colour mode; true when diff and the second
++ * half's delta had to be clamped */
++static inline bool fit(const Texels *t, bool diff, bool flip, bool punch, Fit *f)
++{
++    bool clamped = false;
++    int base[2][3];
++    f->diff = diff;
++    f->flip = flip;
++    for (unsigned c = 0; c < 3; c++) {
++        if (diff) {
++            const int c0 = q5(t->mean[0][c]), d = q5(t->mean[1][c]) - c0;
++            const int cd = d < -4 ? -4 : d > 3 ? 3 : d;
++            clamped |= cd != d;
++            f->c[0][c] = c0;
++            f->c[1][c] = c0 + cd;
++            base[0][c] = c0 << 3 | c0 >> 2;
++            base[1][c] = (c0 + cd) << 3 | (c0 + cd) >> 2;
++        } else {
++            f->c[0][c] = q4(t->mean[0][c]);
++            f->c[1][c] = q4(t->mean[1][c]);
++            base[0][c] = f->c[0][c] * 17;
++            base[1][c] = f->c[1][c] * 17;
++        }
++    }
++    /* the mean of a texel's three differences: its size (a third, rounded
++     * down: 21846 / 65536) and whether it is negative */
++    const int16x8_t s0 = vsubq_s16(t->sum[0], vdupq_n_s16((int16_t)(base[0][0] + base[0][1] + base[0][2])));
++    const int16x8_t s1 = vsubq_s16(t->sum[1], vdupq_n_s16((int16_t)(base[1][0] + base[1][1] + base[1][2])));
++    const uint8x16_t u = vcombine_u8(
++        vmovn_u16(vreinterpretq_u16_s16(vqdmulhq_n_s16(vabsq_s16(s0), 10923))),
++        vmovn_u16(vreinterpretq_u16_s16(vqdmulhq_n_s16(vabsq_s16(s1), 10923))));
++    const uint8x16_t neg = vandq_u8(vcombine_u8(vmovn_u16(vcltzq_s16(s0)), vmovn_u16(vcltzq_s16(s1))),
++                                    vtstq_u8(u, u));
++    uint32_t b0 = UINT32_MAX, b1 = UINT32_MAX;
++    unsigned t0 = 0, t1 = 0;
++    for (unsigned i = 0; i < 8; i++) {
++        uint8x16_t e = vabdq_u8(u, vdupq_n_u8((uint8_t)k_tab[i][1]));
++        e = vminq_u8(e, punch ? u : vabdq_u8(u, vdupq_n_u8((uint8_t)k_tab[i][0])));
++        if (punch) {
++            e = vandq_u8(e, t->opaque);
++        }
++        const uint32_t e0 = vaddlvq_u16(vmull_u8(vget_low_u8(e), vget_low_u8(e)));
++        const uint32_t e1 = vaddlvq_u16(vmull_high_u8(e, e));
++        t0 = e0 < b0 ? i : t0;
++        b0 = e0 < b0 ? e0 : b0;
++        t1 = e1 < b1 ? i : t1;
++        b1 = e1 < b1 ? e1 : b1;
++    }
++    f->table[0] = t0;
++    f->table[1] = t1;
++    const uint8x16_t a = punch ? vdupq_n_u8(0) : halves(k_tab[t0][0], k_tab[t1][0]);
++    const uint8x16_t b = halves(k_tab[t0][1], k_tab[t1][1]);
++    const uint8x16_t small = vcltq_u8(u, vrhaddq_u8(a, b)), m = vbslq_u8(small, a, b);
++    /* the error counted exactly, clamped */
++    uint32x4_t err = vdupq_n_u32(0);
++    for (unsigned c = 0; c < 3; c++) {
++        const uint8x16_t bc = halves(base[0][c], base[1][c]);
++        uint8x16_t e = vabdq_u8(vbslq_u8(neg, vqsubq_u8(bc, m), vqaddq_u8(bc, m)), t->c[c]);
++        if (punch) {
++            e = vandq_u8(e, t->opaque);
++        }
++        squares(&err, e);
++    }
++    f->err = vaddvq_u32(err);
++    const uint8x16_t two = vandq_u8(neg, vdupq_n_u8(2));
++    f->sel = vorrq_u8(two, vbicq_u8(vdupq_n_u8(1), small));
++    if (punch) {                    /* the small modifiers are one, 0: index 0 */
++        f->sel = vbslq_u8(t->opaque, vbicq_u8(f->sel, small), vdupq_n_u8(2));
++    }
++    return clamped;
++}
++
++/* bit 33: diff (RGB) or opaque (RGB A1) */
++static inline void pack(const Fit *f, bool bit33, uint8_t out[8])
++{
++    uint64_t w = 0;
++    for (unsigned c = 0; c < 3; c++) {
++        const uint64_t v = f->diff ? (uint64_t)(f->c[0][c] << 3 | ((f->c[1][c] - f->c[0][c]) & 7)) :
++                                     (uint64_t)(f->c[0][c] << 4 | f->c[1][c]);
++        w |= v << (56 - 8 * c);
++    }
++    w |= (uint64_t)f->table[0] << 37 | (uint64_t)f->table[1] << 34;
++    w |= (uint64_t)bit33 << 33 | (uint64_t)f->flip << 32;
++    /* texel i = x * 4 + y: its index's msb at bit 16 + i, lsb at bit i */
++    static const uint8_t k_bit[16] = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
++    const uint8x16_t sel = vqtbl1q_u8(f->sel, vld1q_u8(k_lane[f->flip])), bit = vld1q_u8(k_bit);
++    const uint8x16_t msb = vandq_u8(vtstq_u8(sel, vdupq_n_u8(2)), bit);
++    const uint8x16_t lsb = vandq_u8(vtstq_u8(sel, vdupq_n_u8(1)), bit);
++    const uint8x16_t p = vpaddq_u8(lsb, msb), q = vpaddq_u8(p, p), r = vpaddq_u8(q, q);
++    w |= vgetq_lane_u32(vreinterpretq_u32_u8(r), 0);
++    w = __builtin_bswap64(w);
++    memcpy(out, &w, 8);
++}
++
++void hle_etc2_rgb_block(const uint32_t px[16], uint8_t out[8])
++{
++    const uint8x16x4_t p = vld4q_u8((const uint8_t *)px);
++    Fit best, f;
++    best.err = UINT32_MAX;
++    for (unsigned flip = 0; flip < 2; flip++) {
++        /* the delta mode (5-bit bases); the individual mode (4-bit) only
++         * where the halves' means are too far apart for a delta */
++        Texels t;
++        texels(&p, flip, false, &t);
++        const bool clamped = fit(&t, true, flip, false, &f);
++        if (f.err < best.err) {
++            best = f;
++        }
++        if (clamped) {
++            fit(&t, false, flip, false, &f);
++            if (f.err < best.err) {
++                best = f;
++            }
++        }
++    }
++    pack(&best, best.diff, out);
++}
++
++void hle_etc2_rgba1_block(const uint32_t px[16], uint8_t out[8])
++{
++    const uint8x16x4_t p = vld4q_u8((const uint8_t *)px);
++    const bool punch = vminvq_u8(p.val[3]) < 128;
++    Fit best, f;
++    best.err = UINT32_MAX;
++    for (unsigned flip = 0; flip < 2; flip++) {
++        Texels t;
++        texels(&p, flip, punch, &t);
++        if (punch) {
++            fit(&t, true, flip, true, &f);
++        } else {
++            fit(&t, true, flip, false, &f);
++        }
++        if (f.err < best.err) {
++            best = f;
++        }
++    }
++    pack(&best, !punch, out);
++}
++
++#else
++
+ /* a half's texels (row-major indices): [flip][half] */
+ static const uint8_t k_half[2][2][8] = {
+     { { 0, 1, 4, 5, 8, 9, 12, 13 }, { 2, 3, 6, 7, 10, 11, 14, 15 } },
+     { { 0, 1, 2, 3, 4, 5, 6, 7 }, { 8, 9, 10, 11, 12, 13, 14, 15 } },
+ };
+ 
+-static inline int clamp255(int v)
+-{
+-    return v < 0 ? 0 : v > 255 ? 255 : v;
+-}
+-
+ static inline int chan(uint32_t p, unsigned sh)
+ {
+     return (int)((p >> sh) & 0xFF);
+@@ -253,6 +472,8 @@ void hle_etc2_rgba1_block(const uint32_t px[16], uint8_t out[8])
+     pack(&best, !punch, out);
+ }
+ 
++#endif
++
+ /* ---- EAC alpha ----------------------------------------------------------------- */
+ 
+ static const int k_atab[16][8] = {
+@@ -281,6 +502,60 @@ static void pack_alpha(int base, int mult, int table, const uint8_t sel[16], uin
+     }
+ }
+ 
++#if defined(__aarch64__)
++
++void hle_eac_alpha_block(const uint32_t px[16], uint8_t out[8])
++{
++    const uint8x16_t a = vld4q_u8((const uint8_t *)px).val[3];
++    const int lo = vminvq_u8(a), hi = vmaxvq_u8(a);
++    uint8_t bsel[16];
++    if (lo == hi) {
++        /* table 13's modifier 4 is 0: the base exactly, whatever the multiplier */
++        memset(bsel, 4, 16);
++        pack_alpha(lo, 1, 13, bsel, out);
++        return;
++    }
++    uint32_t best = UINT32_MAX;
++    int bbase = 0, bmult = 1, btab = 0;
++    uint8x8_t bv = vdup_n_u8(0);
++    uint8x16_t be = vdupq_n_u8(0);
++    for (unsigned t = 0; t < 16; t++) {
++        const int *tab = k_atab[t];
++        const int span = tab[7] - tab[3], m0 = ((hi - lo) + span / 2) / span;
++        const int m = m0 < 1 ? 1 : m0 > 15 ? 15 : m0;
++        const int base = clamp255((lo + hi - m * (tab[7] + tab[3])) / 2);
++        const int16x8_t tv = vcombine_s16(vmovn_s32(vld1q_s32(tab)), vmovn_s32(vld1q_s32(tab + 4)));
++        const uint8x8_t v = vqmovun_s16(vmlaq_n_s16(vdupq_n_s16((int16_t)base), tv, (int16_t)m));
++        uint8x16_t e = vminq_u8(vabdq_u8(a, vdupq_lane_u8(v, 0)), vabdq_u8(a, vdupq_lane_u8(v, 1)));
++        e = vminq_u8(e, vabdq_u8(a, vdupq_lane_u8(v, 2)));
++        e = vminq_u8(e, vabdq_u8(a, vdupq_lane_u8(v, 3)));
++        e = vminq_u8(e, vabdq_u8(a, vdupq_lane_u8(v, 4)));
++        e = vminq_u8(e, vabdq_u8(a, vdupq_lane_u8(v, 5)));
++        e = vminq_u8(e, vabdq_u8(a, vdupq_lane_u8(v, 6)));
++        e = vminq_u8(e, vabdq_u8(a, vdupq_lane_u8(v, 7)));
++        const uint32_t err = vaddlvq_u16(vmull_u8(vget_low_u8(e), vget_low_u8(e))) +
++                             vaddlvq_u16(vmull_high_u8(e, e));
++        if (err < best) {
++            best = err;
++            bbase = base;
++            bmult = m;
++            btab = (int)t;
++            bv = v;
++            be = e;
++        }
++    }
++    /* every texel's first modifier of that error */
++    uint8x16_t sel = vdupq_n_u8(7);
++    for (int k = 6; k >= 0; k--) {
++        const uint8x16_t at = vceqq_u8(vabdq_u8(a, vqtbl1q_u8(vcombine_u8(bv, bv), vdupq_n_u8((uint8_t)k))), be);
++        sel = vbslq_u8(at, vdupq_n_u8((uint8_t)k), sel);
++    }
++    vst1q_u8(bsel, sel);
++    pack_alpha(bbase, bmult, btab, bsel, out);
++}
++
++#else
++
+ void hle_eac_alpha_block(const uint32_t px[16], uint8_t out[8])
+ {
+     int a[16], lo = 255, hi = 0;
+@@ -335,3 +610,5 @@ void hle_eac_alpha_block(const uint32_t px[16], uint8_t out[8])
+     }
+     pack_alpha(bbase, bmult, btab, bsel, out);
+ }
++
++#endif

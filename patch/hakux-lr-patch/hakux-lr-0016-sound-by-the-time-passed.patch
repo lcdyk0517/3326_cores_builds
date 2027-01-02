@@ -1,0 +1,290 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Pace libretro audio output by elapsed time
+
+Push audio frames to RetroArch according to elapsed wall/guest time
+to prevent audio buffer stalls and underruns under variable frame rates.
+
+---
+ native/libretro/audio.c        |   36 ++++++++++++++++++---
+ native/libretro/core.c         |    9 +++++
+ native/libretro/libretro_int.h |    2 +
+ tests/hle/test_lr_audio.c      |   67 ++++++++++++++++++++++++++++++----------
+ 4 files changed, 90 insertions(+), 24 deletions(-)
+
+diff --git a/native/libretro/audio.c b/native/libretro/audio.c
+index 329a1ffa67..85aa34c209 100644
+--- a/native/libretro/audio.c
++++ b/native/libretro/audio.c
+@@ -5,7 +5,9 @@
+  * to a ring. retro_run consumes one emulated period, with a fractional accumulator for rates
+  * such as 60000/1001 Hz (800.8 samples per channel on average). The APU paces itself using a
+  * one-to-three-period queue. Draining it to empty would make the producer repeatedly run
+- * ahead to refill it.
++ * ahead to refill it. A call that comes late takes what the time since the last one is worth:
++ * with the GPU full, RetroArch's own frame waits for the title's, and a period a call played
++ * 37 of every 60 (Burnout 3) and held the APU back.
+  *
+  * Mix player 1's Communicator headphone output into the outgoing samples at -3 dB per
+  * channel. Keep it outside the APU pacing ring. If the frontend takes only part of the batch,
+@@ -26,6 +28,7 @@ static struct {
+     uint64_t head, tail;     /* bytes written, bytes read */
+     pthread_cond_t *wake;
+     uint64_t acc;            /* the frames' remainder, in 1/NC_LR_FPS_NUM of one */
++    uint64_t last_ns, late_ns;  /* the last call, and what the calls are behind since */
+     uint32_t callbacks, short_callbacks;
+ } g_out;
+ 
+@@ -65,6 +68,22 @@ static uint32_t period_frames(void)
+     return (uint32_t)n;
+ }
+ 
++/* The periods this call at now (ns) takes. Calls about on time take one, their
++ * jitter aside: RetroArch matches its rate to the display's. */
++#define LATE_MAX 4
++static uint32_t periods_due(uint64_t now)
++{
++    const uint64_t d = g_out.last_ns && now > g_out.last_ns ? now - g_out.last_ns : 0;
++    g_out.last_ns = now;
++    if (d <= NC_LR_FRAME_NS * 5 / 4) {
++        return 1;
++    }
++    g_out.late_ns += MIN(d, LATE_MAX * NC_LR_FRAME_NS) - NC_LR_FRAME_NS;
++    const uint32_t n = (uint32_t)(g_out.late_ns / NC_LR_FRAME_NS);
++    g_out.late_ns -= n * NC_LR_FRAME_NS;
++    return 1 + n;
++}
++
+ int apu_out_open(int capacity_bytes, int samples, pthread_cond_t *wake)
+ {
+     g_out.buf = calloc(1, (size_t)capacity_bytes);
+@@ -110,15 +129,20 @@ static void voice_taken(uint32_t done)
+     g_voice.n -= done;
+ }
+ 
+-/* retro_run: one period's samples to RetroArch, what the ring has of them
+- * (a short call); none before the APU opened its output. */
+-void nc_lr_audio_run(retro_audio_sample_batch_t batch)
++/* retro_run at now (ns; 0: on time whatever the clock says): a period's
++ * samples to RetroArch, more after a late call, what the ring has of them
++ * (less than a period: a short call); none before the APU opened its output. */
++void nc_lr_audio_run(retro_audio_sample_batch_t batch, uint64_t now)
+ {
+     if (!g_out.buf || !batch) {
+         return;
+     }
+     static int16_t pcm[PCM_FRAMES * 2];
+-    uint32_t want = period_frames();
++    const uint32_t one = period_frames();
++    uint32_t want = one;
++    for (uint32_t i = periods_due(now); i > 1; i--) {
++        want += period_frames();
++    }
+     const uint64_t tail = g_out.tail;
+     const uint32_t have = (uint32_t)((apu_ld_acq(&g_out.head) - tail) / OUT_FRAME_BYTES);
+     const uint32_t n = MIN(MIN(want, have), (uint32_t)(sizeof(pcm) / OUT_FRAME_BYTES));
+@@ -129,7 +153,7 @@ void nc_lr_audio_run(retro_audio_sample_batch_t batch)
+     memcpy((uint8_t *)pcm + first, g_out.buf, bytes - first);
+     voice_mix(pcm, n);
+     apu_inc(&g_out.callbacks);
+-    if (n < want) {
++    if (n < one) {
+         apu_inc(&g_out.short_callbacks);
+     }
+     /* What the frontend takes leaves the ring; a frame it doesn't (its
+diff --git a/native/libretro/core.c b/native/libretro/core.c
+index 984fac3ba0..d7c1d4ebbe 100644
+--- a/native/libretro/core.c
++++ b/native/libretro/core.c
+@@ -865,6 +865,13 @@ static uint64_t paced(uint64_t now)
+     return now_ns();
+ }
+ 
++/* RetroArch's slow motion calls late on purpose. */
++static bool slow_motion(void)
++{
++    struct retro_throttle_state t = {RETRO_THROTTLE_NONE, 0.0f};
++    return g_env(RETRO_ENVIRONMENT_GET_THROTTLE_STATE, &t) && t.mode == RETRO_THROTTLE_SLOW_MOTION;
++}
++
+ RETRO_API void retro_run(void)
+ {
+     const uint64_t now = paced(now_ns());
+@@ -873,7 +880,7 @@ RETRO_API void retro_run(void)
+     nc_lr_mic_run();
+     nc_dev_nv2a_display_vsync(now);         /* RetroArch's frame tick is the display's vsync */
+     gap_tick(now);
+-    nc_lr_audio_run(g_audio_batch);
++    nc_lr_audio_run(g_audio_batch, slow_motion() ? 0 : now);
+     const uint64_t tv = now_ns();
+     const bool shown = nc_lr_video_run(g_video);
+     run_stat(now, tv, now_ns(), shown);
+diff --git a/native/libretro/libretro_int.h b/native/libretro/libretro_int.h
+index bd29cf9562..bec886bdc1 100644
+--- a/native/libretro/libretro_int.h
++++ b/native/libretro/libretro_int.h
+@@ -44,7 +44,7 @@ void nc_lr_end(const char *why);
+ 
+ /* audio.c — one period's samples to RetroArch (retro_run), with player 1's
+  * Communicator's headphone mixed in. */
+-void nc_lr_audio_run(retro_audio_sample_batch_t batch);
++void nc_lr_audio_run(retro_audio_sample_batch_t batch, uint64_t now);
+ 
+ /* mic.c — RetroArch's microphone into player 1's Communicator while the
+  * title moves its audio (retro_run); closed, the game stopping (stop_core). */
+diff --git a/tests/hle/test_lr_audio.c b/tests/hle/test_lr_audio.c
+index 463d23546e..79da665de8 100644
+--- a/tests/hle/test_lr_audio.c
++++ b/tests/hle/test_lr_audio.c
+@@ -108,10 +108,10 @@ static void test_full(void)
+     open_ring(48);
+     fill();
+     const uint32_t before = queued_frames();
+-    nc_lr_audio_run(frontend);
++    nc_lr_audio_run(frontend, 0);
+     HT_EQ_INT(g_got, 800);
+     HT_EQ_INT(queued_frames(), before - 800);
+-    nc_lr_audio_run(frontend);
++    nc_lr_audio_run(frontend, 0);
+     HT_EQ_INT(g_got, 1601);
+     HT_EQ_INT(g_bad, 0);
+     apu_out_close();
+@@ -125,10 +125,10 @@ static void test_zero(void)
+     const uint32_t before = queued_frames();
+     static const int none[] = {0};
+     plan(none, 1);
+-    nc_lr_audio_run(frontend);
++    nc_lr_audio_run(frontend, 0);
+     HT_EQ_INT(g_got, 0);
+     HT_EQ_INT(queued_frames(), before);
+-    nc_lr_audio_run(frontend);  /* takes all from here */
++    nc_lr_audio_run(frontend, 0);  /* takes all from here */
+     HT_EQ_INT(g_got, 801);
+     HT_EQ_INT(g_bad, 0);
+     HT_EQ_INT(queued_frames(), before - 801);
+@@ -143,11 +143,11 @@ static void test_partial_then_zero(void)
+     const uint32_t before = queued_frames();
+     static const int p[] = {300, 0};
+     plan(p, 2);
+-    nc_lr_audio_run(frontend);
++    nc_lr_audio_run(frontend, 0);
+     HT_EQ_INT(g_got, 300);
+     HT_EQ_INT(queued_frames(), before - 300);
+     HT_EQ_INT(g_calls, 2);
+-    nc_lr_audio_run(frontend);
++    nc_lr_audio_run(frontend, 0);
+     HT_EQ_INT(g_next_got, 300 + 801);
+     HT_EQ_INT(g_bad, 0);
+     apu_out_close();
+@@ -162,7 +162,7 @@ static void test_repeated_partial(void)
+     for (int call = 0; call < 200; call++) {
+         fill();
+         plan(p + call % 13, 13 - call % 13);
+-        nc_lr_audio_run(frontend);
++        nc_lr_audio_run(frontend, 0);
+     }
+     HT_EQ_INT(g_bad, 0);
+     HT_EQ_INT(g_got, g_next_got);
+@@ -184,7 +184,7 @@ static void test_wrap_and_backpressure(void)
+         }
+         push_frame();
+         plan(p + call % 14, 1);
+-        nc_lr_audio_run(frontend);
++        nc_lr_audio_run(frontend, 0);
+     }
+     HT_CHECK(refused > 0);
+     HT_EQ_INT(g_bad, 0);
+@@ -197,18 +197,18 @@ static void test_wrap_and_backpressure(void)
+ static void test_empty_close_reopen(void)
+ {
+     open_ring(48);
+-    nc_lr_audio_run(frontend);
++    nc_lr_audio_run(frontend, 0);
+     HT_EQ_INT(g_calls, 0);
+     fill();
+     apu_out_close();
+-    nc_lr_audio_run(frontend);
++    nc_lr_audio_run(frontend, 0);
+     HT_EQ_INT(g_calls, 0);
+     open_ring(48);
+     HT_EQ_INT(queued_frames(), 0);
+-    nc_lr_audio_run(frontend);
++    nc_lr_audio_run(frontend, 0);
+     HT_EQ_INT(g_calls, 0);
+     fill();
+-    nc_lr_audio_run(frontend);
++    nc_lr_audio_run(frontend, 0);
+     HT_EQ_INT(g_bad, 0);        /* from pair 0 of the new session */
+     apu_out_close();
+ }
+@@ -220,7 +220,7 @@ static void test_period(void)
+     open_ring(48);
+     for (int call = 0; call < 5; call++) {
+         fill();
+-        nc_lr_audio_run(frontend);
++        nc_lr_audio_run(frontend, 0);
+     }
+     HT_EQ_INT(g_offered, 4004);
+     apu_out_close();
+@@ -229,7 +229,7 @@ static void test_period(void)
+     for (int call = 0; call < 60000; call++) {
+         fill();
+         const uint32_t before = g_offered;
+-        nc_lr_audio_run(frontend);
++        nc_lr_audio_run(frontend, 0);
+         asked += g_offered - before;
+     }
+     HT_EQ_INT(asked, 48000ull * 1001);
+@@ -245,10 +245,44 @@ static void test_overclaim(void)
+     const uint32_t before = queued_frames();
+     static const int p[] = {-2};
+     plan(p, 1);
+-    nc_lr_audio_run(frontend);
++    nc_lr_audio_run(frontend, 0);
+     HT_EQ_INT(g_calls, 1);
+     HT_EQ_INT(queued_frames(), before - 800);
+-    nc_lr_audio_run(frontend);
++    nc_lr_audio_run(frontend, 0);
++    HT_EQ_INT(g_bad, 0);
++    apu_out_close();
++}
++
++/* Calls on time, jitter included, take a period each; late ones what the time
++ * is worth, a long stop no more than LATE_MAX periods. */
++static uint32_t run_at(uint64_t now)
++{
++    fill();
++    const uint32_t got = g_got;
++    nc_lr_audio_run(frontend, now);
++    return g_got - got;
++}
++
++static void test_late(void)
++{
++    const uint64_t fr = NC_LR_FRAME_NS;
++    uint64_t t = 5000000000ull;
++    open_ring(48);
++    uint32_t sum = run_at(t);
++    for (unsigned i = 0; i < 599; i++) {        /* 60 Hz, every call up to 3 ms off */
++        sum += run_at((t += fr) + (i % 3) * 1500000);
++    }
++    HT_EQ_INT(sum, 480480);                     /* 600 x 800.8 */
++    sum = 0;
++    for (unsigned i = 0; i < 370; i++) {        /* 37 calls a second for 10 s */
++        sum += run_at(t += 1000000000ull / 37);
++    }
++    HT_CHECK(sum > 480000 - 1700 && sum < 480000 + 1700);
++    sum = run_at(t += 30 * 1000000000ull);      /* paused for half a minute */
++    HT_CHECK(sum >= 4 * 800 && sum <= 4 * 801);
++    HT_CHECK(run_at(t += fr) <= 801);
++    HT_CHECK(run_at(0) <= 801 && run_at(0) <= 801);     /* slow motion */
++    HT_CHECK(run_at(t += 60 * fr) <= 801 && run_at(t += fr) <= 801);
+     HT_EQ_INT(g_bad, 0);
+     apu_out_close();
+ }
+@@ -263,5 +297,6 @@ int main(void)
+     HT_RUN(test_empty_close_reopen);
+     HT_RUN(test_period);
+     HT_RUN(test_overclaim);
++    HT_RUN(test_late);
+     HT_DONE();
+ }

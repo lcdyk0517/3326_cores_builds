@@ -1,0 +1,78 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Set defaults for the RK3326
+
+Use the Xbox's own resolution, the Potato accuracy level, frame pacing (the same
+frame rate, less input lag), one submit to the GPU a frame, and no network
+unless it is asked for.
+
+---
+ native/libretro/options.c |   10 +++++-----
+ hw/xbox/hle/pb/pbdraw.c   |    5 +++--
+ 2 files changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/native/libretro/options.c b/native/libretro/options.c
+index 33bf62dabe..86732b8030 100644
+--- a/native/libretro/options.c
++++ b/native/libretro/options.c
+@@ -67,11 +67,11 @@ enum { OPT_SCALE, OPT_ACCURACY, OPT_CROP, OPT_FORMAT, OPT_480P, OPT_720P, OPT_SC
+ static struct retro_core_option_v2_definition g_defs[OPT_COUNT + 1] = {
+     [OPT_SCALE] = {
+         "hakux_render_scale", "Render Scale", NULL,
+-        "1x uses the Xbox's native resolution (usually 640x480). The default, 2x, doubles it. "
++        "1x, the default, uses the Xbox's native resolution (usually 640x480). "
+         "Higher values sharpen the picture but need more GPU power." NEXT,
+         NULL, NULL,
+         {{"1", "1x (Xbox)"}, {"2", "2x"}, {"3", "3x"}, {"4", "4x"}, {NULL, NULL}},
+-        "2"},
++        "1"},
+     /* The values in HleAccuracyLevel's order. Custom is the default while
+      * existing set-ups move over: it keeps Combiner Precision as it is set. */
+     [OPT_ACCURACY] = {
+@@ -84,7 +84,7 @@ static struct retro_core_option_v2_definition g_defs[OPT_COUNT + 1] = {
+         NULL, NULL,
+         {{"potato", "Potato - Performance"}, {"medium", "Medium - Balanced"}, {"high", "High - Accuracy"},
+          {"custom", "Custom - Individual settings"}, {NULL, NULL}},
+-        "custom"},
++        "potato"},
+     [OPT_CROP] = {
+         "hakux_crop_overscan", "Crop Overscan", NULL,
+         "Removes 3.75% from each edge to hide the TV overscan border. Off shows the full frame.",
+@@ -154,7 +154,7 @@ static struct retro_core_option_v2_definition g_defs[OPT_COUNT + 1] = {
+         "an insigniaDNS server in insignia-dns.txt in the save directory." NEXT,
+         NULL, NULL,
+         {{"disabled", "Off (no cable)"}, {"enabled", "On"}, {NULL, NULL}},
+-        "enabled"},
++        "disabled"},
+     [OPT_COMMUNICATOR] = {
+         "hakux_communicator", "Xbox Live Communicator", NULL,
+         "Plugs a Communicator headset into player 1's controller, for voice chat over Xbox Live (Insignia) or "
+@@ -206,7 +206,7 @@ static struct retro_core_option_v2_definition g_defs[OPT_COUNT + 1] = {
+         "the GPU; Lowest Latency keeps one, which may lower the frame rate. Off lets the game run ahead.",
+         NULL, NULL,
+         {{"disabled", "Off"}, {"2", "On"}, {"1", "Lowest Latency"}, {NULL, NULL}},
+-        "disabled"},
++        "2"},
+     [OPT_REPEAT] = {
+         "hakux_repeat_frames", "Repeat Frames", NULL,
+         "Send the previous frame again when the game has no new one. Enable for RetroArch "
+diff --git a/hw/xbox/hle/pb/pbdraw.c b/hw/xbox/hle/pb/pbdraw.c
+index fcc1ccbd80..8fdf5bb2b9 100644
+--- a/hw/xbox/hle/pb/pbdraw.c
++++ b/hw/xbox/hle/pb/pbdraw.c
+@@ -4103,13 +4160,14 @@ bool hle_pbd_novis(void)
+ }
+ 
+ /* debug: HAKUX_HLE_PB_KICK_MS, the periodic submit boundary's interval
+- * (default 4; 0: none, a frame's swap submits) */
++ * (default 100, in effect a frame's swap: each submit is a render pass more
++ * for the RK3326's tile-based GPU to store and load; 0: none) */
+ static int64_t kick_interval_ns(void)
+ {
+     static int64_t ns = -1;
+     if (ns < 0) {
+         const char *e = getenv("HAKUX_HLE_PB_KICK_MS");
+-        ns = e ? (int64_t)atoi(e) * 1000000 : 4000000;
++        ns = e ? (int64_t)atoi(e) * 1000000 : 100000000;
+     }
+     return ns;
+ }

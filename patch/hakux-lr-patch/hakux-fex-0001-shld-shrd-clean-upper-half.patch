@@ -1,0 +1,59 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Clean upper half of 32-bit operands in SHLD and SHRD
+
+Ensure the upper 32 bits are cleared before 32-bit SHLD/SHRD shifts in
+FEXCore OpcodeDispatcher so 32-bit Xbox code produces exact results.
+
+---
+ FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp |   17 +++++++++++------
+ 1 file changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index cb09a03..f5e39c6 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -1487,10 +1487,13 @@ void OpDispatchBuilder::SHLDOp(OpcodeArgs) {
+   // can negate to do the subtract (it's congruent), which saves a constant.
+   auto ShiftRight = Size >= 32 ? _Neg(OpSize::i64Bit, Shift) : Sub(OpSize::i64Bit, Constant(Size), Shift);
+ 
+-  auto Tmp1 = _Lshl(OpSize::i64Bit, Dest, Shift);
++  // haku: a 32-bit result has nothing above bit 31. In 32-bit mode it is stored
++  // as it is, and an address made of it alone would be used with those bits.
++  const auto ResSize = Size == 32 ? OpSize::i32Bit : OpSize::i64Bit;
++  auto Tmp1 = _Lshl(ResSize, Dest, Shift);
+   auto Tmp2 = _Lshr(Size == 64 ? OpSize::i64Bit : OpSize::i32Bit, Src, ShiftRight);
+ 
+-  Ref Res = _Or(OpSize::i64Bit, Tmp1, Tmp2);
++  Ref Res = _Or(ResSize, Tmp1, Tmp2);
+ 
+   // If shift count was zero then output doesn't change
+   // Needs to be checked for the 32bit operand case
+@@ -1501,7 +1504,7 @@ void OpDispatchBuilder::SHLDOp(OpcodeArgs) {
+   //
+   // TODO: This whole function wants to be wrapped in the if. Maybe b/w pass is
+   // a good idea after all.
+-  Res = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::EQ, Shift, Constant(0), Dest, Res);
++  Res = _Select(ResSize, OpSize::i64Bit, CondClass::EQ, Shift, Constant(0), Dest, Res);
+ 
+   HandleShift(Op, Res, Dest, ShiftType::LSL, Shift);
+ 
+@@ -1563,14 +1566,16 @@ void OpDispatchBuilder::SHRDOp(OpcodeArgs) {
+   auto ShiftLeft = Sub(OpSize::i64Bit, Constant(Size), Shift);
+ 
+   auto Tmp1 = _Lshr(Size == 64 ? OpSize::i64Bit : OpSize::i32Bit, Dest, Shift);
+-  auto Tmp2 = _Lshl(OpSize::i64Bit, Src, ShiftLeft);
++  // haku: as in SHLDOp. A count of 0 shifts by 32 here; Dest is the result then.
++  const auto ResSize = Size == 32 ? OpSize::i32Bit : OpSize::i64Bit;
++  auto Tmp2 = _Lshl(ResSize, Src, ShiftLeft);
+ 
+-  Ref Res = _Or(OpSize::i64Bit, Tmp1, Tmp2);
++  Ref Res = _Or(ResSize, Tmp1, Tmp2);
+ 
+   // If shift count was zero then output doesn't change
+   // Needs to be checked for the 32bit operand case
+   // where shift = 0 and the source register still gets Zext
+-  Res = _Select(OpSize::i64Bit, OpSize::i64Bit, CondClass::EQ, Shift, Constant(0), Dest, Res);
++  Res = _Select(ResSize, OpSize::i64Bit, CondClass::EQ, Shift, Constant(0), Dest, Res);
+ 
+   HandleShift(Op, Res, Dest, ShiftType::LSR, Shift);
+ 

@@ -1,0 +1,103 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Read vertex indices eight at a time with NEON
+
+Use it for a draw's index range and for the 16-bit copy. The two loops were half
+of the time the decoder spent on the packets of Jet Set Radio Future.
+
+---
+ hw/xbox/hle/pb/pbdraw.c |   61 ++++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 49 insertions(+), 12 deletions(-)
+
+diff --git a/hw/xbox/hle/pb/pbdraw.c b/hw/xbox/hle/pb/pbdraw.c
+index a883e5f95a..5255d01342 100644
+--- a/hw/xbox/hle/pb/pbdraw.c
++++ b/hw/xbox/hle/pb/pbdraw.c
+@@ -1,6 +1,9 @@
+ /*
+  * hakuX-lr HLE GPU — push-buffer mode's drawing (pbdraw.h).
+  */
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ #include "hw/xbox/hle/base.h"
+ #include "hw/xbox/hle/hle.h"
+ #include "hw/xbox/hle/pb/kelvin.h"
+@@ -5029,16 +5032,55 @@ static bool vb_realign(HleCmdDraw *d, unsigned b, const uint8_t *src, uint32_t f
+     return true;
+ }
+ 
++/* The smallest and the largest of a draw's n indices */
++static void idx_bounds(const uint32_t *p, uint32_t n, uint32_t *lo, uint32_t *hi)
++{
++    uint32_t a = UINT32_MAX, b = 0, i = 0;
++#if defined(__aarch64__)
++    if (n >= 8) {
++        uint32x4_t a0 = vdupq_n_u32(a), a1 = a0, b0 = vdupq_n_u32(b), b1 = b0;
++        for (; i + 8 <= n; i += 8) {
++            const uint32x4_t x = vld1q_u32(p + i), y = vld1q_u32(p + i + 4);
++            a0 = vminq_u32(a0, x);
++            a1 = vminq_u32(a1, y);
++            b0 = vmaxq_u32(b0, x);
++            b1 = vmaxq_u32(b1, y);
++        }
++        a = vminvq_u32(vminq_u32(a0, a1));
++        b = vmaxvq_u32(vmaxq_u32(b0, b1));
++    }
++#endif
++    for (; i < n; i++) {
++        a = MIN(a, p[i]);
++        b = MAX(b, p[i]);
++    }
++    *lo = a;
++    *hi = b;
++}
++
++/* n indices from lo on, in 16 bits */
++static void idx_rebase(uint16_t *o, const uint32_t *p, uint32_t n, uint32_t lo)
++{
++    uint32_t i = 0;
++#if defined(__aarch64__)
++    const uint32x4_t l = vdupq_n_u32(lo);
++    for (; i + 8 <= n; i += 8) {
++        const uint32x4_t x = vsubq_u32(vld1q_u32(p + i), l), y = vsubq_u32(vld1q_u32(p + i + 4), l);
++        vst1q_u16(o + i, vuzp1q_u16(vreinterpretq_u16_u32(x), vreinterpretq_u16_u32(y)));
++    }
++#endif
++    for (; i < n; i++) {
++        o[i] = (uint16_t)(p[i] - lo);
++    }
++}
++
+ /* The vertex arrays the indices reach, read in place or copied to the
+  * arena, the indices converted for the primitive and rebased. */
+ static void draw_arrays(void)
+ {
+     uint32_t n = g_pd.nidx;
+-    uint32_t lo = UINT32_MAX, hi = 0;
+-    for (uint32_t i = 0; i < n; i++) {
+-        lo = MIN(lo, g_pd.idx[i]);
+-        hi = MAX(hi, g_pd.idx[i]);
+-    }
++    uint32_t lo, hi;
++    idx_bounds(g_pd.idx, n, &lo, &hi);
+     if (hi - lo >= 0xFFFF) {
+         skip(SK_DRAW_ARRAYS_SPAN);
+         return;
+@@ -5143,15 +5185,10 @@ static void draw_arrays(void)
+         return;
+     }
+     if (hle_draw_prim_converted(pt)) {
+-        for (uint32_t i = 0; i < n; i++) {
+-            g_pd.idx16[i] = (uint16_t)(g_pd.idx[i] - lo);
+-        }
++        idx_rebase(g_pd.idx16, g_pd.idx, n, lo);
+         hle_draw_prim_indices(pt, g_pd.idx16, n, 0, (uint16_t *)ib);
+     } else {
+-        uint16_t *o = (uint16_t *)ib;
+-        for (uint32_t i = 0; i < n; i++) {
+-            o[i] = (uint16_t)(g_pd.idx[i] - lo);
+-        }
++        idx_rebase((uint16_t *)ib, g_pd.idx, n, lo);
+     }
+     d.prim = hle_draw_prim_topology(pt);
+     d.count = cnt;

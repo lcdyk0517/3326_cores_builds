@@ -1,0 +1,482 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Decode the push buffer a packet at a time
+
+Where a packet only stores state, constants or indices, handle it as a whole
+instead of with a function call or two for every word.
+
+---
+ hw/xbox/hle/pb/kelvin.c |   21 +++++++--
+ hw/xbox/hle/pb/kelvin.h |   13 ++++++
+ hw/xbox/hle/pb/pusher.c |   16 +++++++
+ hw/xbox/hle/pb/pusher.h |    6 +++
+ hw/xbox/hle/pb/pbdraw.h |    8 +++
+ hw/xbox/hle/pb/pbmode.c |   16 ++++++-
+ hw/xbox/hle/pb/pbdraw.c |  111 +++++++++++++++++++++++++++++++++++++++++++++++
+ tests/hle/test_pusher.c |   77 ++++++++++++++++++++++++++++-----
+ 8 files changed, 250 insertions(+), 18 deletions(-)
+
+diff --git a/hw/xbox/hle/pb/kelvin.c b/hw/xbox/hle/pb/kelvin.c
+index 056ed80abf..0527de1caa 100644
+--- a/hw/xbox/hle/pb/kelvin.c
++++ b/hw/xbox/hle/pb/kelvin.c
+@@ -47,11 +47,12 @@ enum {
+     TSS_CONVOLUTION = 31,               /* HLE's own: shader/psh.h HlePshKey.conv */
+ };
+ 
+-static struct {
+-    uint32_t r[KV_REGS];
+-    uint32_t w[KV_REGS / 32];           /* written (bit per register) */
+-    uint32_t sgen;                      /* bumped when one hle_kelvin_state reads may change */
+-} g_kv;
++static HleKelvinShadow g_kv;
++
++HleKelvinShadow *hle_kelvin_shadow(void)
++{
++    return &g_kv;
++}
+ 
+ static bool state_method(uint32_t m)
+ {
+@@ -127,6 +128,16 @@ static void state_read_init(void)
+     g_state_read_ready = true;
+ }
+ 
++bool hle_kelvin_keeps(uint32_t m)
++{
++    return m < 4 * KV_REGS && m != 0x17C0 && m != 0x17BC && m != 0x0380 && m != 0x0354;
++}
++
++bool hle_kelvin_reads(uint32_t m)
++{
++    return state_method(m) && !state_unread(m);
++}
++
+ void hle_kelvin_method(uint32_t m, uint32_t v)
+ {
+     if (m >= 4 * KV_REGS) {
+diff --git a/hw/xbox/hle/pb/kelvin.h b/hw/xbox/hle/pb/kelvin.h
+index 5247e89da5..9fdaccc4ce 100644
+--- a/hw/xbox/hle/pb/kelvin.h
++++ b/hw/xbox/hle/pb/kelvin.h
+@@ -8,6 +8,19 @@
+ 
+ #include "hw/xbox/hle/front/cmd.h"
+ 
++/* The shadow: what the methods stored (for hle_pbd_packets, which stores a
++ * run of them without a call each). */
++typedef struct HleKelvinShadow {
++    uint32_t r[0x800];                  /* by method / 4 */
++    uint32_t w[0x800 / 32];             /* written (bit per register) */
++    uint32_t sgen;                      /* bumped when one hle_kelvin_state reads may change */
++} HleKelvinShadow;
++HleKelvinShadow *hle_kelvin_shadow(void);
++/* Whether hle_kelvin_method keeps every value of m (it refuses some of a
++ * few methods'), and whether a change of it bumps sgen. */
++bool hle_kelvin_keeps(uint32_t m);
++bool hle_kelvin_reads(uint32_t m);
++
+ /* A Kelvin method the decoder ran. */
+ void hle_kelvin_method(uint32_t m, uint32_t v);
+ /* The core stops (M2; the decoder joined): every register as never written,
+diff --git a/hw/xbox/hle/pb/pusher.c b/hw/xbox/hle/pb/pusher.c
+index 509090456a..1538900357 100644
+--- a/hw/xbox/hle/pb/pusher.c
++++ b/hw/xbox/hle/pb/pusher.c
+@@ -7,6 +7,8 @@
+ #define FETCH_MAX 1024u
+ /* Branches in a row without a method before the stream counts as lost. */
+ #define BRANCH_MAX 65536u
++/* Words a sink is offered for whole packets. */
++#define PACKETS_MAX 256u
+ 
+ void hle_pb_pusher_init(HlePusher *p, uint32_t dma_base, uint32_t dma_limit)
+ {
+@@ -113,6 +115,20 @@ int hle_pb_pusher_run(HlePusher *p, uint32_t put, HlePbFetch fetch, void *fetch_
+         if (!room(p)) {
+             return fail(p, HLE_PB_ERR_LIMIT, 0);
+         }
++        if (sink->packets) {
++            const uint32_t n = MIN(put > p->get ? MIN((put - p->get) / 4, room(p)) : room(p), PACKETS_MAX);
++            const uint32_t *pw = n > 1 ? fetch(fetch_ctx, p->dma_base + p->get, n) : NULL;
++            uint32_t heads = 0;
++            const uint32_t k = pw ? sink->packets(sink->opaque, pw, n, &heads) : 0;
++            if (k) {
++                branches = 0;
++                p->get += 4 * k;
++                p->words += k;
++                p->headers += heads;
++                p->data += k - heads;
++                continue;
++            }
++        }
+         const uint32_t *wp = fetch(fetch_ctx, p->dma_base + p->get, 1);
+         if (!wp) {
+             return fail(p, HLE_PB_ERR_FETCH, 0);
+diff --git a/hw/xbox/hle/pb/pusher.h b/hw/xbox/hle/pb/pusher.h
+index 2880ad13a8..a6dec3b580 100644
+--- a/hw/xbox/hle/pb/pusher.h
++++ b/hw/xbox/hle/pb/pusher.h
+@@ -59,6 +59,12 @@ typedef struct HlePbSink {
+      * in an increasing packet, HLE_PB_RUN_NONINC in a non-increasing one.
+      * Others go to method without a call to run. NULL: run sees every one. */
+     const uint8_t *run_map;
++    /* Optional: whole packets at once. w is the n contiguous words from GET,
++     * the first a packet's header or a branch; the sink runs the packets it
++     * can from the first on and returns how many words those were (0: none,
++     * the pusher's own path takes the next), *headers their number. It never
++     * stalls. Only offered between packets. */
++    uint32_t (*packets)(void *opaque, const uint32_t *w, uint32_t n, uint32_t *headers);
+ } HlePbSink;
+ 
+ #define HLE_PB_RUN_INC    1u
+diff --git a/hw/xbox/hle/pb/pbdraw.h b/hw/xbox/hle/pb/pbdraw.h
+index dd16eaec7f..b22b39c9ff 100644
+--- a/hw/xbox/hle/pb/pbdraw.h
++++ b/hw/xbox/hle/pb/pbdraw.h
+@@ -23,6 +23,14 @@ void hle_pbd_reset(void);
+ void hle_pbd_method(uint32_t m, uint32_t v);
+ /* n data words of one packet (method m, then +4 each unless noninc). */
+ void hle_pbd_run(uint32_t m, bool noninc, const uint32_t *w, uint32_t n);
++/* After hle_pbd_start: which methods hle_pbd_packets may take (acts, by
++ * method / 4: those the decoder itself acts on). */
++void hle_pbd_packets_init(const bool *acts);
++/* Whole packets of subchannel subch (Kelvin's), from w[0], a header: those
++ * of registers only stored, constants and indices, up to the first with
++ * anything else to do. Leaves the shadows (hle_kelvin_method's too) as the
++ * methods one by one. Returns their words, *headers their number. */
++uint32_t hle_pbd_packets(unsigned subch, const uint32_t *w, uint32_t n, uint32_t *headers);
+ /* Decode thread: the guest pointed the display at pa (PCRTC_START). A
+  * title that flips that way itself, with no FLIP_INCREMENT_WRITE since the
+  * last time (Riddick), gets the render target there presented; flip: D3D's
+diff --git a/hw/xbox/hle/pb/pbmode.c b/hw/xbox/hle/pb/pbmode.c
+index 7fa1ad123b..e588bcb1e0 100644
+--- a/hw/xbox/hle/pb/pbmode.c
++++ b/hw/xbox/hle/pb/pbmode.c
+@@ -1033,12 +1033,25 @@ static uint32_t count_run(void *opaque, unsigned subch, uint32_t m, bool noninc,
+     return n;
+ }
+ 
++/* Whole packets, past count_method: what it does before a method once for
++ * all of them (they are 256 words at most, as often as it publishes GET). */
++static uint32_t count_packets(void *opaque, const uint32_t *w, uint32_t n, uint32_t *headers)
++{
++    const unsigned subch = (w[0] >> 13) & 7;
++    boundary_take();
++    if (g_pb.obj_class[subch] != 0x97 || g_pblog > 0 || ctx_off() || !fifo_open()) {
++        return 0;
++    }
++    publish_get();
++    return hle_pbd_packets(subch, w, n, headers);
++}
++
+ static void count_branch(void *opaque, HlePusher *p)
+ {
+     sub_take();
+ }
+ 
+-static const HlePbSink k_count = { NULL, count_method, count_run, count_branch, k_count_runs };
++static const HlePbSink k_count = { NULL, count_method, count_run, count_branch, k_count_runs, count_packets };
+ 
+ /* What the GPU's registers say the push buffer is: its DMA object in
+  * instance memory (class, limit, frame). False if it isn't set up yet. */
+@@ -1863,6 +1916,7 @@ void hle_pb_start(void)
+         g_pb.runs_ok = lib && lib->build == 4928 && !(e && !strcmp(e, "0"));
+     }
+     hle_pbd_start();
++    hle_pbd_packets_init(k_kelvin_acts);
+     hle_host_gpu_reg_set(NV_PGRAPH_FIFO, 1);        /* methods go to PGRAPH until D3D says not */
+     memset(&g_cu, 0, sizeof(g_cu));
+     hle_sem_init(&g_cu.sem, 0);
+diff --git a/hw/xbox/hle/pb/pbdraw.c b/hw/xbox/hle/pb/pbdraw.c
+index fcc1ccbd80..8fdf5bb2b9 100644
+--- a/hw/xbox/hle/pb/pbdraw.c
++++ b/hw/xbox/hle/pb/pbdraw.c
+@@ -5686,6 +5754,117 @@ void hle_pbd_method(uint32_t m, uint32_t v)
+     }
+ }
+ 
++/* What hle_pbd_packets does with a method (by method / 4) */
++enum {
++    PK_STORE = 1,                       /* only stored, in both shadows */
++    PK_READ = 2,                        /* ... a change bumps the kelvin shadow's sgen */
++    PK_FF = 4,                          /* ... a change bumps ffgen */
++    PK_CONST = 8,                       /* SET_TRANSFORM_CONSTANT */
++    PK_CLOAD = 16,                      /* SET_TRANSFORM_CONSTANT_LOAD */
++    PK_INDEX = 32,                      /* non-increasing: indices */
++};
++static uint8_t g_pk[2048];
++
++void hle_pbd_packets_init(const bool *acts)
++{
++    for (uint32_t i = 0; i < 2048; i++) {
++        const uint32_t m = 4 * i;
++        uint8_t f = 0;
++        if (m >= NV097_SET_TRANSFORM_CONSTANT && m < NV097_SET_TRANSFORM_CONSTANT + 0x80) {
++            f = PK_CONST;
++        } else if (m == NV097_ARRAY_ELEMENT16 || m == NV097_ARRAY_ELEMENT32) {
++            f = PK_INDEX;
++        } else if (m >= 0x0200 && !acts[i] && hle_kelvin_keeps(m) &&
++                   (!k_pbd_acts[i] || m == NV097_SET_TRANSFORM_CONSTANT_LOAD) &&
++                   m != 0x043C && !(m >= 0x1480 && m < 0x1500)) {
++            /* (hle_pbd_method checks SET_POINT_SIZE's value and the stipple
++             * pattern bumps cgen) */
++            f = PK_STORE | (hle_kelvin_reads(m) ? PK_READ : 0) |
++                (g_ff_regs[m >> 8] >> (i & 63) & 1 ? PK_FF : 0) |
++                (m == NV097_SET_TRANSFORM_CONSTANT_LOAD ? PK_CLOAD : 0);
++        }
++        g_pk[i] = f;
++    }
++}
++
++uint32_t hle_pbd_packets(unsigned subch, const uint32_t *w, uint32_t n, uint32_t *headers)
++{
++    if (!g_pd.on) {
++        return 0;
++    }
++    HleKelvinShadow *kv = hle_kelvin_shadow();
++    uint32_t at = 0, heads = 0;
++    while (at < n) {
++        const uint32_t h = w[at], cnt = (h >> 18) & 0x7FF;
++        uint32_t i = (h & 0x1FFC) >> 2;
++        const uint32_t *d = w + at + 1;
++        if ((h & 0xA0030003u) || ((h >> 13) & 7) != subch || cnt >= n - at) {
++            break;                      /* a branch, another object's, or not all here */
++        }
++        const uint8_t f0 = g_pk[i];
++        if (h & 0x40000000u) {
++            if (!(f0 & PK_INDEX)) {
++                break;
++            }
++            if (4 * i == NV097_ARRAY_ELEMENT16) {
++                if (cnt) {
++                    hle_pbd_run(NV097_ARRAY_ELEMENT16, true, d, cnt);
++                }
++            } else {
++                for (uint32_t k = 0; k < cnt; k++) {
++                    push_index(d[k]);
++                    g_pd.r[i] = d[k];
++                }
++            }
++        } else if (f0 & PK_CONST) {
++            const uint32_t end = (NV097_SET_TRANSFORM_CONSTANT + 0x80) / 4;
++            if (i + cnt > end) {
++                break;
++            }
++            const uint32_t comp = i & 3, max = HLE_VSH_CONSTANTS * 4;
++            if (g_pd.cload < HLE_VSH_CONSTANTS && cnt) {
++                const uint32_t to = 4 * g_pd.cload + comp;
++                memcpy(&g_pd.consts[0][0] + to, d, 4 * MIN(cnt, max - to));
++                g_pd.cgen++;
++            }
++            memcpy(&g_pd.r[i], d, 4 * cnt);
++            g_pd.cload += (comp + cnt) / 4;
++        } else {
++            if (i + cnt > 2048) {
++                break;
++            }
++            uint32_t k = 0;
++            for (; k < cnt; k++, i++) {
++                const uint8_t f = g_pk[i];
++                const uint32_t v = d[k], bit = 1u << (i & 31);
++                if (!(f & PK_STORE)) {
++                    break;
++                }
++                if (g_pd.r[i] != v) {
++                    g_pd.r[i] = v;
++                    g_pd.ffgen += (f & PK_FF) != 0;
++                }
++                if (f & (PK_READ | PK_CLOAD)) {
++                    if (f & PK_CLOAD) {
++                        g_pd.cload = v;
++                    } else if (kv->r[i] != v || !(kv->w[i >> 5] & bit)) {
++                        kv->sgen++;
++                    }
++                }
++                kv->r[i] = v;
++                kv->w[i >> 5] |= bit;
++            }
++            if (k < cnt) {
++                break;                  /* all of it again, a method at a time: storing twice is once */
++            }
++        }
++        at += 1 + cnt;
++        heads++;
++    }
++    *headers = heads;
++    return at;
++}
++
+ /* Render-target coherence.
+  *
+  * The GPU draws into host images. Guest RAM and a target image match at synced. A later GPU
+diff --git a/tests/hle/test_pusher.c b/tests/hle/test_pusher.c
+index afddc18f4c..27d6406198 100644
+--- a/tests/hle/test_pusher.c
++++ b/tests/hle/test_pusher.c
+@@ -77,7 +77,7 @@ static void test_increasing_and_noninc(void)
+     HlePusher p;
+     pusher(&p, 0x100);
+     Log l = { 0 };
+-    HlePbSink s = { &l, method, run, NULL, NULL };
++    HlePbSink s = { &l, method, run, NULL, NULL, NULL };
+     HT_EQ_INT(hle_pb_pusher_run(&p, 0x120, fetch, NULL, &s), HLE_PB_OK);
+     HT_EQ_U32(p.get, 0x120);
+     HT_EQ_INT(l.n, 5);
+@@ -104,7 +104,7 @@ static void test_batched_data(void)
+     HlePusher p;
+     pusher(&p, 0);
+     Log l = { .batch = true };
+-    HlePbSink s = { &l, method, run, NULL, NULL };
++    HlePbSink s = { &l, method, run, NULL, NULL, NULL };
+     HT_EQ_INT(hle_pb_pusher_run(&p, 36, fetch, NULL, &s), HLE_PB_OK);
+     HT_EQ_INT(l.runs, 1);
+     HT_EQ_INT(l.n, 8);
+@@ -122,7 +122,7 @@ static void test_packet_across_kicks(void)
+     HlePusher p;
+     pusher(&p, 0x40);
+     Log l = { 0 };
+-    HlePbSink s = { &l, method, NULL, NULL, NULL };
++    HlePbSink s = { &l, method, NULL, NULL, NULL, NULL };
+     HT_EQ_INT(hle_pb_pusher_run(&p, 0x4C, fetch, NULL, &s), HLE_PB_OK);
+     HT_EQ_INT(l.n, 2);
+     HT_EQ_INT(p.left, 2);
+@@ -144,7 +144,7 @@ static void test_jumps(void)
+     HlePusher p;
+     pusher(&p, 0);
+     Log l = { 0 };
+-    HlePbSink s = { &l, method, NULL, NULL, NULL };
++    HlePbSink s = { &l, method, NULL, NULL, NULL, NULL };
+     HT_EQ_INT(hle_pb_pusher_run(&p, 0xC08, fetch, NULL, &s), HLE_PB_OK);
+     HT_EQ_INT(l.n, 2);
+     HT_EQ_U32(l.v[0], 7);
+@@ -164,7 +164,7 @@ static void test_call_return(void)
+     HlePusher p;
+     pusher(&p, 0);
+     Log l = { 0 };
+-    HlePbSink s = { &l, method, NULL, NULL, NULL };
++    HlePbSink s = { &l, method, NULL, NULL, NULL, NULL };
+     HT_EQ_INT(hle_pb_pusher_run(&p, 0x00C, fetch, NULL, &s), HLE_PB_OK);
+     HT_EQ_INT(l.n, 2);
+     HT_EQ_U32(l.m[0], 0x0504);
+@@ -195,10 +195,10 @@ static void test_call_left_by_jump(void)
+     ram[0x800 / 4] = 0x00000008u | 1;               /* jump back after the second */
+     HlePusher p;
+     pusher(&p, 0);
+-    HlePbSink plain = { NULL, nop_method, NULL, NULL, NULL };
++    HlePbSink plain = { NULL, nop_method, NULL, NULL, NULL, NULL };
+     HT_EQ_INT(hle_pb_pusher_run(&p, 0x008, fetch, NULL, &plain), HLE_PB_ERR_CALL);
+     unsigned calls = 0;
+-    HlePbSink s = { &calls, nop_method, NULL, clear_sub, NULL };
++    HlePbSink s = { &calls, nop_method, NULL, clear_sub, NULL, NULL };
+     pusher(&p, 0);
+     HT_EQ_INT(hle_pb_pusher_run(&p, 0x008, fetch, NULL, &s), HLE_PB_OK);
+     HT_EQ_U32(p.get, 0x008);
+@@ -213,7 +213,7 @@ static void test_branch_errors(void)
+     HlePusher p;
+     pusher(&p, 0);
+     Log l = { 0 };
+-    HlePbSink s = { &l, method, NULL, NULL, NULL };
++    HlePbSink s = { &l, method, NULL, NULL, NULL, NULL };
+     HT_EQ_INT(hle_pb_pusher_run(&p, 0x40, fetch, NULL, &s), HLE_PB_ERR_CALL);
+     HT_EQ_U32(p.error_get, 0x100);
+     HT_EQ_INT(hle_pb_pusher_run(&p, 0x40, fetch, NULL, &s), HLE_PB_ERR_CALL);  /* sticky */
+@@ -246,7 +246,7 @@ static void test_budget(void)
+     pusher(&p, 0x100);
+     p.budget = 1000;
+     Log l = { 0 };
+-    HlePbSink s = { &l, method, NULL, NULL, NULL };
++    HlePbSink s = { &l, method, NULL, NULL, NULL, NULL };
+     HT_EQ_INT(hle_pb_pusher_run(&p, 0x40, fetch, NULL, &s), HLE_PB_ERR_LOOP);
+     HT_CHECK(p.words > 1000 && p.words <= 1004);
+     HT_EQ_U32(p.error_word, 0);
+@@ -266,7 +266,7 @@ static void test_limits(void)
+     HlePusher p;
+     pusher(&p, 0);
+     Log l = { 0 };
+-    HlePbSink s = { &l, method, NULL, NULL, NULL };
++    HlePbSink s = { &l, method, NULL, NULL, NULL, NULL };
+     HT_EQ_INT(hle_pb_pusher_run(&p, 0x40, fetch, NULL, &s), HLE_PB_ERR_LIMIT);
+ 
+     hle_pb_pusher_init(&p, 0, 0x1FFF);              /* an object of 8 KiB */
+@@ -290,7 +290,7 @@ static void test_stall(void)
+     HlePusher p;
+     pusher(&p, 0);
+     Log l = { .stall_at = 0x0100 };
+-    HlePbSink s = { &l, method, NULL, NULL, NULL };
++    HlePbSink s = { &l, method, NULL, NULL, NULL, NULL };
+     HT_EQ_INT(hle_pb_pusher_run(&p, 16, fetch, NULL, &s), HLE_PB_OK);
+     HT_EQ_U32(p.get, 8);
+     HT_EQ_INT(l.n, 1);
+@@ -308,7 +308,7 @@ static void test_hold(void)
+     HlePusher p;
+     pusher(&p, 0);
+     Log l = { .hold_at = 0x0204, .hold = true };
+-    HlePbSink s = { &l, method, NULL, NULL, NULL };
++    HlePbSink s = { &l, method, NULL, NULL, NULL, NULL };
+     HT_EQ_INT(hle_pb_pusher_run(&p, 12, fetch, NULL, &s), HLE_PB_OK);
+     HT_EQ_U32(p.get, 8);
+     HT_EQ_INT(l.n, 1);
+@@ -320,10 +320,63 @@ static void test_hold(void)
+     HT_EQ_U32(l.v[1], 2);
+ }
+ 
++/* Takes whole increasing packets that fit in what it is offered, except those
++ * to method 0x0300: the pusher's own path gets those, and branches. */
++static uint32_t packets(void *opaque, const uint32_t *w, uint32_t n, uint32_t *headers)
++{
++    uint32_t i = 0;
++    while (i < n && !(w[i] & 0xE0000003u)) {
++        const uint32_t c = w[i] >> 18 & 0x7FF, m = w[i] & 0x1FFC;
++        if (m == 0x0300 || c >= n - i) {
++            break;
++        }
++        for (uint32_t j = 0; j < c; j++) {
++            method(opaque, w[i] >> 13 & 7, m + 4 * j, w[i + 1 + j]);
++        }
++        ++*headers;
++        i += 1 + c;
++    }
++    return i;
++}
++
++/* The sink that takes packets sees what the one that doesn't sees, and the
++ * pusher counts the same; put stops both, inside a packet too. */
++static void test_packets(void)
++{
++    memset(ram, 0, sizeof(ram));
++    uint32_t *w = &ram[0];
++    unsigned n = 0;
++    w[n++] = hdr(1, 0x0200, 2), w[n++] = 1, w[n++] = 2;
++    w[n++] = hdr(0, 0x0300, 1), w[n++] = 3;
++    w[n++] = hdr(0, 0x0400, 0);
++    w[n++] = hdr_ni(0, 0x1818, 3), w[n++] = 4, w[n++] = 5, w[n++] = 6;
++    w[n++] = hdr(2, 0x0500, 1), w[n++] = 7;
++    w[n++] = 0x101;                                 /* a jump to 0x100 */
++    n = 0x40;
++    w[n++] = hdr(0, 0x0600, 4), w[n++] = 8, w[n++] = 9, w[n++] = 10, w[n++] = 11;
++    w[n++] = hdr(0, 0x0700, 1), w[n++] = 12;
++    const uint32_t puts[] = { 0x100 + 4 * 2, 0x100 + 4 * 5, 4 * n };
++    HlePusher a, b;
++    pusher(&a, 0);
++    pusher(&b, 0);
++    Log la = { 0 }, lb = { 0 };
++    HlePbSink sa = { &la, method, NULL, NULL, NULL, NULL }, sb = { &lb, method, NULL, NULL, NULL, packets };
++    for (unsigned i = 0; i < 3; i++) {
++        HT_EQ_INT(hle_pb_pusher_run(&a, puts[i], fetch, NULL, &sa), HLE_PB_OK);
++        HT_EQ_INT(hle_pb_pusher_run(&b, puts[i], fetch, NULL, &sb), HLE_PB_OK);
++        HT_EQ_U32(b.get, puts[i]);
++        HT_CHECK(memcmp(&la, &lb, sizeof(la)) == 0);
++        HT_CHECK(a.get == b.get && a.words == b.words && a.headers == b.headers && a.data == b.data &&
++                 a.left == b.left && a.branches == b.branches);
++    }
++    HT_EQ_INT(lb.n, 12);
++}
++
+ int main(void)
+ {
+     HT_RUN(test_increasing_and_noninc);
+     HT_RUN(test_batched_data);
++    HT_RUN(test_packets);
+     HT_RUN(test_packet_across_kicks);
+     HT_RUN(test_jumps);
+     HT_RUN(test_call_return);

@@ -1,0 +1,114 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Wait for swap blit submission before promoting display slot to front
+
+Ensure the Vulkan swap blit is submitted before marking a display slot
+ready for presentation, preventing old frames from popping in.
+
+---
+ hw/xbox/hle/vk/back.c    |  4 ++++
+ hw/xbox/hle/vk/display.c | 25 ++++++++++++++++++++-----
+ hw/xbox/hle/vk/display.h |  1 +
+ 3 files changed, 25 insertions(+), 5 deletions(-)
+
+diff --git a/hw/xbox/hle/vk/back.c b/hw/xbox/hle/vk/back.c
+index b2f4a13686..c21c163a8c 100644
+--- a/hw/xbox/hle/vk/back.c
++++ b/hw/xbox/hle/vk/back.c
+@@ -2217,6 +2217,7 @@ static void cmd_swap_present(const HleCmdSwap *c)
+                                               sh, ovl ? &ov : NULL, dst, dw, dh)) {
+             fh_copy(cb, dst, dw, dh);
+             submit(c->value);
++            hle_disp_end_write(slot);
+             g_back.st.swaps++;
+             return;
+         }
+@@ -2242,6 +2243,9 @@ static void cmd_swap_present(const HleCmdSwap *c)
+         fh_copy(cb, dst, dw, dh);
+     }
+     submit(c->value);
++    if (slot >= 0) {
++        hle_disp_end_write(slot);
++    }
+     g_back.st.swaps++;
+ }
+ 
+diff --git a/hw/xbox/hle/vk/display.c b/hw/xbox/hle/vk/display.c
+index ea64d476bf..1a6c7b42c0 100644
+--- a/hw/xbox/hle/vk/display.c
++++ b/hw/xbox/hle/vk/display.c
+@@ -19,6 +19,7 @@ typedef struct HleDispSlot {
+     VkDeviceMemory mem;
+     int state;
+     bool held;
++    bool written;               /* its copy submitted (hle_disp_end_write) */
+     uint32_t swap_id;
+     uint64_t value;
+     int64_t front_ns;           /* when it became the front image */
+@@ -240,13 +241,11 @@ int hle_disp_begin_write(uint32_t swap_id, uint64_t value)
+     if (pick >= 0) {
+         HleDispSlot *s = &g_disp.s[pick];
+         s->state = SLOT_PENDING;          /* reserved: nobody else picks it */
++        s->written = false;
+         s->swap_id = swap_id;
+         hle_hitch_frame(swap_id, HLE_FR_WRITE);
+         s->value = value;
+         g_disp.st.written++;
+-        if (g_disp.present_late && swap_id <= g_disp.want) {
+-            to_front(pick, swap_id);      /* presented already */
+-        }
+     } else if (g_disp.no_slot_logs++ < 8) {
+         hle_log("hakuX-lr-hle-back", "display: no free slot for swap %u (frame skipped)",
+                 swap_id);
+@@ -255,6 +254,22 @@ int hle_disp_begin_write(uint32_t swap_id, uint64_t value)
+     return pick;
+ }
+ 
++void hle_disp_end_write(int slot)
++{
++    if (slot < 0 || slot >= HLE_DISP_SLOTS || !g_disp.inited) {
++        return;
++    }
++    hle_mutex_lock(&g_disp.lock);
++    HleDispSlot *s = &g_disp.s[slot];
++    s->written = true;
++    if (g_disp.present_late && s->state != SLOT_FREE && s->state != SLOT_FRONT &&
++        s->swap_id <= g_disp.want) {
++        to_front(slot, s->swap_id);
++    }
++    hle_cond_broadcast(&g_disp.cond);
++    hle_mutex_unlock(&g_disp.lock);
++}
++
+ void hle_disp_on_complete(uint64_t completed)
+ {
+     if (!g_disp.inited) {
+@@ -287,7 +302,7 @@ bool hle_disp_present(uint32_t swap_id)
+     hle_mutex_lock(&g_disp.lock);
+     for (int i = 0; i < HLE_DISP_SLOTS; i++) {
+         HleDispSlot *s = &g_disp.s[i];
+-        if (s->state != SLOT_FREE && s->swap_id == swap_id) {
++        if (s->state != SLOT_FREE && s->written && s->swap_id == swap_id) {
+             to_front(i, swap_id);
+             found = true;
+             break;
+@@ -355,7 +370,7 @@ bool hle_disp_acquire(HleDispFrame *f)
+     hle_mutex_lock(&g_disp.lock);
+     for (int i = 0; i < HLE_DISP_SLOTS; i++) {
+         HleDispSlot *s = &g_disp.s[i];
+-        if (s->state == SLOT_FRONT && s->img) {
++        if (s->state == SLOT_FRONT && s->written && s->img) {
+             if (s->swap_id != g_disp.last_shown) {
+                 g_disp.last_shown = s->swap_id;
+                 shown = g_disp.last_shown;
+diff --git a/hw/xbox/hle/vk/display.h b/hw/xbox/hle/vk/display.h
+index 7e6e469db9..1404c98663 100644
+--- a/hw/xbox/hle/vk/display.h
++++ b/hw/xbox/hle/vk/display.h
+@@ -26,6 +26,7 @@ void hle_disp_setup(void);
+ int hle_disp_init(uint32_t w, uint32_t h);
+ void hle_disp_shutdown(void);
+ int hle_disp_begin_write(uint32_t swap_id, uint64_t value);
++void hle_disp_end_write(int slot);
+ void hle_disp_size(uint32_t *w, uint32_t *h);
+ /* Watcher thread. */
+ void hle_disp_on_complete(uint64_t completed);

@@ -1,0 +1,308 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Make x87 compares cheap in the reduced precision mode
+
+Compilers of the time turned every float comparison into FCOM(P), FNSTSW AX,
+TEST AH, imm and a jump. That took about 76 instructions here and takes about
+22 now; it was a fifth of the translated code's time in fights in Halo:
+- FNSTSW takes the condition bits from the compare in the same block instead of
+  storing and loading them, needs only the top of the stack instead of writing
+  the whole stack back, and leaves out the exception flags when the next
+  instruction to look at AX is a TEST of AH that masks them.
+- C0 is one condition instead of two.
+- A register popped before it was stored is not stored.
+- The parity of a TEST with an immediate folds only the bits it can have.
+
+---
+ FEXCore/Source/Interface/Core/JIT/ALUOps.cpp       |   26 ++++++++++----
+ FEXCore/Source/Interface/Core/Core.cpp             |    1 +
+ .../Interface/Core/OpcodeDispatcher/Flags.cpp      |    2 +
+ FEXCore/Source/Interface/IR/IR.json                |   12 +++++-
+ FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp |    1 +
+ FEXCore/Source/Interface/Core/OpcodeDispatcher.h   |   30 ++++++++++++++--
+ .../Source/Interface/Core/OpcodeDispatcher/X87.cpp |   38 ++++++++++++++++----
+ .../IR/Passes/x87StackOptimizationPass.cpp         |   12 ++++++
+ 8 files changed, 101 insertions(+), 21 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+@@ -393,13 +393,25 @@
+   auto Dest = GetReg(Node);
+ 
+   // Cascade to calculate parity of bottom 8-bits to bottom bit.
+-  eor(ARMEmitter::Size::i32Bit, TMP1, Raw, Raw, ARMEmitter::ShiftType::LSR, 4);
+-  eor(ARMEmitter::Size::i32Bit, TMP1, TMP1, TMP1, ARMEmitter::ShiftType::LSR, 2);
+-
+-  if (Op->Invert) {
+-    eon(ARMEmitter::Size::i32Bit, Dest, TMP1, TMP1, ARMEmitter::ShiftType::LSR, 1);
+-  } else {
+-    eor(ARMEmitter::Size::i32Bit, Dest, TMP1, TMP1, ARMEmitter::ShiftType::LSR, 1);
++  // haku: without the steps that have nothing to fold (TEST AH, 5 after a comparison leaves two bits).
++  auto Src = Raw;
++  uint32_t Bits = Op->Bits;
++  for (uint32_t Shift : {4, 2, 1}) {
++    const bool Last = ((Bits | (Bits >> Shift)) & ((1U << Shift) - 1) & ~1U) == 0;
++    if ((Bits >> Shift) == 0 && !(Last && Shift == 1 && Src == Raw)) {
++      continue;
++    }
++    Bits = (Bits | (Bits >> Shift)) & ((1U << Shift) - 1);
++    if (!Last) {
++      eor(ARMEmitter::Size::i32Bit, TMP1, Src, Src, ARMEmitter::ShiftType::LSR, Shift);
++      Src = TMP1;
++    } else if (Op->Invert) {
++      eon(ARMEmitter::Size::i32Bit, Dest, Src, Src, ARMEmitter::ShiftType::LSR, Shift);
++      break;
++    } else {
++      eor(ARMEmitter::Size::i32Bit, Dest, Src, Src, ARMEmitter::ShiftType::LSR, Shift);
++      break;
++    }
+   }
+ 
+   // The above sequence leaves garbage in the upper bits.
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -625,6 +625,7 @@
+ 
+         TableInfo = Block.DecodedInstructions[i].TableInfo;
+         DecodedInfo = &Block.DecodedInstructions[i];
++        Thread->OpDispatcher->InstsAfter = InstsInBlock - 1 - i; // haku
+ 
+ #ifdef ZYDIS_DISASSEMBLER
+         if (FEXCore::Config::Get_X86DISASSEMBLE()) {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Flags.cpp
+@@ -176,7 +176,7 @@
+   CurrentHeader->ReadsParity = true;
+ 
+   // Evaluate parity on the deferred raw value.
+-  return _Parity(GetRFLAG(FEXCore::X86State::RFLAG_PF_RAW_LOC), Mask, Invert);
++  return _Parity(GetRFLAG(FEXCore::X86State::RFLAG_PF_RAW_LOC), Mask, Invert, PFBits);
+ }
+ 
+ Ref OpDispatchBuilder::LoadAF() {
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -1192,8 +1192,8 @@
+                  "On FlagM2-less platforms, takes the inverted 1/0 overflow flag"],
+         "HasSideEffects": true
+       },
+-      "GPR = Parity GPR:$Raw, i1:$Mask, i1:$Invert": {
+-        "Desc": ["Calculates PF"],
++      "GPR = Parity GPR:$Raw, i1:$Mask, i1:$Invert, u8:$Bits{0xFF}": {
++        "Desc": ["Calculates PF", "haku: Bits are those Raw can have set"],
+         "DestSize": "OpSize::i32Bit"
+       },
+       "RmifNZCV GPR:$Src, u8:$Rotate, u8:$Mask": {
+@@ -2996,6 +2996,14 @@
+         ],
+         "X87": true,
+         "HasSideEffects": true,
++        "DestSize": "OpSize::i64Bit"
++      },
++      "GPR = StackTopValue": {
++        "Desc": [
++          "Returns the current stack top. haku: writes nothing back, unlike SyncStackToSlow."
++        ],
++        "X87": true,
++        "HasSideEffects": true,
+         "DestSize": "OpSize::i64Bit"
+       },
+       "StackForceSlow": {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -1002,6 +1002,7 @@
+     // If we know the result is always nonnegative, we can use a 32-bit test.
+     auto Res = _And(OpSize::i32Bit, Dest, Src);
+     CalculatePF(Res);
++    PFBits = Const & 0xFF;
+     SetNZ_ZeroCV(OpSize::i32Bit, Res);
+   } else {
+     HandleNZ00Write();
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -162,6 +162,8 @@
+     // MMX state is more work to initialize.
+     MMXState = MMXState_X87;
+     C1Clear = false;
++    X87CC = {};
++    PFBits = 0xFF;
+ 
+     // New block needs to reset segment telemetry.
+     SegmentsNeedReadCheck = ~0U;
+@@ -716,7 +718,7 @@
+   void VZEROOp(OpcodeArgs);
+ 
+   // X87 Ops
+-  Ref ReconstructFSW_Helper(Ref T = nullptr);
++  Ref ReconstructFSW_Helper(Ref T = nullptr, bool Exceptions = true);
+   // Returns new x87 stack top from FSW.
+   Ref ReconstructX87StateFromFSW_Helper(Ref FSW);
+   void FLD(OpcodeArgs, IR::OpSize Width);
+@@ -1467,9 +1469,22 @@
+   // INVERTED).
+   bool CFInverted {};
+ 
++public:
++  // haku: the instructions behind the one being translated, in its block. They follow it in memory.
++  size_t InstsAfter {};
++
++private:
+   // haku: the x87's C1 is known to be 0 (ClearX87C1).
+   bool C1Clear {};
+ 
++  // haku: the bits the raw parity value can have set.
++  uint8_t PFBits = 0xFF;
++
++  // haku: C0, C2 and C3 as this block's last compare left them, while nothing else has set them.
++  struct {
++    Ref C0, C2, C3;
++  } X87CC {};
++
+   // FEX convention for CF at the end of blocks: INVERTED.
+   const bool CFInvertedABI {true};
+ 
+@@ -1981,6 +1996,9 @@
+   void SetRFLAG(Ref Value, unsigned BitOffset, unsigned ValueOffset = 0, bool MustMask = false) {
+     if (BitOffset == FEXCore::X86State::X87FLAG_C1_LOC) {
+       C1Clear = false;
++    } else if (BitOffset == FEXCore::X86State::X87FLAG_C0_LOC || BitOffset == FEXCore::X86State::X87FLAG_C2_LOC ||
++               BitOffset == FEXCore::X86State::X87FLAG_C3_LOC) {
++      X87CC = {};
+     }
+ 
+     if (IsNZCV(BitOffset)) {
+@@ -1993,6 +2011,7 @@
+     }
+ 
+     if (BitOffset == FEXCore::X86State::RFLAG_PF_RAW_LOC) {
++      PFBits = 0xFF;
+       StoreRegister(Core::CPUState::PF_AS_GREG, false, Value);
+     } else if (BitOffset == FEXCore::X86State::RFLAG_AF_RAW_LOC) {
+       StoreRegister(Core::CPUState::AF_AS_GREG, false, Value);
+@@ -2431,11 +2450,15 @@
+     }
+ 
+     // CF is inverted after FCMP
+-    Ref C = _NZCVSelect01(CondForNZCVBit(FEXCore::X86State::RFLAG_CF_RAW_LOC, true));
++    // haku: after the host's own compare (the reduced x87's) "less or unordered" is one condition.
++    const bool OneCond = ReducedPrecisionMode && !CTX->HostFeatures.SupportsFlagM2;
++    Ref C = _NZCVSelect01(OneCond ? CondClass::SLT : CondForNZCVBit(FEXCore::X86State::RFLAG_CF_RAW_LOC, true));
+     Ref Z = _NZCVSelect01(CondForNZCVBit(FEXCore::X86State::RFLAG_ZF_RAW_LOC, false));
+ 
+     if (!CTX->HostFeatures.SupportsFlagM2) {
+-      C = _Or(OpSize::i32Bit, C, V);
++      if (!OneCond) {
++        C = _Or(OpSize::i32Bit, C, V);
++      }
+       Z = _Or(OpSize::i32Bit, Z, V);
+     }
+ 
+@@ -2443,6 +2466,7 @@
+     ClearX87C1();
+     SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(V);
+     SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(Z);
++    X87CC = {C, V, Z};
+   }
+ 
+   // Helper to store a variable shift and calculate its flags for a variable
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
+@@ -788,24 +788,32 @@
+ // C3 is 1 bit at bit 14.
+ // Optionally we can pass a pre calculated value for Top, otherwise we calculate it
+ // during the function runtime.
+-Ref OpDispatchBuilder::ReconstructFSW_Helper(Ref T) {
++// haku: Exceptions false leaves out the exception flags (bits 0 to 7).
++Ref OpDispatchBuilder::ReconstructFSW_Helper(Ref T, bool Exceptions) {
+   // Start with the top value
+   auto Top = T ? T : GetX87Top();
+   Ref FSW = _Lshl(OpSize::i64Bit, Top, Constant(11));
+ 
+   // We must construct the FSW from our various bits
+-  auto C0 = GetRFLAG(FEXCore::X86State::X87FLAG_C0_LOC);
++  // haku: the condition bits from the compare itself, where it is in this block.
++  auto C0 = X87CC.C0 ? X87CC.C0 : GetRFLAG(FEXCore::X86State::X87FLAG_C0_LOC);
+   FSW = _Orlshl(OpSize::i64Bit, FSW, C0, 8);
+ 
+-  auto C1 = GetRFLAG(FEXCore::X86State::X87FLAG_C1_LOC);
+-  FSW = _Orlshl(OpSize::i64Bit, FSW, C1, 9);
++  if (!C1Clear || !ReducedPrecisionMode) {
++    auto C1 = GetRFLAG(FEXCore::X86State::X87FLAG_C1_LOC);
++    FSW = _Orlshl(OpSize::i64Bit, FSW, C1, 9);
++  }
+ 
+-  auto C2 = GetRFLAG(FEXCore::X86State::X87FLAG_C2_LOC);
++  auto C2 = X87CC.C2 ? X87CC.C2 : GetRFLAG(FEXCore::X86State::X87FLAG_C2_LOC);
+   FSW = _Orlshl(OpSize::i64Bit, FSW, C2, 10);
+ 
+-  auto C3 = GetRFLAG(FEXCore::X86State::X87FLAG_C3_LOC);
++  auto C3 = X87CC.C3 ? X87CC.C3 : GetRFLAG(FEXCore::X86State::X87FLAG_C3_LOC);
+   FSW = _Orlshl(OpSize::i64Bit, FSW, C3, 14);
+ 
++  if (!Exceptions) {
++    return FSW;
++  }
++
+   auto IE = GetRFLAG(FEXCore::X86State::X87FLAG_IE_LOC);
+   FSW = _Or(OpSize::i64Bit, FSW, IE);
+ 
+@@ -850,8 +858,22 @@
+ // There's no load Status Word instruction but you can load it through frstor
+ // or fldenv.
+ void OpDispatchBuilder::X87FNSTSW(OpcodeArgs, bool DestRAX) {
+-  Ref TopValue = _SyncStackToSlow();
+-  Ref StatusWord = ReconstructFSW_Helper(TopValue);
++  // haku: a compiled comparison is FCOM, FNSTSW AX, TEST AH with FSTPs in between at most: it
++  // looks at the condition bits in AH and nothing at the exception flags in AL.
++  bool Compare = false;
++  if (DestRAX && ReducedPrecisionMode) {
++    for (size_t i = 1; i <= std::min<size_t>(InstsAfter, 3) && !Compare; ++i) {
++      const auto& Next = Op[i];
++      const std::string_view Name = Next.TableInfo && Next.TableInfo->Name ? Next.TableInfo->Name : "";
++      if (Name == "TEST" && Next.Dest.IsGPR() && Next.Dest.Data.GPR.GPR == X86State::REG_RAX && Next.Dest.Data.GPR.HighBits &&
++          (Next.Src[0].IsLiteral() || Next.Src[1].IsLiteral())) {
++        Compare = true;
++      } else if (Name != "FSTP") {
++        break;
++      }
++    }
++  }
++  Ref StatusWord = ReconstructFSW_Helper(_StackTopValue(), !Compare);
+   if (DestRAX) {
+     StoreGPRRegister(X86State::REG_RAX, StatusWord, OpSize::i16Bit);
+   } else {
+diff --git a/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp b/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
+--- a/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
+@@ -806,6 +806,11 @@
+ 
+   if (InvalidateTag) {
+     SetX87ValidTag(0, false);
++    if (ReducedPrecisionMode && FlushValuesPending[0]) {
++      // haku: an empty register's value isn't written, as on the fast path (FSTP ST(0) drops one)
++      FlushValuesPending[0] = false;
++      TopValueCache[0] = nullptr;
++    }
+   }
+ 
+   // Pop the top of the x87 stack
+@@ -1425,6 +1430,13 @@
+         break;
+       }
+ 
++      case OP_STACKTOPVALUE: {
++        // haku: the registers stay where they are, the block's end or the next SyncStackToSlow writes them
++        const auto Offset = SlowPath ? 0 : StackData.TopOffset;
++        IREmit->ReplaceUsesWithAfter(CodeNode, GetOffsetTopWithCache_Slow(Offset, true), CodeNode);
++        break;
++      }
++
+       case OP_STACKFORCESLOW: {
+         MigrateToSlowPathIf(true);
+         InvalidateCachedRegs();

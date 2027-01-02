@@ -1,0 +1,176 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Re-enable Mali-G31 Bifrost IDVS and narrow vertex color varyings
+
+Omit gl_PointSize on non-point draws so Mali-G31 Bifrost keeps
+Index-Driven Vertex Shading enabled, use mediump for color varyings,
+and skip 8-bit color rounding while keeping NV2A subpixel snap intact.
+
+---
+ hw/xbox/hle/shader/ff_gen.c |  7 +++++--
+ hw/xbox/hle/shader/psh.c    |  5 +++++
+ hw/xbox/hle/shader/psh.h    |  1 +
+ hw/xbox/hle/shader/vsh.c    | 38 ++++++++++++++++++++++++--------------
+ hw/xbox/hle/shader/vsh.h    |  2 ++
+ hw/xbox/hle/vk/draw.c       |  1 +
+ 6 files changed, 38 insertions(+), 16 deletions(-)
+
+diff --git a/hw/xbox/hle/shader/ff_gen.c b/hw/xbox/hle/shader/ff_gen.c
+index d6cda9c187..3d68e599d1 100644
+--- a/hw/xbox/hle/shader/ff_gen.c
++++ b/hw/xbox/hle/shader/ff_gen.c
+@@ -14,6 +14,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include "hw/xbox/hle/shader/ff.h"
++#include "hw/xbox/hle/shader/psh.h"
+ 
+ typedef struct Buf {
+     char *p;
+@@ -264,8 +265,10 @@ size_t hle_ff_vs_glsl(const HleFfVsKey *k, char *buf, size_t cap)
+             (k->fvf & HLE_FVF_SPECULAR) ? "iSpecular" : "vec4(0.0)");
+     }
+     /* bytes on the NV2A, rounded before they are interpolated (vsh.c) */
+-    put(&b, "  vDiffuse = floor(vDiffuse * 255.0 + 0.5) / 255.0;\n"
+-            "  vSpecular = floor(vSpecular * 255.0 + 0.5) / 255.0;\n");
++    if (hle_psh_precise()) {
++        put(&b, "  vDiffuse = floor(vDiffuse * 255.0 + 0.5) / 255.0;\n"
++                "  vSpecular = floor(vSpecular * 255.0 + 0.5) / 255.0;\n");
++    }
+     /* fog coordinate: the fog factor (specular alpha) or the distance the
+      * pixel side turns into one; pre-transformed vertices: their w */
+     const char *spec_a = (k->fvf & HLE_FVF_SPECULAR) ? "iSpecular.a" : "1.0";
+diff --git a/hw/xbox/hle/shader/psh.c b/hw/xbox/hle/shader/psh.c
+index 68d260177e..f838caf315 100644
+--- a/hw/xbox/hle/shader/psh.c
++++ b/hw/xbox/hle/shader/psh.c
+@@ -46,6 +46,11 @@ void hle_psh_set_precision(bool enabled)
+     g_precise_combiners = enabled;
+ }
+ 
++bool hle_psh_precise(void)
++{
++    return g_precise_combiners;
++}
++
+ static void put(Buf *b, const char *fmt, ...)
+ {
+     va_list ap;
+diff --git a/hw/xbox/hle/shader/psh.h b/hw/xbox/hle/shader/psh.h
+index e1a3f578c7..bd2a547450 100644
+--- a/hw/xbox/hle/shader/psh.h
++++ b/hw/xbox/hle/shader/psh.h
+@@ -191,6 +191,7 @@ void hle_psh_aa_key(HlePshKey *k, uint32_t aactl, uint32_t xs, uint32_t ys, bool
+ 
+ /* Configure precision before starting a game. Shader keys record the mode. */
+ void hle_psh_set_precision(bool enabled);
++bool hle_psh_precise(void);
+ 
+ /* Key from the render-state array (rs[0..56] = the pixel-shader block). */
+ void hle_psh_key(const uint32_t *rs, HlePshKey *k);
+diff --git a/hw/xbox/hle/shader/vsh.c b/hw/xbox/hle/shader/vsh.c
+index 84454f1ba3..d7f829fb94 100644
+--- a/hw/xbox/hle/shader/vsh.c
++++ b/hw/xbox/hle/shader/vsh.c
+@@ -21,6 +21,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include "hw/xbox/hle/shader/ff.h"
++#include "hw/xbox/hle/shader/psh.h"
+ #include "hw/xbox/hle/shader/vsh.h"
+ #include "subprojects/nv2a_vsh_cpu/src/nv2a_vsh_disassembler.h"
+ 
+@@ -231,15 +232,18 @@ static void head(Buf *bp, const HleVshKey *k)
+                 (k->cmp_mask >> i) & 1 ? "uvec2" : (k->int_mask >> i) & 1 ? "ivec4" : "vec4", i);
+         }
+     }
+-    put(&b, "layout(location = 0) %sout vec4 vDiffuse;\n"
+-            "layout(location = 1) %sout vec4 vSpecular;\n"
++    const bool precise = hle_psh_precise();
++    const char *mp = precise ? "" : "mediump ";
++    put(&b, "layout(location = 0) %sout %svec4 vDiffuse;\n"
++            "layout(location = 1) %sout %svec4 vSpecular;\n"
+             "layout(location = 2) %sout vec4 vTex0;\n"
+             "layout(location = 3) %sout vec4 vTex1;\n"
+             "layout(location = 4) %sout vec4 vTex2;\n"
+             "layout(location = 5) %sout vec4 vTex3;\n"
+             "layout(location = 6) %sout float vFog;\n"
+-            "layout(location = 7) %sout vec4 vBack0;\n"
+-            "layout(location = 8) %sout vec4 vBack1;\n", interp, interp, np, np, np, np, np, interp, interp);
++            "layout(location = 7) %sout %svec4 vBack0;\n"
++            "layout(location = 8) %sout %svec4 vBack1;\n",
++            interp, mp, interp, mp, np, np, np, np, np, interp, mp, interp, mp);
+     if (k->wbuf) {      /* W-buffering: perspective-correct w for the depth */
+         put(&b, "layout(location = 9) %sout float vW;\n", k->wbuf == 2 ? "noperspective " : "");
+     }
+@@ -366,10 +370,12 @@ static void tail(Buf *bp, const HleVshKey *k, bool fogw)
+      * interpolated (nxdk_pgraph_tests' Alpha func: a quad's alpha from 0.495
+      * to 0.505 is 126 to 129 across it, EQUAL to 127 from a sixth of the way
+      * to half, not from a tenth) */
+-    put(&b, "  vDiffuse = floor(vDiffuse * 255.0 + 0.5) / 255.0;\n"
+-            "  vSpecular = floor(vSpecular * 255.0 + 0.5) / 255.0;\n"
+-            "  vBack0 = floor(vBack0 * 255.0 + 0.5) / 255.0;\n"
+-            "  vBack1 = floor(vBack1 * 255.0 + 0.5) / 255.0;\n");
++    if (hle_psh_precise()) {
++        put(&b, "  vDiffuse = floor(vDiffuse * 255.0 + 0.5) / 255.0;\n"
++                "  vSpecular = floor(vSpecular * 255.0 + 0.5) / 255.0;\n"
++                "  vBack0 = floor(vBack0 * 255.0 + 0.5) / 255.0;\n"
++                "  vBack1 = floor(vBack1 * 255.0 + 0.5) / 255.0;\n");
++    }
+     /* A program that leaves oFog alone is not fogged: Halo draws its Bink
+      * movies with fog enabled through a program writing no oFog, and they
+      * show on the console. Unfogged is factor 1 under FOGTABLEMODE NONE
+@@ -387,10 +393,14 @@ static void tail(Buf *bp, const HleVshKey *k, bool fogw)
+     } else {
+         put(&b, "  vFog = %s;\n", k->fog_table ? "0.0" : "1.0");
+     }
+-    /* On Xbox, oPts controls size only when point params are enabled. */
+-    put(&b, "  gl_PointSize = (vpsz.y != 0.0 ? max(oPts.x, 1.0) : max(vpsz.x, 1.0)) *\n"
+-            "                 float(max((pc.flags >> 16) & 255u, 1u));\n"
+-            /* screen space -> clip space (the NV2A rasterizer's subpixel
++    /* On Xbox, oPts controls size only when point params are enabled.
++     * Emit gl_PointSize only for point draws so Mali Bifrost keeps IDVS
++     * position/varying splitting enabled on triangle draws. */
++    if (k->points) {
++        put(&b, "  gl_PointSize = (vpsz.y != 0.0 ? max(oPts.x, 1.0) : max(vpsz.x, 1.0)) *\n"
++                "                 float(max((pc.flags >> 16) & 255u, 1u));\n");
++    }
++    put(&b, /* screen space -> clip space (the NV2A rasterizer's subpixel
+              * placement, ff.h) */
+             "  float w = oPos.w;\n"
+             "  if (w == 0.0) w = 1.0;\n"
+@@ -398,8 +408,8 @@ static void tail(Buf *bp, const HleVshKey *k, bool fogw)
+              * pass-through takes RCP of rhw, and rhw 0 (Otogi's title art)
+              * would make w +inf and drop the primitive */
+             "  if (isinf(w)) w = w > 0.0 ? uintBitsToFloat(0x5F800000u) : uintBitsToFloat(0xDF800000u);\n"
+-            "  vec2 scr = oPos.xy;\n"
+-            HLE_SUBPIXEL_GLSL("scr")
++            "  vec2 scr = oPos.xy;\n");
++    put(&b, HLE_SUBPIXEL_GLSL("scr")
+             HLE_TEXEL_EDGE_GLSL("scr")
+             "  vec2 ndc = scr * pc.vp + vec2(-1.0, 1.0);\n");
+     /* The NV2A clips on the depth it tests: under W-buffering that is w (the
+diff --git a/hw/xbox/hle/shader/vsh.h b/hw/xbox/hle/shader/vsh.h
+index 162494c3bf..ddf3595488 100644
+--- a/hw/xbox/hle/shader/vsh.h
++++ b/hw/xbox/hle/shader/vsh.h
+@@ -46,6 +46,8 @@ typedef struct HleVshKey {
+     uint8_t spec_a1;            /* oD1 / oB1 alpha read as 1 (LIGHT_CONTROL's alpha
+                                    not from the material specular; in the padding too:
+                                    recorded keys keep their bytes' meaning) */
++    uint8_t points;             /* point topology: emit gl_PointSize (omitting it on
++                                   triangles enables Mali Bifrost IDVS split) */
+ } HleVshKey;
+ 
+ /* Floats of a vertex whose address isn't a multiple of 4 (Fable's ground: 14
+diff --git a/hw/xbox/hle/vk/draw.c b/hw/xbox/hle/vk/draw.c
+index 778da99376..8b88588538 100644
+--- a/hw/xbox/hle/vk/draw.c
++++ b/hw/xbox/hle/vk/draw.c
+@@ -5224,6 +5224,7 @@ static void draw_faces(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id,
+         k.vk.spec_a1 = (s->spec & 3) == 1;
+         /* (the mode itself: 1 EXP, 2 EXP2, 3 LINEAR) */
+         k.vk.fog_table = s->rs[RS_FOGENABLE] ? s->rs[RS_FOGTABLEMODE] & 3 : 0;
++        k.vk.points = points;
+     }
+     if (!s->psh) {
+         k.ps.alpha_test = s->rs[RS_ALPHATESTENABLE] != 0;

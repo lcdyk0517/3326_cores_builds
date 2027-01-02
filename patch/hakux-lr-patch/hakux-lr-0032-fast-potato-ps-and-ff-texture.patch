@@ -1,0 +1,165 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Use mediump and plain texture lookups in Potato fragment shaders
+
+Emit mediump outputs and plain texture() calls in ff_gen.c and use
+direct projective division in psh.c under Potato mode.
+
+---
+ hw/xbox/hle/shader/ff_gen.c | 79 ++++++++++++++++++++++++++++++++-------------
+ hw/xbox/hle/shader/psh.c    |  4 +--
+ 2 files changed, 58 insertions(+), 25 deletions(-)
+
+diff --git a/hw/xbox/hle/shader/ff_gen.c b/hw/xbox/hle/shader/ff_gen.c
+index 3d68e599d1..221f2e59ff 100644
+--- a/hw/xbox/hle/shader/ff_gen.c
++++ b/hw/xbox/hle/shader/ff_gen.c
+@@ -499,12 +499,14 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
+     Buf b = { buf, cap, 0, false };
+     const char *interp = (k->flat & 1) ? "flat " : (k->flat & 2) ? "noperspective " : "";
+     const char *np = (k->flat & 2) ? "noperspective " : "";
+-    put(&b, "#version 450\n#extension GL_EXT_nonuniform_qualifier : require\n%s%s",
++    const bool precise = hle_psh_precise();
++    put(&b, "#version 450\n#extension GL_EXT_nonuniform_qualifier : require\n%s%s%s",
++        precise ? "#define MP\n" : "#define MP mediump\n",
+         k->poly_smooth ? HLE_BARY_EXT_GLSL : "", hle_push_glsl());
+-    put(&b, "layout(set = 0, binding = 0) uniform texture2D uTex2D[];\n"
++    put(&b, "layout(set = 0, binding = 0) MP uniform texture2D uTex2D[];\n"
+             "layout(set = 0, binding = 1) uniform sampler uSmp[];\n");
+-    put(&b, "layout(location = 0) %sin vec4 vDiffuse;\n", interp);
+-    put(&b, "layout(location = 1) %sin vec4 vSpecular;\n", interp);
++    put(&b, "layout(location = 0) %sin MP vec4 vDiffuse;\n", interp);
++    put(&b, "layout(location = 1) %sin MP vec4 vSpecular;\n", interp);
+     for (unsigned s = 0; s < k->nstages; s++) {
+         if (k->st[s].texture) {
+             put(&b, "layout(location = %u) %sin vec4 vTex%u;\n", 2 + s, np, s);
+@@ -516,7 +518,8 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
+     if (k->wbuf) {
+         put(&b, k->wbuf == 2 ? HLE_ZLIN_IN_GLSL : HLE_WBUF_IN_GLSL);
+     }
+-    put(&b, "layout(location = 0) out vec4 oColor;\n" HLE_NVPROJ_GLSL);
++    put(&b, "layout(location = 0) out MP vec4 oColor;\n%s",
++        HLE_NVPROJ_GLSL);
+     if (k->sblend || (k->fbfetch & ~HLE_FB_ZEQ)) {
+         put(&b, "layout(input_attachment_index = 0, set = 2, binding = 0) "
+                 "uniform subpassInput uFb;\n");
+@@ -524,7 +527,7 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
+     if (k->fbfetch & HLE_FB_ZEQ) {
+         put(&b, HLE_ZEQ_DECL_GLSL);
+     }
+-    put(&b, "void main() {\n  vec4 cur = vDiffuse, tmp = vec4(0.0), r;\n");
++    put(&b, "void main() {\n  MP vec4 cur = vDiffuse, tmp = vec4(0.0), r;\n");
+     if (k->poly_smooth) {
+         put(&b, HLE_POLY_COVER_GLSL);
+     }
+@@ -536,14 +539,42 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
+         if (st->texture && ((k->fbfetch >> s) & 1)) {
+             /* the target drawn into: this pixel as the earlier draws left it
+              * (an 8-bit target holds blue: back to its colour) */
+-            put(&b, "  vec4 t%u = subpassLoad(uFb)%s;\n", s, k->out_bgra ? ".bgra" : "");
++            put(&b, "  MP vec4 t%u = subpassLoad(uFb)%s;\n", s, k->out_bgra ? ".bgra" : "");
+             if (st->alpha_kill) {
+                 put(&b, "  if (t%u.a == 0.0) discard;\n", s);
+             }
+         } else if (st->texture) {
+             /* Xbox linear (non-swizzled) textures use texel coordinates */
++            const bool fast_tex = !precise && !(s == 0 && k->point_sprite) && (st->texture & 6) == 0;
+             if (s == 0 && k->point_sprite) {
+                 put(&b, "  vec2 uv0 = gl_PointCoord;\n");
++            } else if (fast_tex) {
++                put(&b, "  vec2 uv%u = nvproj(vTex%u).xy;\n"
++                        "  if ((pc.flags & %uu) != 0u) uv%u /= vec2(textureSize(sampler2D("
++                        "uTex2D[nonuniformEXT(pc.tex[%u] & 0xFFFFu)], uSmp[0]), 0)) /\n"
++                        "      ((pc.flags & %uu) != 0u ? float(pc.flags >> 24) : 1.0);\n"
++                        "  MP vec4 t%u;\n"
++                        "  if ((pc.flags & %uu) == 0u) {\n"
++                        "    t%u = texture(sampler2D(uTex2D[nonuniformEXT(pc.tex[%u] & 0xFFFFu)], "
++                        "uSmp[nonuniformEXT(pc.tex[%u] >> 16)]), uv%u);\n"
++                        "  } else {\n"
++                        "    vec2 g%ux = dFdx(uv%u), g%uy = dFdy(uv%u);\n"
++                        "    vec2 sz = vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(pc.tex[%u] & 0xFFFFu)], uSmp[0]), 0));\n"
++                        "    float sc = float(pc.flags >> 24), rs = float(max((pc.flags >> 16) & 255u, 1u));\n"
++                        "    if ((pc.flags & %uu) != 0u) {\n"
++                        "      vec2 fj = mod(floor(gl_FragCoord.xy), rs);\n"
++                        "      vec2 u0 = uv%u - g%ux * fj.x - g%uy * fj.y;\n"
++                        "      uv%u = (floor(u0 * sz / sc + 0.000244140625) * sc + 0.5) / sz + (uv%u - u0);\n"
++                        "    } else {\n"
++                        "      uv%u -= (0.5 * sc - 0.5) / sz;\n"
++                        "    }\n"
++                        "    t%u = textureGrad(sampler2D(uTex2D[nonuniformEXT(pc.tex[%u] & 0xFFFFu)], "
++                        "uSmp[nonuniformEXT(pc.tex[%u] >> 16)]), uv%u, g%ux, g%uy);\n"
++                        "  }\n",
++                    s, s, 1u << s, s, s, 256u << s, s, 256u << s,
++                    s, s, s, s,
++                    s, s, s, s, s, 16u << s, s, s, s, s, s, s,
++                    s, s, s, s, s, s);
+             } else {
+                 put(&b, "  vec2 uv%u = nvproj(vTex%u).xy;\n"
+                         "  if ((pc.flags & %uu) != 0u) uv%u /= vec2(textureSize(sampler2D("
+@@ -569,27 +600,29 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
+                         "  }\n",
+                     s, s, 1u << s, s, s, 256u << s, s, s, s, s, 256u << s, s, 16u << s, s, s, s, s, s, s);
+             }
+-            /* Use unclamped gradients for LOD and keep nearest samples inside the texture. */
+-            if (st->texture & 2) {
+-                put(&b, "  uv%u.x = clamp(uv%u.x, 0.0, 0.99999994);\n", s, s);
+-            }
+-            if (st->texture & 4) {
+-                put(&b, "  uv%u.y = clamp(uv%u.y, 0.0, 0.99999994);\n", s, s);
+-            }
+-            if (!(s == 0 && k->point_sprite)) {
+-                put(&b, "  vec4 t%u = textureGrad(sampler2D(uTex2D[nonuniformEXT(pc.tex[%u] & 0xFFFFu)], "
+-                        "uSmp[nonuniformEXT(pc.tex[%u] >> 16)]), uv%u, g%ux, g%uy);\n",
+-                    s, s, s, s, s, s);
+-            } else {
+-                put(&b, "  vec4 t%u = texture(sampler2D(uTex2D[nonuniformEXT(pc.tex[%u] & 0xFFFFu)], "
+-                        "uSmp[nonuniformEXT(pc.tex[%u] >> 16)]), uv%u);\n",
+-                    s, s, s, s);
++            if (!fast_tex) {
++                /* Use unclamped gradients for LOD and keep nearest samples inside the texture. */
++                if (st->texture & 2) {
++                    put(&b, "  uv%u.x = clamp(uv%u.x, 0.0, 0.99999994);\n", s, s);
++                }
++                if (st->texture & 4) {
++                    put(&b, "  uv%u.y = clamp(uv%u.y, 0.0, 0.99999994);\n", s, s);
++                }
++                if (!(s == 0 && k->point_sprite)) {
++                    put(&b, "  MP vec4 t%u = textureGrad(sampler2D(uTex2D[nonuniformEXT(pc.tex[%u] & 0xFFFFu)], "
++                            "uSmp[nonuniformEXT(pc.tex[%u] >> 16)]), uv%u, g%ux, g%uy);\n",
++                        s, s, s, s, s, s);
++                } else {
++                    put(&b, "  MP vec4 t%u = texture(sampler2D(uTex2D[nonuniformEXT(pc.tex[%u] & 0xFFFFu)], "
++                            "uSmp[nonuniformEXT(pc.tex[%u] >> 16)]), uv%u);\n",
++                        s, s, s, s);
++                }
+             }
+             if (st->alpha_kill) {               /* D3DTSS_ALPHAKILL */
+                 put(&b, "  if (t%u.a == 0.0) discard;\n", s);
+             }
+         } else {
+-            put(&b, "  vec4 t%u = vec4(1.0);\n", s);
++            put(&b, "  MP vec4 t%u = vec4(1.0);\n", s);
+         }
+         put(&b, "  r.rgb = (");
+         if (st->unset &&
+diff --git a/hw/xbox/hle/shader/psh.c b/hw/xbox/hle/shader/psh.c
+index f838caf315..ba2203204e 100644
+--- a/hw/xbox/hle/shader/psh.c
++++ b/hw/xbox/hle/shader/psh.c
+@@ -879,8 +879,7 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
+             "%s%s%s%s"
+             "layout(location = 0) out MP vec4 oColor;\n"
+             "MP vec4 col(uint c) { return unpackUnorm4x8(c).zyxw; }\n"
+-            HLE_NVPROJ_GLSL
+-            "%s%s"
++            "%s%s%s"
+             /* Xbox linear (non-swizzled) textures use texel coordinates */
+             "MPT vec4 samp(uint s, vec2 uv) {\n"
+             "  uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0xFFu;\n"
+@@ -997,6 +996,7 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
+             "layout(input_attachment_index = 0, set = 2, binding = 0) "
+             "uniform subpassInput uFb;\n" : "",
+         k->fbfetch & HLE_FB_ZEQ ? HLE_ZEQ_DECL_GLSL : "",
++        HLE_NVPROJ_GLSL,
+         /* Keep filtering within the linear texture's bounds. */
+         k->vol & (HLE_PSH_RECT | HLE_PSH_RECTS) ? HLE_NVRECT_GLSL : "", glc,
+         k->vol & HLE_PSH_RECTS ?

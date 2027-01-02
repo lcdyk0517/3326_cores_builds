@@ -1,0 +1,1296 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Order the translated code for in-order CPUs
+
+x86 compilers left the order of instructions to the CPU, but a Cortex-A35 waits
+for every result that is not there yet: more than half of the time in float
+code. Move loads and independent operations into those waits. Also leave out
+conversions between float and double for x87 code that runs in single
+precision.
+
+---
+ FEXCore/Source/CMakeLists.txt                      |    1 
+ FEXCore/Source/Interface/Context/Context.h         |    7 
+ FEXCore/Source/Interface/Core/Core.cpp             |   28 +
+ FEXCore/Source/Interface/Core/JIT/DebugData.h      |    9 
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp          |    2 
+ FEXCore/Source/Interface/Core/JIT/MiscOps.cpp      |    2 
+ FEXCore/Source/Interface/IR/IR.json                |    7 
+ FEXCore/Source/Interface/IR/PassManager.cpp        |    1 
+ FEXCore/Source/Interface/IR/Passes.h               |    1 
+ .../Interface/IR/Passes/InstructionScheduling.cpp  |  874 ++++++++++++++++++++
+ .../IR/Passes/x87StackOptimizationPass.cpp         |  120 +++
+ FEXCore/include/FEXCore/Core/Context.h             |    5 
+ 12 files changed, 1038 insertions(+), 19 deletions(-)
+
+diff --git a/FEXCore/Source/CMakeLists.txt b/FEXCore/Source/CMakeLists.txt
+index 61385d2..cf2fb32 100644
+--- a/FEXCore/Source/CMakeLists.txt
++++ b/FEXCore/Source/CMakeLists.txt
+@@ -66,6 +66,7 @@ set(SRCS
+   Interface/IR/Passes/IRDumperPass.cpp
+   Interface/IR/Passes/IRValidation.cpp
+   Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++  Interface/IR/Passes/InstructionScheduling.cpp
+   Interface/IR/Passes/RegisterAllocationPass.cpp
+   Interface/IR/Passes/x87StackOptimizationPass.cpp
+   Utils/LongJump.cpp
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 0474509..89ab697 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -154,6 +154,13 @@ public:
+   const CPU::CPUBackend::JITCodeHeader* FindBlockHeader(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC);
+ 
+   uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
++  uint64_t AccessRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
++  bool IsSingleInstAt(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) override;
++  struct GuestRIPs {
++    uint64_t Resume;
++    uint64_t Access;
++  };
++  GuestRIPs FindRIPs(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC);
+   uint32_t ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs, uint64_t PSTATE) override;
+   void SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) override;
+ 
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index b4f4049..d537343 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -190,7 +190,21 @@ uint64_t ContextImpl::GetGuestBlockEntry(FEXCore::Core::InternalThreadState* Thr
+   return InlineTail ? InlineTail->RIP : 0;
+ }
+ 
++bool ContextImpl::IsSingleInstAt(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
++  const auto* InlineHeader = FindBlockHeader(Thread, HostPC);
++  return InlineHeader &&
++         reinterpret_cast<const CPU::CPUBackend::JITCodeTail*>(reinterpret_cast<uint64_t>(InlineHeader) + InlineHeader->OffsetToBlockTail)->SingleInst;
++}
++
+ uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
++  return FindRIPs(Thread, HostPC).Resume;
++}
++
++uint64_t ContextImpl::AccessRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
++  return FindRIPs(Thread, HostPC).Access;
++}
++
++ContextImpl::GuestRIPs ContextImpl::FindRIPs(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+   const auto Frame = Thread->CurrentFrame;
+   const auto* InlineHeader = FindBlockHeader(Thread, HostPC);
+ 
+@@ -209,25 +223,30 @@ uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* T
+       // Reconstruct RIP from JIT entries for this block.
+       uint64_t StartingHostPC = BlockBegin;
+       uint64_t StartingGuestRIP = InlineTail->RIP;
++      uint64_t AccessRIP = StartingGuestRIP;
+ 
+       for (uint32_t i = 0; i < InlineTail->NumberOfRIPEntries; ++i) {
+         auto Offset = FEXCore::Utils::vl64pair::Decode(RIPEntry);
+         RIPEntry += Offset.Size;
+         if (HostPC >= (StartingHostPC + Offset.IntegerARMPC)) {
+           // We are beyond this entry, keep going forward.
++          // haku: of two at one place the first one is an AccessOnly.
++          const bool Moved = i && Offset.IntegerARMPC == 0;
++          const uint64_t Previous = StartingGuestRIP;
+           StartingHostPC += Offset.IntegerARMPC;
+           StartingGuestRIP += Offset.IntegerX86RIP;
++          AccessRIP = Moved ? Previous : StartingGuestRIP;
+         } else {
+           // Passed where the Host PC is at. Break now.
+           break;
+         }
+       }
+-      return StartingGuestRIP;
++      return {StartingGuestRIP, AccessRIP};
+     }
+   }
+ 
+   // Fallback to what is stored in the RIP currently.
+-  return Frame->State.rip;
++  return {Frame->State.rip, Frame->State.rip};
+ }
+ 
+ uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs,
+@@ -716,9 +735,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+           Thread->OpDispatcher->HookCheck(InstAddress, GuestRIP);
+         }
+ 
+-        if (ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
+-          Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
+-        }
++        // haku: all of them, for InstructionScheduling, which keeps what is needed
++        Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP, false);
+ 
+         if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection) {
+           auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
+diff --git a/FEXCore/Source/Interface/Core/JIT/DebugData.h b/FEXCore/Source/Interface/Core/JIT/DebugData.h
+index ffbd9f7..8232570 100644
+--- a/FEXCore/Source/Interface/Core/JIT/DebugData.h
++++ b/FEXCore/Source/Interface/Core/JIT/DebugData.h
+@@ -19,6 +19,7 @@ struct DebugDataSubblock {
+ struct DebugDataGuestOpcode {
+   uint64_t GuestEntryOffset;
+   ptrdiff_t HostEntryOffset;
++  bool AccessOnly;
+ };
+ 
+ /**
+@@ -30,6 +31,14 @@ struct DebugData : public FEXCore::Allocator::FEXAllocOperators {
+   uint64_t HostCodeSize; ///< The size of the code generated in the host JIT
+   fextl::vector<DebugDataSubblock> Subblocks;
+   fextl::vector<DebugDataGuestOpcode> GuestOpcodes;
++
++  // haku: two at one place only with an AccessOnly in front. Without code in between, the later one counts.
++  void AddGuestOpcode(DebugDataGuestOpcode Opcode) {
++    if (!GuestOpcodes.empty() && GuestOpcodes.back().HostEntryOffset == Opcode.HostEntryOffset && !GuestOpcodes.back().AccessOnly) {
++      GuestOpcodes.pop_back();
++    }
++    GuestOpcodes.push_back(Opcode);
++  }
+   fextl::vector<FEXCore::CPU::Relocation>* Relocations;
+ };
+ } // namespace FEXCore::Core
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index c868c35..9c250b2 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -979,7 +979,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+ 
+         BindOrRestart(&IsReturnTarget->second);
+         CodeData.EntryPoints.emplace(BlockStartRIP, GetCursorAddress<uint8_t*>());
+-        DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++        DebugData->AddGuestOpcode({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin, false});
+ 
+         EmitEntryPoint(JITCodeHeaderLabel, CheckTF);
+       }
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index b7b9d49..da25ce1 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -42,7 +42,7 @@ DEF_OP(WFET) {
+ DEF_OP(GuestOpcode) {
+   auto Op = IROp->C<IR::IROp_GuestOpcode>();
+   // metadata
+-  DebugData->GuestOpcodes.push_back({Op->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++  DebugData->AddGuestOpcode({Op->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin, Op->AccessOnly});
+ }
+ 
+ DEF_OP(Fence) {
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index ba4290a..17f94f5 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -190,8 +190,11 @@
+         "JITDispatchOverride": "NoOp"
+       },
+ 
+-      "GuestOpcode u32:$GuestEntryOffset": {
+-        "Desc": ["Marks the beginning of a guest opcode"],
++      "GuestOpcode u32:$GuestEntryOffset, i1:$AccessOnly": {
++        "Desc": ["Marks the beginning of a guest opcode",
++                 "haku: AccessOnly, in front of another one: the memory access behind both is this one's, moved up",
++                 "to where the guest's state is the other's (InstructionScheduling)"
++                ],
+         "HasSideEffects": true
+       },
+ 
+diff --git a/FEXCore/Source/Interface/IR/PassManager.cpp b/FEXCore/Source/Interface/IR/PassManager.cpp
+index 077a98f..f0de027 100644
+--- a/FEXCore/Source/Interface/IR/PassManager.cpp
++++ b/FEXCore/Source/Interface/IR/PassManager.cpp
+@@ -76,6 +76,7 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
+     InsertPass(CreateX87StackOptimizationPass(ctx->HostFeatures, ctx->Config.Is64BitMode ? IR::OpSize::i64Bit : IR::OpSize::i32Bit,
+                                               &ctx->X87SinglePrecision));
+     InsertPass(CreateDeadFlagCalculationEliminination());
++    InsertPass(CreateInstructionScheduling());
+   }
+ 
+   InsertPass(IR::CreateRegisterAllocationPass(&ctx->CPUID), "RA");
+diff --git a/FEXCore/Source/Interface/IR/Passes.h b/FEXCore/Source/Interface/IR/Passes.h
+index 4e85081..84f89a8 100644
+--- a/FEXCore/Source/Interface/IR/Passes.h
++++ b/FEXCore/Source/Interface/IR/Passes.h
+@@ -14,6 +14,7 @@ namespace FEXCore::IR {
+ class Pass;
+ 
+ fextl::unique_ptr<Pass> CreateDeadFlagCalculationEliminination();
++fextl::unique_ptr<Pass> CreateInstructionScheduling();
+ fextl::unique_ptr<Pass> CreateRegisterAllocationPass(const CPUIDEmu* CPUID);
+ // haku: SinglePrecision, Context::EnableX87SinglePrecision's flag.
+ fextl::unique_ptr<Pass> CreateX87StackOptimizationPass(const HostFeatures&, OpSize GPROpSize, const std::atomic<bool>* SinglePrecision);
+diff --git a/FEXCore/Source/Interface/IR/Passes/InstructionScheduling.cpp b/FEXCore/Source/Interface/IR/Passes/InstructionScheduling.cpp
+new file mode 100644
+index 0000000..a826c30
+--- /dev/null
++++ b/FEXCore/Source/Interface/IR/Passes/InstructionScheduling.cpp
+@@ -0,0 +1,874 @@
++// SPDX-License-Identifier: MIT
++/*
++$info$
++tags: ir|opts
++desc: Orders a block's operations for CPUs that execute in order
++$end_info$
++*/
++
++// haku: x86 compilers left the order to the CPU, which looked ahead. A Cortex-A35 or A53 doesn't: it
++// waits for every result that isn't there yet, and in float code (load, convert, multiply, add, one
++// after the other) that is more than half of its time. This moves loads and independent operations
++// into those waits: list scheduling over the stretches of a block between operations it doesn't know,
++// before registers are assigned.
++//
++// A guest's page fault goes back to the guest, whose handler may map the page and continue. The state
++// a memory access can fault with therefore stays exact:
++// - What changes the guest's state (a register, the flags, the context, memory) comes after every
++//   access that was before it.
++// - A load may come earlier than operations that change the state, but only where those done are all
++//   of some instruction's predecessors, and nothing else. The fault then is that instruction's: it
++//   gets the GuestOpcode in front of the load, and runs again.
++// Stores stay in order, and an integer load stays behind stores and other integer loads, as it could
++// be a device's register. Known to be other memory: the stack, and constant addresses in RAM. Loads of
++// floats pass other loads, and stores to other offsets of the same pointer.
++
++#include "Interface/IR/IR.h"
++#include "Interface/IR/IREmitter.h"
++#include "Interface/IR/PassManager.h"
++#include "Interface/IR/Passes.h"
++#include "Interface/IR/RegisterAllocationData.h"
++
++#include <FEXCore/Core/X86Enums.h>
++#include <FEXCore/IR/IR.h>
++#include <FEXCore/Utils/LogManager.h>
++#include <FEXCore/Utils/Profiler.h>
++#include <FEXCore/fextl/vector.h>
++
++#include <algorithm>
++#include <array>
++#include <cstring>
++
++namespace FEXCore::IR {
++namespace {
++  constexpr uint32_t MAX_WINDOW = 96;
++  constexpr uint32_t NONE = ~0U;
++  // A window that waits less than this is left as it is: the time goes to the translation itself.
++  constexpr uint32_t MIN_STALLS = 3;
++
++  // Registers of the guest, as resources: GPRs, PF and AF, XMMs.
++  constexpr uint32_t REG_PF = 16, REG_AF = 17, REG_FPR = 18, NUM_REGS = 34;
++
++  enum OpFlags : uint8_t {
++    BARRIER = 1 << 0,  // not known: ends the window
++    FREE = 1 << 1,     // emits nothing
++    NZCV_R = 1 << 2,
++    NZCV_W = 1 << 3,
++    LOAD = 1 << 4,
++    STORE = 1 << 5,
++    CONTEXT = 1 << 6,
++  };
++
++  struct OpInfo {
++    uint8_t Flags;
++    uint8_t Latency;
++  };
++
++  // The cycles are a Cortex-A35's, measured.
++  constexpr OpInfo Describe(IROps Op) {
++    switch (Op) {
++    case OP_INLINECONSTANT:
++    case OP_INLINEENTRYPOINTOFFSET:
++    case OP_INVALIDATEFLAGS:
++    case OP_LOADREGISTER:
++    case OP_LOADPF:
++    case OP_LOADAF:
++    case OP_STOREREGISTER:
++    case OP_STOREPF:
++    case OP_STOREAF: return {FREE, 0};
++
++    case OP_COPY:
++    case OP_CONSTANT:
++    case OP_ENTRYPOINTOFFSET:
++    case OP_NOT:
++    case OP_ADD:
++    case OP_SUB:
++    case OP_OR:
++    case OP_XOR:
++    case OP_AND:
++    case OP_ANDN: return {0, 1};
++
++    case OP_ADDSHIFT:
++    case OP_SUBSHIFT:
++    case OP_ORLSHL:
++    case OP_ORLSHR:
++    case OP_ORNROR:
++    case OP_XORSHIFT:
++    case OP_XORNSHIFT:
++    case OP_ANDSHIFT:
++    case OP_LSHL:
++    case OP_LSHR:
++    case OP_ASHR:
++    case OP_ROR:
++    case OP_EXTR:
++    case OP_BFI:
++    case OP_BFXIL:
++    case OP_BFE:
++    case OP_SBFE: return {0, 2};
++
++    case OP_MUL:
++    case OP_UMUL:
++    case OP_UMULL:
++    case OP_SMULL: return {0, 3};
++
++    case OP_LOADNZCV:
++    case OP_NZCVSELECT:
++    case OP_NZCVSELECTINCREMENT:
++    case OP_NEG:
++    case OP_ADC:
++    case OP_ADCZERO:
++    case OP_SBB: return {NZCV_R, 1};
++
++    case OP_ADDWITHFLAGS:
++    case OP_ADDNZCV:
++    case OP_SUBWITHFLAGS:
++    case OP_SUBNZCV:
++    case OP_ANDWITHFLAGS:
++    case OP_TESTNZ:
++    case OP_STORENZCV: return {NZCV_W, 1};
++
++    case OP_SELECT:
++    case OP_SETSMALLNZV:
++    case OP_CARRYINVERT:
++    case OP_RMIFNZCV:
++    case OP_CONDADDNZCV:
++    case OP_CONDSUBNZCV:
++    case OP_ADCWITHFLAGS:
++    case OP_ADCZEROWITHFLAGS:
++    case OP_ADCNZCV:
++    case OP_SBBWITHFLAGS:
++    case OP_SBBNZCV: return {NZCV_R | NZCV_W, 1};
++
++    case OP_FCMP:
++    case OP_FCMPE: return {NZCV_W, 1};
++
++    case OP_LOADMEM: return {LOAD, 3};
++    case OP_STOREMEM: return {STORE, 1};
++    case OP_PUSH: return {STORE, 1};
++    case OP_LOADCONTEXT: return {CONTEXT, 3};
++    case OP_STORECONTEXT: return {CONTEXT, 1};
++
++    case OP_VMOV:
++    case OP_VECTORIMM:
++    case OP_VAND:
++    case OP_VANDN:
++    case OP_VOR:
++    case OP_VXOR:
++    case OP_VNOT:
++    case OP_VBSL: return {0, 1};
++
++    case OP_LOADNAMEDVECTORCONSTANT: return {0, 3};
++
++    case OP_VFABS:
++    case OP_VFNEG:
++    case OP_VNEG:
++    case OP_VABS:
++    case OP_VADD:
++    case OP_VSUB:
++    case OP_VZIP:
++    case OP_VZIP2:
++    case OP_VUNZIP:
++    case OP_VUNZIP2:
++    case OP_VTRN:
++    case OP_VTRN2:
++    case OP_VEXTR:
++    case OP_VDUPELEMENT:
++    case OP_VINSELEMENT:
++    case OP_VSHLI:
++    case OP_VUSHRI:
++    case OP_VSSHRI:
++    case OP_VREV64:
++    case OP_VCMPEQ:
++    case OP_VCMPGT:
++    case OP_VCMPEQZ:
++    case OP_VFCMPEQ:
++    case OP_VFCMPNEQ:
++    case OP_VFCMPLT:
++    case OP_VFCMPGT:
++    case OP_VFCMPLE: return {0, 2};
++
++    case OP_VCASTFROMGPR:
++    case OP_VDUPFROMGPR:
++    case OP_VINSGPR:
++    case OP_VEXTRACTTOGPR: return {0, 3};
++
++    case OP_FLOAT_FTOF:
++    case OP_FLOAT_FROMGPR_S:
++    case OP_FLOAT_TOGPR_S:
++    case OP_FLOAT_TOGPR_ZS:
++    case OP_VECTOR_STOF:
++    case OP_VECTOR_FTOZS:
++    case OP_VFADD:
++    case OP_VFSUB:
++    case OP_VFMUL:
++    case OP_VFADDSCALARINSERT:
++    case OP_VFSUBSCALARINSERT:
++    case OP_VFMULSCALARINSERT: return {0, 4};
++
++    case OP_VFDIV:
++    case OP_VFSQRT:
++    case OP_VFDIVSCALARINSERT:
++    case OP_VFSQRTSCALARINSERT: return {0, 18};
++
++    default: return {BARRIER, 0};
++    }
++  }
++
++  constexpr auto OpInfos = [] {
++    std::array<OpInfo, OP_LAST> Infos {};
++    for (unsigned i = 0; i < OP_LAST; ++i) {
++      Infos[i] = Describe(IROps(i));
++    }
++    return Infos;
++  }();
++
++  // Where an access is: a value plus a constant. Equal bases with separate ranges are separate memory.
++  struct Place {
++    uint32_t Base; // node, or REG_BASE + a number for what a register held first
++    int32_t Offset;
++  };
++  constexpr uint32_t REG_BASE = 1U << 31;
++  constexpr uint32_t CONSTANT_BASE = REG_BASE - 1;
++  constexpr uint32_t UNKNOWN = REG_BASE - 2;
++
++  struct Entry {
++    Ref Node;
++    IROp_Header* Op;
++    uint32_t Guest;       // GuestEntryOffset of its instruction
++    uint32_t FirstSucc;   // into Edges
++    uint32_t Ready;       // cycle its operands are there
++    uint32_t OldStart;    // cycle it starts in the order it had
++    uint16_t Waits;       // operations it still waits for
++    uint16_t Height;      // cycles from its start to the window's end
++    uint8_t Flags;
++    uint8_t Latency;
++    bool State;           // changes the guest's state
++    bool StartsState;     // the first of its instruction that does, the instruction being whole in here
++    bool Done;
++    uint16_t Follower;    // best right behind this one: they are merged when registers are assigned
++    int8_t DefClass;      // 0: a temporary in a GPR, 1: in an FPR
++    uint8_t Size;
++    Place Where;
++  };
++
++  struct Edge {
++    uint16_t To;
++    uint8_t Latency;
++    uint32_t Next;
++  };
++
++  class InstructionScheduling final : public Pass {
++  public:
++    void Run(IREmitter* IREmit) override;
++
++  private:
++    IREmitter* IREmit {};
++    IRListView* IR {};
++    uintptr_t ListBase {};
++
++    std::array<Entry, MAX_WINDOW> Window;
++    uint32_t Count {};
++    uint32_t LastReal {}; // the last one that emits something
++    uint32_t OldCycle {}, Stalls {}; // of the order it had: the cycles, those without an operation
++    std::array<uint16_t, MAX_WINDOW> Ready;
++    uint32_t NumReady {};
++    fextl::vector<Ref> Frees;   // constants of the window, which go in front
++    fextl::vector<Ref> Markers; // its GuestOpcodes, to use again
++    fextl::vector<Edge> Edges;
++
++    struct NodeInfo {
++      Ref SameAs {};           // the one that stands for it, a read of a register whose value there already is
++      Place Where {};          // what address it is
++      uint32_t Position {NONE}; // its place in the window plus the window's first number
++      uint16_t UsesLeft {};    // how often it is still used in the window
++      uint8_t HeldIn {};       // the register it is in as well, plus one
++    };
++    fextl::vector<NodeInfo> Nodes;
++    uint32_t WindowStart {};
++    // By register: the node whose value it holds
++    std::array<Ref, NUM_REGS> Holder;
++
++    std::array<Place, NUM_REGS> RegPlace;
++    uint32_t NextRegBase {};
++
++    // By register, in the window: who wrote it last, who uses what it held
++    std::array<uint32_t, NUM_REGS> RegWriter;
++    std::array<fextl::vector<uint16_t>, NUM_REGS> RegUsers;
++
++    void ForgetRegisters() {
++      for (auto& P : RegPlace) {
++        P = {REG_BASE + NextRegBase++, 0};
++      }
++      Holder.fill(nullptr);
++    }
++
++    void AddEdge(uint32_t From, uint32_t To, uint32_t Latency) {
++      if (From == NONE || From == To) {
++        return;
++      }
++      Edges.push_back({static_cast<uint16_t>(To), static_cast<uint8_t>(Latency), Window[From].FirstSucc});
++      Window[From].FirstSucc = Edges.size() - 1;
++      ++Window[To].Waits;
++      Window[To].OldStart = std::max(Window[To].OldStart, Window[From].OldStart + Latency);
++    }
++
++    // Cycles from an operation to one that uses its value. An address is needed earlier than other
++    // operands, and an integer load's value is there earlier for those.
++    static uint32_t LatencyTo(const Entry& From, const Entry& To, int Arg) {
++      const bool Address = (To.Flags & (LOAD | STORE)) && (Arg > 0 || To.Op->Op == OP_LOADMEM);
++      if (Address) {
++        return From.Latency && From.Latency < 3 ? From.Latency + 2 : From.Latency;
++      }
++      return From.Op->Op == OP_LOADMEM && From.Op->C<IROp_LoadMem>()->Class == RegClass::GPR ? From.Latency - 1 : From.Latency;
++    }
++
++    static uint32_t RegOf(const IROp_Header* Op) {
++      switch (Op->Op) {
++      case OP_LOADREGISTER: {
++        const auto R = Op->C<IROp_LoadRegister>();
++        return R->Class == RegClass::FPR ? REG_FPR + R->Reg : R->Reg;
++      }
++      case OP_LOADPF:
++      case OP_STOREPF: return REG_PF;
++      case OP_LOADAF:
++      case OP_STOREAF: return REG_AF;
++      default: return NONE;
++      }
++    }
++
++    static uint32_t StoredReg(Ref Node, const IROp_Header* Op) {
++      if (Op->Op == OP_STOREREGISTER) {
++        const PhysicalRegister Reg(Node);
++        return Reg.AsRegClass() == RegClass::FPRFixed ? REG_FPR + Reg.Reg : Reg.Reg;
++      }
++      return Op->Op == OP_STOREPF ? REG_PF : Op->Op == OP_STOREAF ? REG_AF : NONE;
++    }
++
++    uint32_t ID(OrderedNodeWrapper Arg) const {
++      return Arg.ID().Value;
++    }
++
++    bool ConstantArg(OrderedNodeWrapper Arg, int32_t* Value) const {
++      const auto Op = IR->GetOp<IROp_Header>(Arg);
++      if (Op->Op == OP_INLINECONSTANT) {
++        *Value = static_cast<int32_t>(Op->C<IROp_InlineConstant>()->Constant);
++        return true;
++      }
++      if (Op->Op == OP_CONSTANT) {
++        *Value = static_cast<int32_t>(Op->C<IROp_Constant>()->Constant);
++        return true;
++      }
++      return false;
++    }
++
++    Place PlaceOf(Ref Node, const IROp_Header* Op);
++    Place PlaceOfAccess(const IROp_Header* Op);
++    static bool Separate(const Entry& Load, const Entry& Store);
++    static bool PlainMemory(const Place& P);
++
++    Ref Append(Ref After, Ref Node) {
++      After->Header.Next = Node->Wrapped(ListBase);
++      Node->Header.Previous = After->Wrapped(ListBase);
++      return Node;
++    }
++
++    // Two reads of a register would be in it at the same time, which costs a copy.
++    void MergeReads(Ref Node, const IROp_Header* Op) {
++      const int NumArgs = IR::GetRAArgs(Op->Op);
++      for (int a = 0; a < NumArgs; ++a) {
++        if (!Op->Args[a].IsInvalid() && Nodes[ID(Op->Args[a])].SameAs) {
++          IREmit->ReplaceNodeArgument(Node, a, Nodes[ID(Op->Args[a])].SameAs);
++        }
++      }
++    }
++
++    void Add(Ref Node, IROp_Header* Op, uint32_t Guest, bool Whole);
++    void Schedule(Ref Before, Ref Behind, uint32_t& Marked, uint32_t GuestBehind, uint32_t Pinned);
++  };
++
++  // RAM as the title sees it, not a device's registers
++  bool InstructionScheduling::PlainMemory(const Place& P) {
++    return P.Base == CONSTANT_BASE && static_cast<uint32_t>(P.Offset) < 0x08000000U;
++  }
++
++  Place InstructionScheduling::PlaceOf(Ref Node, const IROp_Header* Op) {
++    int32_t Value {};
++    switch (Op->Op) {
++    case OP_CONSTANT: return {CONSTANT_BASE, static_cast<int32_t>(Op->C<IROp_Constant>()->Constant)};
++    case OP_LOADREGISTER: return RegPlace[RegOf(Op)];
++    case OP_ADD:
++    case OP_SUB:
++      if (Op->Size == OpSize::i32Bit && ConstantArg(Op->Args[1], &Value)) {
++        const auto From = Nodes[ID(Op->Args[0])].Where;
++        return {From.Base, static_cast<int32_t>(static_cast<uint32_t>(From.Offset) + (Op->Op == OP_ADD ? Value : -static_cast<uint32_t>(Value)))};
++      }
++      break;
++    case OP_PUSH: {
++      const auto Push = Op->C<IROp_Push>();
++      const auto From = Nodes[ID(Push->Addr)].Where;
++      return {From.Base, static_cast<int32_t>(static_cast<uint32_t>(From.Offset) - IR::OpSizeToSize(Push->ValueSize))};
++    }
++    default: break;
++    }
++    return {IR->GetID(Node).Value, 0};
++  }
++
++  Place InstructionScheduling::PlaceOfAccess(const IROp_Header* Op) {
++    const auto Of = [this](OrderedNodeWrapper Addr, OrderedNodeWrapper Offset, uint8_t Scale) -> Place {
++      const auto From = Nodes[ID(Addr)].Where;
++      if (Offset.IsInvalid()) {
++        return From;
++      }
++      int32_t Value {};
++      if (Scale == 1 && ConstantArg(Offset, &Value)) {
++        return {From.Base, static_cast<int32_t>(static_cast<uint32_t>(From.Offset) + Value)};
++      }
++      return {UNKNOWN, 0};
++    };
++    if (Op->Op == OP_LOADMEM) {
++      const auto Load = Op->C<IROp_LoadMem>();
++      return Of(Load->Addr, Load->Offset, Load->OffsetScale);
++    }
++    const auto Store = Op->C<IROp_StoreMem>();
++    return Of(Store->Addr, Store->Offset, Store->OffsetScale);
++  }
++
++  bool InstructionScheduling::Separate(const Entry& Load, const Entry& Store) {
++    if (Load.Where.Base != Store.Where.Base || Load.Where.Base == UNKNOWN) {
++      return false;
++    }
++    const int64_t A = Load.Where.Offset, B = Store.Where.Offset;
++    return A + Load.Size <= B || B + Store.Size <= A;
++  }
++
++  void InstructionScheduling::Add(Ref Node, IROp_Header* Op, uint32_t Guest, bool Whole) {
++    MergeReads(Node, Op);
++    const bool IsRead = StoredReg(Node, Op) == NONE && RegOf(Op) != NONE;
++    if (IsRead) {
++      auto& Held = Holder[RegOf(Op)];
++      if (Held) {
++        Nodes[IR->GetID(Node).Value].SameAs = Held;
++        Append(Node->Header.Previous.GetNode(ListBase), Node->Header.Next.GetNode(ListBase)); // and out of the list
++        return;
++      }
++      Held = Node;
++    }
++
++    const uint32_t i = Count++;
++    const auto Info = OpInfos[Op->Op];
++    auto& E = Window[i];
++    E = {
++      .Node = Node,
++      .Op = Op,
++      .Guest = Guest,
++      .FirstSucc = NONE,
++      .Flags = Info.Flags,
++      .Latency = Info.Latency,
++      .StartsState = Whole,
++      .Follower = 0,
++      .DefClass = -1,
++      .Size = static_cast<uint8_t>(IR::OpSizeToSize(Op->Size)),
++    };
++    const uint32_t Self = IR->GetID(Node).Value;
++    Nodes[Self].Position = WindowStart + i;
++
++    if (Op->Op == OP_NEG && Op->C<IROp_Neg>()->Cond == CondClass::AL) {
++      E.Flags = 0;
++    }
++
++    // What it uses
++    const int NumArgs = IR::GetRAArgs(Op->Op);
++    for (int a = 0; a < NumArgs; ++a) {
++      if (Op->Args[a].IsInvalid()) {
++        continue;
++      }
++      const uint32_t Arg = ID(Op->Args[a]);
++      ++Nodes[Arg].UsesLeft;
++      if (const uint32_t At = Nodes[Arg].Position; At != NONE && At >= WindowStart) {
++        AddEdge(At - WindowStart, i, LatencyTo(Window[At - WindowStart], E, a));
++      }
++      if (Nodes[Arg].HeldIn) {
++        RegUsers[Nodes[Arg].HeldIn - 1].push_back(i);
++      }
++    }
++
++    if (const uint32_t Reg = RegOf(Op); IsRead) {
++      AddEdge(RegWriter[Reg], i, 0);
++      Nodes[Self].HeldIn = Reg + 1;
++      RegUsers[Reg].push_back(i);
++    } else if (const uint32_t Stored = StoredReg(Node, Op); Stored != NONE) {
++      E.State = true;
++      const uint32_t ValueID = ID(Op->Args[0]);
++      const uint32_t At = Nodes[ValueID].Position != NONE && Nodes[ValueID].Position >= WindowStart ? Nodes[ValueID].Position - WindowStart : NONE;
++      // The value's operation writes the register itself, if what that held isn't used or written behind
++      // it, and is then what ends the old value and changes the state. Else this is a move.
++      const bool Direct = At != NONE && !Nodes[ValueID].HeldIn && (RegWriter[Stored] == NONE || RegWriter[Stored] < At) &&
++                          std::all_of(RegUsers[Stored].begin(), RegUsers[Stored].end(), [At](uint16_t User) { return User <= At; });
++      if (Direct) {
++        for (const auto User : RegUsers[Stored]) {
++          AddEdge(User, At, 0);
++        }
++        AddEdge(RegWriter[Stored], At, 0);
++        Window[At].State = true;
++        Window[At].DefClass = -1;
++        Nodes[ValueID].HeldIn = Stored + 1;
++      } else {
++        E.Flags = 0;
++        E.Latency = 1;
++      }
++      for (const auto User : RegUsers[Stored]) {
++        AddEdge(User, i, 0);
++      }
++      AddEdge(RegWriter[Stored], i, 0);
++      RegUsers[Stored].clear();
++      RegWriter[Stored] = i;
++      RegPlace[Stored] = Nodes[ValueID].Where;
++      Holder[Stored] = Direct ? IR->GetNode(Op->Args[0]) : nullptr;
++    }
++
++    if (IR::GetHasDest(Op->Op) && !(E.Flags & FREE)) {
++      const auto Class = Op->Op == OP_LOADMEM     ? Op->C<IROp_LoadMem>()->Class :
++                         Op->Op == OP_LOADCONTEXT ? Op->C<IROp_LoadContext>()->Class :
++                                                    IR::GetRegClass(Op->Op);
++      E.DefClass = Class == RegClass::FPR ? 1 : 0;
++    }
++    Nodes[Self].Where = PlaceOf(Node, Op);
++
++    // The flags
++    if (E.Flags & (NZCV_R | NZCV_W)) {
++      E.State |= (E.Flags & NZCV_W) != 0;
++      for (uint32_t j = i; j-- > 0;) {
++        const auto& O = Window[j];
++        if (O.Flags & NZCV_W) {
++          AddEdge(j, i, 1);
++          break; // behind all the others
++        }
++        if ((O.Flags & NZCV_R) && (E.Flags & NZCV_W)) {
++          AddEdge(j, i, 0);
++        }
++      }
++    }
++
++    if (E.Flags & CONTEXT) {
++      const bool Store = Op->Op == OP_STORECONTEXT;
++      E.State |= Store;
++      const auto Offset = [](const IROp_Header* Op) {
++        return Op->Op == OP_STORECONTEXT ? Op->C<IROp_StoreContext>()->Offset : Op->C<IROp_LoadContext>()->Offset;
++      };
++      for (uint32_t j = 0; j < i; ++j) {
++        const auto& O = Window[j];
++        if ((O.Flags & CONTEXT) && (Store || O.Op->Op == OP_STORECONTEXT) && Offset(O.Op) < Offset(Op) + E.Size && Offset(Op) < Offset(O.Op) + O.Size) {
++          AddEdge(j, i, 1);
++        }
++      }
++    }
++
++    // Memory
++    if (E.Flags & (LOAD | STORE)) {
++      const bool Store = (E.Flags & STORE) != 0;
++      E.State |= Store;
++      if (Op->Op == OP_PUSH) {
++        E.Size = IR::OpSizeToSize(Op->C<IROp_Push>()->ValueSize);
++        E.Where = Nodes[Self].Where;
++      } else {
++        E.Where = PlaceOfAccess(Op);
++      }
++      const auto IsFloat = [](const Entry& E) {
++        return E.Op->Op == OP_LOADMEM && E.Op->C<IROp_LoadMem>()->Class == RegClass::FPR;
++      };
++      const auto IsStack = [this](const Entry& E) {
++        return E.Where.Base == RegPlace[X86State::REG_RSP].Base;
++      };
++      for (uint32_t j = 0; j < i && !Store; ++j) {
++        const auto& O = Window[j];
++        if (O.Flags & STORE) {
++          if (!(Separate(E, O) && (IsFloat(E) || IsStack(E) || PlainMemory(E.Where)))) {
++            AddEdge(j, i, 1);
++          }
++        } else if ((O.Flags & LOAD) && !IsFloat(E) && !IsFloat(O) && !IsStack(E) && !IsStack(O) && !PlainMemory(E.Where) && !PlainMemory(O.Where)) {
++          AddEdge(j, i, 0);
++        }
++      }
++    }
++
++    if (!(E.Flags & FREE)) {
++      if (LastReal != NONE) {
++        // Two pushes; a move and an operation on it
++        auto& Last = Window[LastReal];
++        if (Last.Op->Op == OP_STOREREGISTER || (Last.Op->Op == OP_PUSH && Op->Op == OP_PUSH)) {
++          Last.Follower = i;
++        }
++      }
++      LastReal = i;
++      if (E.OldStart > OldCycle) {
++        Stalls += E.OldStart - OldCycle;
++      }
++      E.OldStart = std::max(E.OldStart, OldCycle);
++      OldCycle = E.OldStart + 1;
++    }
++  }
++
++  void InstructionScheduling::Schedule(Ref Before, Ref Behind, uint32_t& Marked, uint32_t GuestBehind, uint32_t Pinned) {
++    // Which one is the first of its instruction to change the state
++    uint32_t LastGuest = NONE;
++    for (uint32_t i = 0; i < Count; ++i) {
++      auto& E = Window[i];
++      // A value used behind the window may be written to a register there, by this operation then.
++      E.State |= E.DefClass >= 0 && Nodes[IR->GetID(E.Node).Value].UsesLeft < E.Node->GetUses();
++      if (E.State) {
++        E.StartsState = E.StartsState && E.Guest != LastGuest;
++        LastGuest = E.Guest;
++      }
++    }
++
++    for (uint32_t i = Count; i-- > 0;) {
++      auto& E = Window[i];
++      uint32_t Height = E.Latency;
++      for (uint32_t e = E.FirstSucc; e != NONE; e = Edges[e].Next) {
++        Height = std::max<uint32_t>(Height, Edges[e].Latency + Window[Edges[e].To].Height);
++      }
++      E.Height = std::min<uint32_t>(Height, 0xFFFF);
++    }
++
++    Ref Tail = Before;
++    for (auto Free : Frees) {
++      Tail = Append(Tail, Free);
++    }
++
++    uint32_t First = 0;                // the first operation not done
++    uint32_t FirstState = 0;           // the first one of those that change the state
++    uint32_t FirstAccess = 0;          // the first one of those that access memory
++    uint32_t LastState = 0;            // behind the last one done that changes the state
++    uint32_t Cycle = 0;
++    int32_t Live[2] {};
++    uint32_t Previous = NONE;
++    size_t UsedMarkers = 0;
++
++    // The guest's state is the one of instruction Guest; the access behind this is Access's.
++    const auto Mark = [&](uint32_t Guest, uint32_t Access) {
++      const auto Emit = [&](uint32_t Offset, bool AccessOnly) {
++        if (UsedMarkers == Markers.size()) {
++          // One more. It is made in front of Behind; the list there is what it was afterwards.
++          const Ref Last = Behind->Header.Previous.GetNode(ListBase);
++          const auto Next = Last->Header.Next;
++          Last->Header.Next = Behind->Wrapped(ListBase);
++          IREmit->SetWriteCursorBefore(Behind);
++          Markers.push_back(IREmit->_GuestOpcode(0, false));
++          Last->Header.Next = Next;
++          Behind->Header.Previous = Last->Wrapped(ListBase);
++        }
++        const Ref Marker = Markers[UsedMarkers++];
++        const auto Op = IR->GetOp<IROp_Header>(Marker)->CW<IROp_GuestOpcode>();
++        Op->GuestEntryOffset = Offset;
++        Op->AccessOnly = AccessOnly;
++        Tail = Append(Tail, Marker);
++      };
++      if (Marked == Guest && Access == Guest) {
++        return;
++      }
++      if (Access != Guest) {
++        Emit(Access, true);
++      }
++      Emit(Guest, false);
++      Marked = Access == Guest ? Guest : NONE;
++    };
++
++    NumReady = 0;
++    for (uint32_t i = 0; i < Count; ++i) {
++      if (!Window[i].Waits) {
++        Ready[NumReady++] = i;
++      }
++    }
++
++    for (uint32_t Left = Count; Left; --Left) {
++      while (First < Count && Window[First].Done) {
++        ++First;
++      }
++      while (FirstState < Count && (Window[FirstState].Done || !Window[FirstState].State)) {
++        ++FirstState;
++      }
++      while (FirstAccess < Count && (Window[FirstAccess].Done || !(Window[FirstAccess].Flags & (LOAD | STORE)))) {
++        ++FirstAccess;
++      }
++
++      const auto Allowed = [&](uint32_t i) {
++        const auto& E = Window[i];
++        if (E.State && FirstAccess < i) {
++          return false;
++        }
++        if (E.Flags & STORE) {
++          return FirstState == i && LastState <= i;
++        }
++        if (E.Flags & LOAD) {
++          return LastState <= FirstState && (FirstState >= i || Window[FirstState].StartsState);
++        }
++        return true;
++      };
++
++      // The first one can always be done: in its own order nothing it waits for is left.
++      uint32_t Best = First;
++      const bool Crowded = Live[0] >= 8 || Live[1] >= 16;
++      uint32_t BestStart = NONE;
++      for (uint32_t r = 0; r < NumReady; ++r) {
++        const uint32_t i = Ready[r];
++        const auto& E = Window[i];
++        if (i == Pinned && Left > 1) {
++          continue;
++        }
++        if (!Allowed(i)) {
++          continue;
++        }
++        if (E.Flags & FREE) {
++          Best = i;
++          break;
++        }
++        if (Crowded || BestStart == 0) {
++          continue;
++        }
++        if (Previous != NONE && Window[Previous].Follower == i) {
++          Best = i;
++          BestStart = 0; // unless there is one that is free
++          continue;
++        }
++        const uint32_t Start = std::max(E.Ready, Cycle) + 1;
++        if (Start < BestStart || (Start == BestStart && (E.Height > Window[Best].Height || (E.Height == Window[Best].Height && i < Best)))) {
++          Best = i;
++          BestStart = Start;
++        }
++      }
++      const auto Place = std::find(Ready.begin(), Ready.begin() + NumReady, Best);
++      LOGMAN_THROW_A_FMT(Place != Ready.begin() + NumReady, "an operation waits for one behind it");
++      *Place = Ready[NumReady - 1];
++      --NumReady;
++
++      auto& E = Window[Best];
++      if (E.Flags & (LOAD | STORE)) {
++        Mark(FirstState < Best ? Window[FirstState].Guest : E.Guest, E.Guest);
++      }
++      Tail = Append(Tail, E.Node);
++      E.Done = true;
++      if (E.State) {
++        LastState = std::max(LastState, Best + 1);
++      }
++      if (!(E.Flags & FREE)) {
++        Cycle = std::max(Cycle, E.Ready) + 1;
++        Previous = Best;
++      }
++      const uint32_t Start = E.Flags & FREE ? E.Ready : Cycle - 1;
++      for (uint32_t e = E.FirstSucc; e != NONE; e = Edges[e].Next) {
++        auto& To = Window[Edges[e].To];
++        if (--To.Waits == 0) {
++          Ready[NumReady++] = Edges[e].To;
++        }
++        To.Ready = std::max(To.Ready, Start + Edges[e].Latency);
++      }
++
++      // Temporaries in use
++      if (E.DefClass >= 0) {
++        ++Live[E.DefClass];
++      }
++      const int NumArgs = IR::GetRAArgs(E.Op->Op);
++      for (int a = 0; a < NumArgs; ++a) {
++        if (E.Op->Args[a].IsInvalid()) {
++          continue;
++        }
++        const uint32_t Arg = ID(E.Op->Args[a]);
++        const uint32_t At = Nodes[Arg].Position;
++        if (--Nodes[Arg].UsesLeft == 0 && At != NONE && At >= WindowStart && Window[At - WindowStart].DefClass >= 0) {
++          --Live[Window[At - WindowStart].DefClass];
++        }
++      }
++    }
++
++    if (GuestBehind != NONE) {
++      Mark(GuestBehind, GuestBehind);
++    }
++    Append(Tail, Behind);
++  }
++
++  void InstructionScheduling::Run(IREmitter* IREmit_) {
++    FEXCORE_PROFILE_SCOPED("PassManager::Scheduling");
++    IREmit = IREmit_;
++    auto IR_ = IREmit->ViewIR();
++    IR = &IR_;
++    ListBase = IR->GetListData();
++
++    const auto SSACount = IR->GetSSACount();
++    Nodes.assign(SSACount, {});
++    WindowStart = 0;
++
++    for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
++      const auto Block = BlockHeader->CW<IROp_CodeBlock>();
++      Ref Node = IR->GetNode(Block->Begin);
++      const Ref End = IR->GetNode(Block->Last);
++
++      ForgetRegisters();
++      uint32_t Guest = NONE; // the instruction looked at
++      uint32_t Marked = NONE; // what the code so far says it is
++      bool Whole = false; // whether its start is in the window
++
++      while (Node != End) {
++        // A window: from behind Node up to the next operation that isn't known
++        const Ref Before = Node;
++        Count = 0;
++        LastReal = NONE;
++        OldCycle = Stalls = 0;
++        Frees.clear();
++        Markers.clear();
++        Edges.clear();
++        RegWriter.fill(NONE);
++        for (auto& Users : RegUsers) {
++          Users.clear();
++        }
++        Whole = false;
++
++        Ref At = Node->Header.Next.GetNode(ListBase);
++        while (At != End && Count < MAX_WINDOW) {
++          auto Op = IR->GetOp<IROp_Header>(At);
++          const Ref Next = At->Header.Next.GetNode(ListBase);
++          if (Op->Op == OP_GUESTOPCODE) {
++            Guest = Op->C<IROp_GuestOpcode>()->GuestEntryOffset;
++            Whole = true;
++            Markers.push_back(At);
++          } else if (Op->Op == OP_INLINECONSTANT || Op->Op == OP_INLINEENTRYPOINTOFFSET || Op->Op == OP_INVALIDATEFLAGS) {
++            Frees.push_back(At);
++          } else if (OpInfos[Op->Op].Flags & BARRIER) {
++            MergeReads(At, Op);
++            break;
++          } else {
++            Add(At, Op, Guest, Whole);
++          }
++          At = Next;
++        }
++
++        // A division is merged with what is right in front of it when registers are assigned.
++        const auto BehindOp = IR->GetOp<IROp_Header>(At)->Op;
++        const bool Division = BehindOp == OP_DIV || BehindOp == OP_UDIV;
++        if (Stalls >= MIN_STALLS) {
++          Schedule(Before, At, Marked, Guest, Division ? Count - 1 : NONE);
++        } else {
++          Marked = Guest;
++        }
++        WindowStart += MAX_WINDOW;
++
++        if (At != End && Count < MAX_WINDOW) {
++          // The operation behind it: it may have written any register
++          const auto Self = IR->GetID(At).Value;
++          Nodes[Self].Where = {Self, 0};
++          ForgetRegisters();
++          Node = At;
++        } else if (At != End) {
++          // The window was full: go on in front of At
++          Node = At->Header.Previous.GetNode(ListBase);
++        } else {
++          break;
++        }
++      }
++    }
++  }
++} // namespace
++
++fextl::unique_ptr<Pass> CreateInstructionScheduling() {
++  return fextl::make_unique<InstructionScheduling>();
++}
++} // namespace FEXCore::IR
+diff --git a/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp b/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
+index 85f2fa2..846078e 100644
+--- a/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
+@@ -189,6 +189,11 @@ private:
+   // block's first rounded operation, built again after a store to FCW.
+   Ref PCMaskCache {};
+   Ref RCCache {}; // FCW.RC, loaded with PCMaskCache
++  // What a float's exponents reach, for a magnitude: from RangeLow up to below RangeHigh. RangeLow is
++  // infinite unless FCW.PC selects single precision.
++  Ref RangeLow {}, RangeHigh {};
++  // Results rounded to single precision: what they were before that
++  fextl::unordered_map<Ref, Ref> Unrounded;
+   Ref RoundToPrecisionControl(Ref Value, IROps Op, Ref A, Ref B);
+   Ref NonZero(Ref V);
+   Ref EqualTo(Ref V, uint64_t K);
+@@ -255,6 +260,80 @@ private:
+ 
+   // Performs a store to memory from a value the stack passed in as StackNode.
+   // This is the version dealing with the reduced precision case.
++  // haku: a double's value as a float. The rounding to single precision in between makes no difference
++  // to it, and one operation on two floats gives the same with a float's.
++  Ref NarrowForStore(Ref Node) {
++    if (const auto It = Unrounded.find(Node); It != Unrounded.end()) {
++      Node = It->second;
++    }
++    const auto IR = IREmit->ViewIR();
++    const auto* Header = IR.GetOp<IROp_Header>(Node);
++    const auto F32 = OpSize::i32Bit;
++    if (Header->Size == OpSize::i64Bit) {
++      const auto Arg = [&](unsigned i) { return Widened(IR.GetNode(Header->Args[i])); };
++      switch (Header->Op) {
++      case OP_VFADD:
++        if (Arg(0) && Arg(1)) {
++          return IREmit->_VFAdd(F32, F32, Arg(0), Arg(1));
++        }
++        break;
++      case OP_VFSUB:
++        if (Arg(0) && Arg(1)) {
++          return IREmit->_VFSub(F32, F32, Arg(0), Arg(1));
++        }
++        break;
++      case OP_VFMUL:
++        if (Arg(0) && Arg(1)) {
++          return IREmit->_VFMul(F32, F32, Arg(0), Arg(1));
++        }
++        break;
++      case OP_VFDIV:
++        if (Arg(0) && Arg(1)) {
++          return IREmit->_VFDiv(F32, F32, Arg(0), Arg(1));
++        }
++        break;
++      case OP_VFSQRT:
++        if (Arg(0)) {
++          return IREmit->_VFSqrt(F32, F32, Arg(0));
++        }
++        break;
++      default: break;
++      }
++    }
++    return IREmit->_Float_FToF(F32, OpSize::i64Bit, Node);
++  }
++
++  // haku: the float a double was made from, or null
++  Ref Widened(Ref Node) {
++    const auto IR = IREmit->ViewIR();
++    const auto* Header = IR.GetOp<IROp_Header>(Node);
++    if (Header->Op != OP_FLOAT_FTOF || Header->Size != OpSize::i64Bit ||
++        Header->C<IROp_Float_FToF>()->SrcElementSize != OpSize::i32Bit) {
++      return nullptr;
++    }
++    return IR.GetNode(Header->Args[0]);
++  }
++
++  // haku: whether a value has 24 bits at most, as those from floats and rounded results do. What was on
++  // the x87's stack before the block is taken for one, too.
++  bool SinglePrecise(Ref Node) {
++    const auto IR = IREmit->ViewIR();
++    const auto* Header = IR.GetOp<IROp_Header>(Node);
++    switch (Header->Op) {
++    case OP_VBSL: return Unrounded.contains(Node);
++    case OP_VFNEG:
++    case OP_VFABS:
++    case OP_VMOV: return SinglePrecise(IR.GetNode(Header->Args[0]));
++    case OP_LOADCONTEXT:
++    case OP_LOADCONTEXTINDEXED: return true;
++    case OP_VCASTFROMGPR: {
++      const auto* Source = IR.GetOp<IROp_Header>(Header->Args[0]);
++      return Source->Op == OP_CONSTANT && !(Source->C<IROp_Constant>()->Constant & ((1ULL << 29) - 1));
++    }
++    default: return Widened(Node) != nullptr;
++    }
++  }
++
+   void StoreStackMem_Reduced_Helper(const IRListView& IR, const IROp_StoreStackMem* Op, Ref StackNode) {
+     LOGMAN_THROW_A_FMT(ReducedPrecisionMode, "Reduced precision mode expected.");
+ 
+@@ -266,7 +345,7 @@ private:
+ 
+     switch (Op->StoreSize) {
+     case OpSize::i32Bit: {
+-      StackNode = IREmit->_Float_FToF(OpSize::i32Bit, OpSize::i64Bit, StackNode);
++      StackNode = NarrowForStore(StackNode);
+       [[fallthrough]];
+     }
+     case OpSize::i64Bit: {
+@@ -417,6 +496,8 @@ inline void X87StackOptimization::InvalidateCachedRegs() {
+   TopValidCache.fill(StackSlot::UNUSED);
+   PCMaskCache = {};
+   RCCache = {};
++  RangeLow = RangeHigh = {};
++  Unrounded.clear();
+ }
+ 
+ inline void X87StackOptimization::Reset() {
+@@ -653,6 +734,9 @@ Ref X87StackOptimization::EqualTo(Ref V, uint64_t K) {
+ // Directed modes round the double's dropped bits by their sign alone: one
+ // directed rounding after another of the same direction is the single one.
+ // Infinities and NaNs pass unchanged. No flags are written.
++//
++// All of that only for operands with more than 24 bits, which single precision
++// doesn't leave: doubles and integers from memory, constants.
+ Ref X87StackOptimization::RoundToPrecisionControl(Ref Value, IROps Op, Ref A, Ref B) {
+   if (!RoundSingle) {
+     return Value;
+@@ -665,6 +749,29 @@ Ref X87StackOptimization::RoundToPrecisionControl(Ref Value, IROps Op, Ref A, Re
+     Ref Mask = IREmit->_Sbfe(OpSize::i64Bit, 1, 63, IREmit->_Sub(OpSize::i64Bit, PC, GetConstant(1)));
+     PCMaskCache = IREmit->_VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, Mask);
+     RCCache = IREmit->_Bfe(OpSize::i32Bit, 2, 10, FCW);
++    constexpr uint64_t Smallest = 0x3810000000000000ULL, Infinity = 0x7FF0000000000000ULL;
++    Ref Low = IREmit->_Sub(OpSize::i64Bit, IREmit->_Constant(Infinity), IREmit->_And(OpSize::i64Bit, Mask, IREmit->_Constant(Infinity - Smallest)));
++    RangeLow = IREmit->_VCastFromGPR(OpSize::i64Bit, OpSize::i64Bit, Low);
++  }
++
++  if (SinglePrecise(A) && SinglePrecise(B)) {
++    // From operands of 24 bits the double is exact or has bits enough: rounding it is what rounding the
++    // exact result would be (53 >= 2 * 24 + 2). A conversion to float and back does that, except for
++    // values with exponents a float hasn't: those stay doubles, more precise than the x87's.
++    const auto F64 = OpSize::i64Bit;
++    Ref Rounded = IREmit->_Float_FToF(F64, OpSize::i32Bit, IREmit->_Float_FToF(OpSize::i32Bit, F64, Value));
++    Ref Mask = PCMaskCache;
++    if ((Op != OP_VFADD && Op != OP_VFSUB) || !Widened(A) || !Widened(B)) {
++      if (!RangeHigh) {
++        // The middle between the largest float and what would be the next one: from there on it's infinity.
++        RangeHigh = IREmit->_VCastFromGPR(F64, F64, IREmit->_Constant(0x47EFFFFFF0000000ULL));
++      }
++      Ref Magnitude = IREmit->_VFAbs(F64, F64, Value);
++      Mask = IREmit->_VAnd(F64, IREmit->_VFCMPLE(F64, F64, RangeLow, Magnitude), IREmit->_VFCMPLT(F64, F64, Magnitude, RangeHigh));
++    }
++    Ref Result = IREmit->_VBSL(F64, Mask, Rounded, Value);
++    Unrounded[Result] = Value;
++    return Result;
+   }
+ 
+   // The exact error's sign (ESign, 1 negative) and whether there is one (Inexact).
+@@ -989,6 +1096,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
+       if (IROp->Op == OP_STORECONTEXT && IROp->C<IROp_StoreContext>()->Offset == offsetof(FEXCore::Core::CPUState, FCW)) {
+         PCMaskCache = {}; // FLDCW, FRSTOR, FNINIT...: the precision or rounding may change
+         RCCache = {};
++        RangeLow = {};
+       }
+       if (!LoweredX87(IROp->Op)) {
+         continue;
+@@ -1414,15 +1522,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
+         Ref CmpNode {};
+         if (ReducedPrecisionMode) {
+           // haku: two floats, both widened to doubles only for this: compared as they are.
+-          const auto Single = [&](Ref Node) -> Ref {
+-            const auto* Header = CurrentIR.GetOp<IROp_Header>(Node);
+-            if (Header->Op != OP_FLOAT_FTOF || Header->Size != OpSize::i64Bit ||
+-                Header->C<IROp_Float_FToF>()->SrcElementSize != OpSize::i32Bit) {
+-              return nullptr;
+-            }
+-            return CurrentIR.GetNode(Header->Args[0]);
+-          };
+-          Ref Left = Single(StackNode), Right = Single(Value);
++          Ref Left = Widened(StackNode), Right = Widened(Value);
+           const bool Singles = Left && Right;
+           const auto Size = Singles ? OpSize::i32Bit : OpSize::i64Bit;
+           if (!Singles) {
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index cc5eee3..fe7663a 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -86,6 +86,11 @@ public:
+   ///< State reconstruction helpers
+   ///< Reconstructs the guest RIP from the passed in thread context and related Host PC.
+   FEX_DEFAULT_VISIBILITY virtual uint64_t RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
++  ///< haku: the guest instruction whose memory access is at the Host PC. The guest's state there can be that of an
++  ///< earlier one, RestoreRIPFromHostPC's, with nothing in between that changes it: loads get moved up.
++  FEX_DEFAULT_VISIBILITY virtual uint64_t AccessRIPFromHostPC(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
++  ///< haku: whether the Host PC is in the translation of a single guest instruction, where both are the same.
++  FEX_DEFAULT_VISIBILITY virtual bool IsSingleInstAt(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) = 0;
+   /**
+    * @brief Reconstructs a compacted EFLAGS from FEX's internal EFLAG representation.
+    *

@@ -1,0 +1,126 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Cheaper shader maths in Potato mode that keep the Xbox's zero rules
+
+The exact product's tests for 0 and NaN cost up to five times the rest of a
+vertex program on a Mali-G31. Divisions, EXP and LOG stop at 2^64 instead of
+infinity, so a plain product with 0 is 0 without them, and a projection by
+q = 0 divides by a tiny number.
+
+---
+ hw/xbox/hle/shader/ff.h     |  4 ++++
+ hw/xbox/hle/shader/ff_gen.c |  2 +-
+ hw/xbox/hle/shader/psh.c    |  2 +-
+ hw/xbox/hle/shader/vsh.c    | 34 ++++++++++++++++++++++++----------
+ 4 files changed, 30 insertions(+), 12 deletions(-)
+
+diff --git a/hw/xbox/hle/shader/ff.h b/hw/xbox/hle/shader/ff.h
+index fbf09223b6..4152f10171 100644
+--- a/hw/xbox/hle/shader/ff.h
++++ b/hw/xbox/hle/shader/ff.h
+@@ -342,6 +342,10 @@ static inline const char *hle_push_glsl(void)
+     "  float iq = abs(t.w) > 1.0e-30 ? 1.0 / t.w : 3.0e38;\n" \
+     "  return clamp(t.xyz * iq, -1.0e7, 1.0e7);\n" \
+     "}\n"
++/* The same for a mobile GPU, in fewer steps: q = 0 divides by a tiny number
++ * instead, so 0 stays 0 and the rest lands far outside. */
++#define HLE_NVPROJ_FAST_GLSL \
++    "vec3 nvproj(vec4 t) { return t.xyz / (abs(t.w) < 1.0e-30 ? 1.0e-7 : t.w); }\n"
+ 
+ /* Match the NV2A screen-space offset. D3D adds 0.53125 to screen positions, which the NV2A
+  * truncates to 1/16-pixel steps. Subtracting 1/32 gives the same pixel centres for D3D and
+diff --git a/hw/xbox/hle/shader/ff_gen.c b/hw/xbox/hle/shader/ff_gen.c
+index 221f2e59ff..f8ac940929 100644
+--- a/hw/xbox/hle/shader/ff_gen.c
++++ b/hw/xbox/hle/shader/ff_gen.c
+@@ -519,7 +519,7 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
+         put(&b, k->wbuf == 2 ? HLE_ZLIN_IN_GLSL : HLE_WBUF_IN_GLSL);
+     }
+     put(&b, "layout(location = 0) out MP vec4 oColor;\n%s",
+-        HLE_NVPROJ_GLSL);
++        precise ? HLE_NVPROJ_GLSL : HLE_NVPROJ_FAST_GLSL);
+     if (k->sblend || (k->fbfetch & ~HLE_FB_ZEQ)) {
+         put(&b, "layout(input_attachment_index = 0, set = 2, binding = 0) "
+                 "uniform subpassInput uFb;\n");
+diff --git a/hw/xbox/hle/shader/psh.c b/hw/xbox/hle/shader/psh.c
+index ba2203204e..277ad01cd7 100644
+--- a/hw/xbox/hle/shader/psh.c
++++ b/hw/xbox/hle/shader/psh.c
+@@ -996,7 +996,7 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
+             "layout(input_attachment_index = 0, set = 2, binding = 0) "
+             "uniform subpassInput uFb;\n" : "",
+         k->fbfetch & HLE_FB_ZEQ ? HLE_ZEQ_DECL_GLSL : "",
+-        HLE_NVPROJ_GLSL,
++        k->precise ? HLE_NVPROJ_GLSL : HLE_NVPROJ_FAST_GLSL,
+         /* Keep filtering within the linear texture's bounds. */
+         k->vol & (HLE_PSH_RECT | HLE_PSH_RECTS) ? HLE_NVRECT_GLSL : "", glc,
+         k->vol & HLE_PSH_RECTS ?
+diff --git a/hw/xbox/hle/shader/vsh.c b/hw/xbox/hle/shader/vsh.c
+index d7f829fb94..a02a886c09 100644
+--- a/hw/xbox/hle/shader/vsh.c
++++ b/hw/xbox/hle/shader/vsh.c
+@@ -171,7 +171,9 @@ static void out_write(Buf *b, const Nv2aVshOutput *o, const char *val, bool *fog
+     }
+ }
+ 
+-static const char k_lib[] =
++/* The NV2A's product is 0 where either factor is, also 0 times infinity */
++static const char k_lib_exact[] =
++    "#define MOST uintBitsToFloat(0x7F800000u)\n"
+     "vec4 mulz(vec4 a, vec4 b) {\n"
+     "  vec4 r = a * b;\n"
+     "  vec4 n = vec4(isnan(a)) + vec4(isnan(b));\n"
+@@ -182,25 +184,37 @@ static const char k_lib[] =
+     "vec4 csat(vec4 c) {\n"
+     "  return mix(clamp(c, 0.0, 1.0), vec4(greaterThanEqual(floatBitsToInt(c), ivec4(0))), isnan(c));\n"
+     "}\n"
++    "vec4 rcp4(float x) { return vec4(x == 0.0 ? MOST : 1.0 / x); }\n"
++    "vec4 rsq4(float x) {\n"
++    "  float a = abs(x);\n"
++    "  return vec4(a == 0.0 ? MOST : inversesqrt(a));\n"
++    "}\n";
++
++/* The Potato level: its tests for that cost more than the rest of a
++ * vertex program. Here divisions, EXP and LOG stop at 2^64 instead of infinity,
++ * as RCC does, so a plain product with 0 is 0. */
++static const char k_lib_fast[] =
++    "#define MOST 1.8446744e19\n"
++    "vec4 mulz(vec4 a, vec4 b) { return a * b; }\n"
++    "vec4 csat(vec4 c) { return clamp(c, 0.0, 1.0); }\n"
++    "vec4 rcp4(float x) { return vec4(clamp(1.0 / x, -MOST, MOST)); }\n"
++    "vec4 rsq4(float x) { return vec4(min(inversesqrt(abs(x)), MOST)); }\n";
++
++static const char k_lib[] =
+     "vec4 dst4(vec4 a, vec4 b) { return vec4(1.0, a.y * b.y, a.z, b.w); }\n"
+-    "vec4 rcp4(float x) { return vec4(x == 0.0 ? uintBitsToFloat(0x7F800000u) : 1.0 / x); }\n"
+     "vec4 rcc4(float x) {\n"
+     "  float r = 1.0 / x;\n"
+     "  float m = clamp(abs(r), uintBitsToFloat(0x1F800000u), uintBitsToFloat(0x5F800000u));\n"
+     "  return vec4((r < 0.0 || (r == 0.0 && floatBitsToUint(r) != 0u)) ? -m : m);\n"
+     "}\n"
+-    "vec4 rsq4(float x) {\n"
+-    "  float a = abs(x);\n"
+-    "  return vec4(a == 0.0 ? uintBitsToFloat(0x7F800000u) : inversesqrt(a));\n"
+-    "}\n"
+     "vec4 exp4(float x) {\n"
+     "  float f = floor(x);\n"
+-    "  return vec4(exp2(f), x - f, exp2(x), 1.0);\n"
++    "  return vec4(min(exp2(f), MOST), x - f, min(exp2(x), MOST), 1.0);\n"
+     "}\n"
+     "vec4 log4(float x) {\n"
+     "  float a = abs(x);\n"
+-    "  if (a == 0.0) return vec4(-uintBitsToFloat(0x7F800000u), 1.0,\n"
+-    "                            -uintBitsToFloat(0x7F800000u), 1.0);\n"
++    "  if (a == 0.0) return vec4(-MOST, 1.0,\n"
++    "                            -MOST, 1.0);\n"
+     "  float e = floor(log2(a));\n"
+     "  return vec4(e, a / exp2(e), log2(a), 1.0);\n"
+     "}\n"
+@@ -247,7 +261,7 @@ static void head(Buf *bp, const HleVshKey *k)
+     if (k->wbuf) {      /* W-buffering: perspective-correct w for the depth */
+         put(&b, "layout(location = 9) %sout float vW;\n", k->wbuf == 2 ? "noperspective " : "");
+     }
+-    put(&b, "%s", k_lib);
++    put(&b, "%s%s", hle_psh_precise() ? k_lib_exact : k_lib_fast, k_lib);
+     put(&b, "void main() {\n");
+     for (unsigned i = 0; i < 16; i++) {
+         const unsigned half = k->in_mask & (1u << i) ? hle_vsh_halves(k, i) : 0;

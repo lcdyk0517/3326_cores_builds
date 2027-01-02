@@ -1,0 +1,404 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Keep each title's translations next to its shaders
+
+They go to translations/<title ID>.bin. fexrun gets --keep for testing it.
+
+Instructions that access a device become hooked ones only once they faulted 16
+times: Halo's start sets some 250 registers in a row, once, and for each of
+them the rest of the function was translated again. The hooks an earlier run
+found are set again as its translations are used.
+
+---
+ native/core/core.c             |   36 +++++++++++++++++++
+ native/cpu/cpu.cpp             |   76 ++++++++++++++++++++++++++++++++++++++++
+ native/cpu/cpu.h               |    9 +++++
+ native/kernel/kernel.h         |    2 +
+ native/kernel/x86mmio.c        |   35 ++++++++++++++++++
+ tests/native/fexrun/fexrun.cpp |   27 +++++++++-----
+ 6 files changed, 175 insertions(+), 10 deletions(-)
+
+diff --git a/native/core/core.c b/native/core/core.c
+index 4dba446399..2f1cd532b2 100644
+--- a/native/core/core.c
++++ b/native/core/core.c
+@@ -8,6 +8,7 @@
+ #include "native/dev/dev.h"
+ #include "native/dev/usb.h"
+ #include "native/hle/hle_native.h"
++#include "hw/xbox/hle/host.h"
+ #include "native/core/mmio.h"
+ #include "native/core/irq.h"
+ #include "native/core/mods.h"
+@@ -20,7 +21,9 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <strings.h>
++#include <sys/mman.h>
+ #include <sys/prctl.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ 
+ 
+@@ -51,6 +54,9 @@ void nc_core_set_loadstate(const char *path)
+     snprintf(g_loadstate, sizeof(g_loadstate), "%s", path ? path : "");
+ }
+ static bool core_hook_query(void *opaque, uint32_t eip);
++static bool core_readable(void *opaque, uint32_t va, uint32_t len);
++static bool core_hook_found(void *opaque, uint32_t eip);
++static void core_set_found_hook(void *opaque, uint32_t eip);
+ 
+ /* An XBE header's certificate: the title ID and version. */
+ static bool xbe_title(const uint8_t *h, size_t len, uint32_t *tid, uint32_t *ver)
+@@ -268,6 +274,11 @@ bool nc_core_boot(NcCore *c, int disc_fd)
+     }
+     nc_kernel_title_fixups(&c->kernel, &c->xbe.info);
+ 
++    char translations[320];
++    snprintf(translations, sizeof(translations), "%stranslations", hle_host_base_path());
++    mkdir(translations, 0700);
++    snprintf(translations, sizeof(translations), "%stranslations/%08x.bin", hle_host_base_path(),
++             c->xbe.info.title_id);
+     NcCpuConfig cfg = {
+         .membase = c->vm.base,
+         .sysop = nc_kernel_sysop,
+@@ -275,6 +286,10 @@ bool nc_core_boot(NcCore *c, int disc_fd)
+         .hook_query = core_hook_query,
+         .idt_base = c->kernel.idt_va,
+         .idt_limit = 0x7FF,
++        .translations = translations,
++        .readable = core_readable,
++        .hook_found = core_hook_found,
++        .set_found_hook = core_set_found_hook,
+     };
+     nc_core_cpu_backend(c, &cfg);
+     c->cpu = nc_cpu_create(&cfg, c->kernel.kpcr_va);
+@@ -419,6 +434,27 @@ static bool core_hook_query(void *opaque, uint32_t eip)
+     return nc_x86mmio_is_site(eip) || nc_xmv_is_site(k->vm, eip) || nc_hle_hook_query(opaque, eip);
+ }
+ 
++static bool core_hook_found(void *opaque, uint32_t eip)
++{
++    return nc_x86mmio_is_site(eip);
++}
++
++static void core_set_found_hook(void *opaque, uint32_t eip)
++{
++    nc_x86mmio_expect(eip);
++}
++
++static bool core_readable(void *opaque, uint32_t va, uint32_t len)
++{
++    const NcVm *vm = ((const NcKernel *)opaque)->vm;
++    for (uint64_t a = va & ~(NC_PAGE - 1); a < (uint64_t)va + len; a += NC_PAGE) {
++        if (!(vm->vprot[(uint32_t)a / NC_PAGE] & PROT_READ)) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ /* A fault in translated code the core can't take as the guest's: where the
+  * guest was, and what it was doing, before the process goes down with it.
+  * Faults elsewhere go on to ART's handlers unreported (its null checks). */
+diff --git a/native/cpu/cpu.cpp b/native/cpu/cpu.cpp
+index d8dbfb41e2..a6f40b6a2b 100644
+--- a/native/cpu/cpu.cpp
++++ b/native/cpu/cpu.cpp
+@@ -24,8 +24,11 @@
+ #include <FEXCore/Utils/LogManager.h>
+ 
+ #include <asm/sigcontext.h>
++#include <algorithm>
+ #include <cerrno>
+ #include <cstring>
++#include <elf.h>
++#include <link.h>
+ #include <string>
+ #include <sys/mman.h>
+ #include "hw/xbox/hle/prop.h"
+@@ -312,6 +315,78 @@ extern "C" void nc_context_set_eip(NcCpuContext* c, uint32_t eip) {
+   Saved(c).rip = eip;
+ }
+ 
++static bool ReadableAdapter(void* Opaque, uint64_t Address, uint64_t Size) {
++  auto* Cpu = static_cast<NcCpu*>(Opaque);
++  return Cpu->Sys.Cfg.readable(Cpu->Sys.Cfg.opaque, static_cast<uint32_t>(Address), static_cast<uint32_t>(Size));
++}
++
++static bool HookFoundAdapter(void* Opaque, uint64_t Address) {
++  auto* Cpu = static_cast<NcCpu*>(Opaque);
++  return Cpu->Sys.Cfg.hook_found(Cpu->Sys.Cfg.opaque, static_cast<uint32_t>(Address));
++}
++
++static void SetFoundHookAdapter(void* Opaque, uint64_t Address) {
++  auto* Cpu = static_cast<NcCpu*>(Opaque);
++  Cpu->Sys.Cfg.set_found_hook(Cpu->Sys.Cfg.opaque, static_cast<uint32_t>(Address));
++}
++
++// The build ID (NT_GNU_BUILD_ID) of the program or library this is in: another
++// one for every change to the translator.
++static std::string BuildId() {
++  std::string Id;
++  dl_iterate_phdr(
++    [](dl_phdr_info* Info, size_t, void* Out) {
++      const auto Self = reinterpret_cast<uintptr_t>(&BuildId) - Info->dlpi_addr;
++      const auto* End = Info->dlpi_phdr + Info->dlpi_phnum;
++      if (std::none_of(Info->dlpi_phdr, End, [&](const auto& P) { return P.p_type == PT_LOAD && Self - P.p_vaddr < P.p_memsz; })) {
++        return 0;
++      }
++      for (const auto* P = Info->dlpi_phdr; P != End; ++P) {
++        const auto* At = reinterpret_cast<const uint8_t*>(Info->dlpi_addr + P->p_vaddr);
++        const auto* NotesEnd = At + (P->p_type == PT_NOTE ? P->p_memsz : 0);
++        while (At + sizeof(ElfW(Nhdr)) <= NotesEnd) {
++          const auto* Note = reinterpret_cast<const ElfW(Nhdr)*>(At);
++          const auto* Name = At + sizeof(*Note);
++          const auto* Desc = Name + ((Note->n_namesz + 3) & ~3u);
++          if (Note->n_type == NT_GNU_BUILD_ID && Note->n_namesz == 4 && !memcmp(Name, "GNU", 4)) {
++            static_cast<std::string*>(Out)->assign(reinterpret_cast<const char*>(Desc), Note->n_descsz);
++            return 1;
++          }
++          At = Desc + ((Note->n_descsz + 3) & ~3u);
++        }
++      }
++      return 1;
++    },
++    &Id);
++  return Id;
++}
++
++// A/B switch (NC_FEX_KEEP=0, or debug.hakux.fex_keep=0): every start translates anew.
++static void KeepTranslations(NcCpu* Cpu) {
++  const char* e = getenv("NC_FEX_KEEP");
++  char v[NC_PROPERTY_VALUE_MAX] = "";
++#ifdef __ANDROID__
++  hle_prop_get("debug.hakux.fex_keep", v);
++#endif
++  const std::string Id = BuildId();
++  if (!Cpu->Sys.Cfg.translations || Id.empty() || (e && !strcmp(e, "0")) || !strcmp(v, "0")) {
++    nc_log("hakuX-lr-native", "cpu: translations aren't kept");
++    return;
++  }
++  const auto& Cfg = Cpu->Sys.Cfg;
++  const bool Found = Cfg.hook_found && Cfg.set_found_hook;
++  Cpu->CTX->KeepTranslations({
++    .Path = Cfg.translations,
++    .Id = Id.data(),
++    .IdSize = Id.size(),
++    .Readable = Cfg.readable ? ReadableAdapter : nullptr,
++    .HookFound = Found ? HookFoundAdapter : nullptr,
++    .SetFoundHook = Found ? SetFoundHookAdapter : nullptr,
++    .Opaque = Cpu,
++  });
++  Cpu->Sys.Cfg.translations = nullptr; // the caller's
++}
++
+ extern "C" NcCpu* nc_cpu_create(const NcCpuConfig* cfg, uint32_t fs_base) {
+   LogMan::Throw::InstallHandler(AssertHandler);
+   LogMan::Msg::InstallHandler(MsgHandler);
+@@ -454,6 +529,7 @@ extern "C" NcCpu* nc_cpu_create(const NcCpuConfig* cfg, uint32_t fs_base) {
+     S.mxcsr = 0x1F80;
+   }
+   Save(S, cpu->Reset);
++  KeepTranslations(cpu);
+   return cpu;
+ }
+ 
+diff --git a/native/cpu/cpu.h b/native/cpu/cpu.h
+index 6a3f948637..6f48a75d6a 100644
+--- a/native/cpu/cpu.h
++++ b/native/cpu/cpu.h
+@@ -119,6 +119,15 @@ typedef struct NcCpuConfig {
+     bool (*hook_query)(void *opaque, uint32_t eip);
+     uint32_t idt_base; /* what SIDT reports */
+     uint16_t idt_limit;
++    /* The file that keeps the title's translations for its next start (NULL:
++     * none), and whether guest memory [va, va + len) can be read: what is
++     * in the file may be of code that isn't loaded now. */
++    const char *translations;
++    bool (*readable)(void *opaque, uint32_t va, uint32_t len);
++    /* Whether hook_query's hook at eip was found while the guest ran, and
++     * setting it at once, as the file's code has it. */
++    bool (*hook_found)(void *opaque, uint32_t eip);
++    void (*set_found_hook)(void *opaque, uint32_t eip);
+ 
+     /* The KVM backend's (x86-64, #56), which FEX ignores: what FEX reaches
+      * through host faults and system ops comes out of KVM's exits, and the
+diff --git a/native/kernel/kernel.h b/native/kernel/kernel.h
+index 989678da3f..1d1e4b6af4 100644
+--- a/native/kernel/kernel.h
++++ b/native/kernel/kernel.h
+@@ -806,6 +806,8 @@ void nc_kernel_call_fault(NcKernel *k, uint32_t va, bool write);
+ void nc_x86mmio_note(uint32_t eip);
+ void nc_x86mmio_flush(NcKernel *k);
+ bool nc_x86mmio_is_site(uint32_t eip);
++/* A site of an earlier run, before its code runs in this one. */
++void nc_x86mmio_expect(uint32_t eip);
+ bool nc_x86mmio_hook(NcKernel *k, NcFrame *f, uint32_t eip);
+ 
+ /* xmv.c: the XDK movie player's colour conversion, done natively. is_site
+diff --git a/native/kernel/x86mmio.c b/native/kernel/x86mmio.c
+index f64ebb9d48..752b01a28b 100644
+--- a/native/kernel/x86mmio.c
++++ b/native/kernel/x86mmio.c
+@@ -17,11 +17,14 @@
+ #define SITES      4096u
+ #define PENDING    64u
+ #define MAX_STRIKE 3u
++#define MIN_FAULTS 16u      /* before an instruction becomes a site */
+ 
+ static uint32_t g_site[SITES];   /* open addressing on the guest EIP; 0 = empty */
+ static uint8_t g_strikes[SITES]; /* removals, kept per slot of a removed site */
+ static uint32_t g_pending[PENDING];
+ static volatile unsigned g_npending;
++static uint32_t g_seen[SITES];  /* the instructions that faulted, open addressing */
++static uint8_t g_faults[SITES]; /* and how often, up to MIN_FAULTS */
+ 
+ static unsigned slot_of(uint32_t eip)
+ {
+@@ -70,11 +73,33 @@ bool nc_x86mmio_is_site(uint32_t eip)
+     return s < SITES && g_site[s] == eip;
+ }
+ 
++void nc_x86mmio_expect(uint32_t eip)
++{
++    const unsigned s = slot_of(eip);
++    if (eip && eip < 0x80000000u && s < SITES && !nc_x86mmio_site_state(eip)) {
++        g_site[s] = eip;    /* translations without it: nc_x86mmio_flush, when one faults */
++    }
++}
++
+ void nc_x86mmio_note(uint32_t eip)
+ {
+     if (!eip || eip >= 0x80000000u) {
+         return; /* title code only (the slot marker of a removed site is the top bit) */
+     }
++    /* For each site the rest of its function is translated again, milliseconds
++     * for a long one; the faults of code that only sets a device up when the
++     * title starts (hundreds of registers in a row) are microseconds. */
++    unsigned h = (eip * 2654435761u) % SITES;
++    for (unsigned i = 0; i < 16 && g_seen[h] && g_seen[h] != eip; i++) {
++        h = (h + 1) % SITES;
++    }
++    if (!g_seen[h] || g_seen[h] == eip) {
++        g_seen[h] = eip;
++        if (g_faults[h] + 1u < MIN_FAULTS) {
++            g_faults[h]++;
++            return;
++        }
++    }
+     const unsigned n = g_npending;
+     if (n < PENDING) {
+         g_pending[n] = eip;
+@@ -103,8 +128,16 @@ void nc_x86mmio_flush(NcKernel *k)
+     }
+     for (unsigned i = 0; i < n; i++) {
+         const uint32_t eip = g_pending[i];
++        bool again = false;
++        for (unsigned j = 0; j < i; j++) {
++            again |= g_pending[j] == eip;
++        }
++        if (again) {
++            continue;
++        }
+         unsigned s = slot_of(eip);
+         if (s < SITES && g_site[s] == eip) {
++            nc_cpu_invalidate(k->cpu, eip, 1);  /* nc_x86mmio_expect came after this one's translation */
+             continue;
+         }
+         /* A site dropped before: back in the same slot unless it struck out. */
+@@ -385,6 +418,8 @@ void nc_x86mmio_reset(void)
+ {
+     memset(g_site, 0, sizeof(g_site));
+     memset(g_strikes, 0, sizeof(g_strikes));
++    memset(g_seen, 0, sizeof(g_seen));
++    memset(g_faults, 0, sizeof(g_faults));
+     memset(g_pending, 0, sizeof(g_pending));
+     g_npending = 0;
+ }
+diff --git a/tests/native/fexrun/fexrun.cpp b/tests/native/fexrun/fexrun.cpp
+index 7505ea71b0..32c83a6eeb 100644
+--- a/tests/native/fexrun/fexrun.cpp
++++ b/tests/native/fexrun/fexrun.cpp
+@@ -15,6 +15,8 @@
+ //     --no-fault-steps      without going one instruction by itself first
+ //     --sysops              FEX system mode: privileged/system instructions
+ //                           exit to the test handler (tests/native/sysops)
++//     --keep <dir>|<x.tr>   keep each test's translations in <dir>/<name>.tr, or
++//                           all in one file, and use what earlier runs left there
+ //     --dump <dir>          write each test's output region (its .cfg's
+ //                           "out" line) to <dir>/<name>.out, for the CPU
+ //                           differential tests (tests/native/cpudiff)
+@@ -171,6 +173,7 @@ struct Options {
+   bool Verbose = false;
+   bool SysOps = false; // FEX system mode, with the test handler below
+   std::string Dump;    // --dump: each test's output region to <dir>/<name>.out
++  std::string Keep;
+ };
+ 
+ // ------------------------------------------------------------- FEX glue
+@@ -558,7 +561,7 @@ void PrintDigest(FEXCore::Context::Context* CTX, FEXCore::Core::InternalThreadSt
+   }
+ }
+ 
+-int RunOne(const Options& Opt, const std::string& Bin, const std::string& Cfg, const std::string& DumpPath) {
++int RunOne(const Options& Opt, const std::string& Bin, const std::string& Cfg, const std::string& DumpPath, const std::string& KeepPath) {
+   InstallFaultHandlers();
+   LogMan::Throw::InstallHandler(AssertHandler);
+   LogMan::Msg::InstallHandler(MsgHandler);
+@@ -657,6 +660,10 @@ int RunOne(const Options& Opt, const std::string& Bin, const std::string& Cfg, c
+ 
+   auto* Thread = CTX->CreateThread();
+   auto& State = Thread->CurrentFrame->State;
++  if (!KeepPath.empty()) {
++    CTX->KeepTranslations({.Path = KeepPath.c_str(), .Id = "fexrun", .IdSize = 6});
++    usleep(50000); // the file is read meanwhile
++  }
+ 
+   // Call-ret stack with a guard page on each side, as FEX's front ends do.
+   constexpr size_t CRS = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
+@@ -771,7 +778,7 @@ const char* VerdictOf(int Status) {
+ 
+ // Runs one mode in a child; returns its verdict and (with --diff) its digest lines.
+ const char* RunChild(const Options& Opt, const std::string& Base, std::map<std::string, std::string>* Digest,
+-                     const std::string& DumpPath = {}) {
++                     const std::string& DumpPath = {}, const std::string& KeepPath = {}) {
+   int Pipe[2] = {-1, -1};
+   if (Digest && pipe(Pipe) != 0) {
+     return "ERROR";
+@@ -785,7 +792,7 @@ const char* RunChild(const Options& Opt, const std::string& Base, std::map<std::
+       dup2(Pipe[1], 1);
+     }
+     alarm(Opt.TimeoutSec);
+-    _exit(RunOne(Opt, Base + ".bin", Base + ".cfg", DumpPath));
++    _exit(RunOne(Opt, Base + ".bin", Base + ".cfg", DumpPath, KeepPath));
+   }
+   if (Digest) {
+     close(Pipe[1]);
+@@ -841,6 +848,8 @@ int main(int argc, char** argv) {
+       g_NoFaultSteps = true;
+     } else if (A == "--sysops") {
+       Opt.SysOps = true;
++    } else if (A == "--keep") {
++      Opt.Keep = Next();
+     } else if (A == "--dump") {
+       Opt.Dump = Next();
+     } else {
+@@ -868,13 +877,11 @@ int main(int argc, char** argv) {
+     std::string Base = Pos[0] + "/" + Name;
+ 
+     if (!Opt.Diff) {
+-      std::string DumpPath;
+-      if (!Opt.Dump.empty()) {
+-        DumpPath = Name;
+-        std::replace(DumpPath.begin(), DumpPath.end(), '/', '_');
+-        DumpPath = Opt.Dump + "/" + DumpPath + ".out";
+-      }
+-      const char* Verdict = RunChild(Opt, Base, nullptr, DumpPath);
++      std::string FileName = Name;
++      std::replace(FileName.begin(), FileName.end(), '/', '_');
++      const std::string DumpPath = Opt.Dump.empty() ? "" : Opt.Dump + "/" + FileName + ".out";
++      const std::string KeepPath = Opt.Keep.empty() || Opt.Keep.ends_with(".tr") ? Opt.Keep : Opt.Keep + "/" + FileName + ".tr";
++      const char* Verdict = RunChild(Opt, Base, nullptr, DumpPath, KeepPath);
+       Counts[Verdict]++;
+       printf("%s %s%s\n", Verdict, Name.c_str(), Tags.c_str());
+       continue;

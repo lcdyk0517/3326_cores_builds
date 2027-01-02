@@ -1,0 +1,1458 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Emit cheaper AArch64 code for small Cortex-A35 cores in FEXCore
+
+Optimize ALU, conversion, vector, and x87 code generation and redundant
+flag elimination passes in FEXCore for in-order ARMv8.0 Cortex-A35 cores.
+
+---
+ FEXCore/Source/Interface/Core/Core.cpp             |    8 
+ FEXCore/Source/Interface/Core/Frontend.cpp         |    6 
+ FEXCore/Source/Interface/Core/Frontend.h           |    2 
+ FEXCore/Source/Interface/Core/JIT/ALUOps.cpp       |   63 ++
+ .../Source/Interface/Core/JIT/ConversionOps.cpp    |   22 +
+ FEXCore/Source/Interface/Core/JIT/JITClass.h       |    2 
+ FEXCore/Source/Interface/Core/JIT/VectorOps.cpp    |  603 +++++++++++++++++---
+ FEXCore/Source/Interface/Core/OpcodeDispatcher.h   |   23 +
+ .../Interface/Core/OpcodeDispatcher/Vector.cpp     |    7 
+ .../Source/Interface/Core/OpcodeDispatcher/X87.cpp |    8 
+ .../Passes/RedundantFlagCalculationElimination.cpp |    9 
+ .../IR/Passes/x87StackOptimizationPass.cpp         |   19 +
+ 12 files changed, 646 insertions(+), 126 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 1c42224..e8c7d99 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -605,11 +605,11 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+ 
+       const uint64_t InstsInBlock = Block.NumInstructions;
+ 
+-      // haku: in system mode every guest block, multiblock targets included so
+-      // loops are covered, starts by testing InterruptPending. When set, the
+-      // block leaves through the syscall path as SystemOpKind::Interrupt with
++      // haku: in system mode every guest block that can be entered from outside
++      // or that a branch goes back to, so that loops are covered, starts by
++      // testing InterruptPending. When set, the block leaves through the syscall path as SystemOpKind::Interrupt with
+       // RIP at its first instruction, before anything in it has run.
+-      if (SystemOps && InstsInBlock) {
++      if (SystemOps && InstsInBlock && (Block.IsEntryPoint || Block.IsLoopTarget)) {
+         Thread->OpDispatcher->InterruptCheck(Block.Entry, GuestRIP);
+       }
+       if (InstsInBlock == 0) {
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index a7d67c3..7c7abd3 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1231,6 +1231,10 @@ void Decoder::BranchTargetInMultiblockRange() {
+       MaxCondBranchBackwards = std::min(MaxCondBranchBackwards, TargetRIP);
+     }
+ 
++    if (TargetRIP < InstEnd) {
++      LoopTargets.insert(TargetRIP);
++    }
++
+     AddBranchTarget(TargetRIP);
+   } else {
+     if (ExternalBranches) {
+@@ -1774,6 +1778,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+ 
+   for (auto& Block : BlockInfo.Blocks) {
+     Block.IsEntryPoint = BlockInfo.EntryPoints.contains(Block.Entry);
++    Block.IsLoopTarget = LoopTargets.contains(Block.Entry);
+   }
+ 
+   // now that multiblock has settled down, remove any branch masks we put down that didn't end the block
+@@ -1787,6 +1792,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
+   BlockInfo.TotalInstructionCount = 0;
+   BlockInfo.Blocks.clear();
+   VisitedBlocks.clear();
++  LoopTargets.clear();
+   // Reset internal state management
+   Paused = false;
+   BlockResume = -1;
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index ade14bc..3cb0290 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -52,6 +52,7 @@ public:
+     FEXCore::X86Tables::DecodedInst* DecodedInstructions;
+     DecodedBlockStatus BlockStatus;
+     bool IsEntryPoint {};
++    bool IsLoopTarget {}; // haku: a branch goes back to it
+     bool ForceFullSMCDetection {};
+     fextl::vector<DataMask> DataMasks;
+   };
+@@ -206,6 +207,7 @@ private:
+   fextl::set<uint64_t> CurrentBlockTargets;
+   fextl::set<uint64_t> BlocksToDecode;
+   fextl::set<uint64_t> VisitedBlocks;
++  fextl::set<uint64_t> LoopTargets; // haku: targets of backward branches in this unit
+   fextl::set<uint64_t>* ExternalBranches {nullptr};
+ 
+   const fextl::robin_map<uint32_t, GuestRelocationType>* Relocations {nullptr};
+diff --git a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+index f2becf6..a053c25 100644
+--- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+@@ -205,7 +205,21 @@ DEF_OP(TestNZ) {
+     }
+ 
+     unsigned Shift = 32 - IR::OpSizeAsBits(IROp->Size);
++    if (CarryInvertFollows(Node)) {
++      lsl(EmitSize, TMP1, Src1, Shift);
++      cmp(EmitSize, TMP1, 0);
++      return;
++    }
+     cmn(EmitSize, ARMEmitter::Reg::zr, Src1, ARMEmitter::ShiftType::LSL, Shift);
++  } else if (CarryInvertFollows(Node)) {
++    if (IsInlineConstant(Op->Src2, &Const)) {
++      and_(EmitSize, TMP1, Src1, Const);
++      Src1 = TMP1;
++    } else if (Op->Src1 != Op->Src2) {
++      and_(EmitSize, TMP1, Src1, GetReg(Op->Src2));
++      Src1 = TMP1;
++    }
++    cmp(EmitSize, Src1, 0);
+   } else {
+     if (IsInlineConstant(Op->Src2, &Const)) {
+       tst(EmitSize, Src1, Const);
+@@ -296,8 +310,41 @@ DEF_OP(CmpPairZ) {
+ }
+ 
+ DEF_OP(CarryInvert) {
+-  LOGMAN_THROW_A_FMT(CTX->HostFeatures.SupportsFlagM, "Unsupported flagm op");
+-  cfinv();
++  if (CTX->HostFeatures.SupportsFlagM) {
++    cfinv();
++  } else if (CarryInverted == Node) {
++    CarryInverted = {}; // the logical operation before it set the carry already
++  } else {
++    mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
++    eor(ARMEmitter::Size::i32Bit, TMP1, TMP1, 1U << 29);
++    msr(ARMEmitter::SystemRegister::NZCV, TMP1);
++  }
++}
++
++// haku: whether a carry inversion follows this logical operation with nothing
++// between that uses the flags: a compare of the result with 0 gives the same
++// N, Z and V and the inverted carry, for one instruction instead of three.
++bool Arm64JITCore::CarryInvertFollows(IR::Ref Node) {
++  if (CTX->HostFeatures.SupportsFlagM) {
++    return false;
++  }
++
++  auto It = IR->at(Node);
++  for (int i = 0; i < 8; ++i) {
++    ++It;
++    auto [Next, Header] = It();
++    switch (Header->Op) {
++    case IR::OP_CARRYINVERT: CarryInverted = Next; return true;
++    case IR::OP_STOREREGISTER:
++    case IR::OP_STOREPF:
++    case IR::OP_STOREAF:
++    case IR::OP_CONSTANT:
++    case IR::OP_INLINECONSTANT:
++    case IR::OP_GUESTOPCODE: break;
++    default: return false;
++    }
++  }
++  return false;
+ }
+ 
+ DEF_OP(RmifNZCV) {
+@@ -524,7 +571,19 @@ DEF_OP(AndWithFlags) {
+     }
+ 
+     unsigned Shift = 32 - IR::OpSizeAsBits(OpSize);
++    if (CarryInvertFollows(Node)) {
++      lsl(EmitSize, TMP1, Dst, Shift);
++      cmp(EmitSize, TMP1, 0);
++      return;
++    }
+     cmn(EmitSize, ARMEmitter::Reg::zr, Dst, ARMEmitter::ShiftType::LSL, Shift);
++  } else if (CarryInvertFollows(Node)) {
++    if (IsInlineConstant(Op->Src2, &Const)) {
++      and_(EmitSize, Dst, Src1, Const);
++    } else {
++      and_(EmitSize, Dst, Src1, GetReg(Op->Src2));
++    }
++    cmp(EmitSize, Dst, 0);
+   } else {
+     if (IsInlineConstant(Op->Src2, &Const)) {
+       ands(EmitSize, Dst, Src1, Const);
+diff --git a/FEXCore/Source/Interface/Core/JIT/ConversionOps.cpp b/FEXCore/Source/Interface/Core/JIT/ConversionOps.cpp
+index 8252614..2734dd9 100644
+--- a/FEXCore/Source/Interface/Core/JIT/ConversionOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/ConversionOps.cpp
+@@ -533,12 +533,22 @@ DEF_OP(Vector_FToI) {
+ 
+ #undef ROUNDING_FN
+     } else {
+-      switch (Op->Round) {
+-      case IR::RoundMode::Nearest: frintn(SubEmitSize, Dst.Q(), Vector.Q()); break;
+-      case IR::RoundMode::NegInfinity: frintm(SubEmitSize, Dst.Q(), Vector.Q()); break;
+-      case IR::RoundMode::PosInfinity: frintp(SubEmitSize, Dst.Q(), Vector.Q()); break;
+-      case IR::RoundMode::TowardsZero: frintz(SubEmitSize, Dst.Q(), Vector.Q()); break;
+-      case IR::RoundMode::Host: frinti(SubEmitSize, Dst.Q(), Vector.Q()); break;
++      if (OpSize == IR::OpSize::i64Bit) {
++        switch (Op->Round) {
++        case IR::RoundMode::Nearest: frintn(SubEmitSize, Dst.D(), Vector.D()); break;
++        case IR::RoundMode::NegInfinity: frintm(SubEmitSize, Dst.D(), Vector.D()); break;
++        case IR::RoundMode::PosInfinity: frintp(SubEmitSize, Dst.D(), Vector.D()); break;
++        case IR::RoundMode::TowardsZero: frintz(SubEmitSize, Dst.D(), Vector.D()); break;
++        case IR::RoundMode::Host: frinti(SubEmitSize, Dst.D(), Vector.D()); break;
++        }
++      } else {
++        switch (Op->Round) {
++        case IR::RoundMode::Nearest: frintn(SubEmitSize, Dst.Q(), Vector.Q()); break;
++        case IR::RoundMode::NegInfinity: frintm(SubEmitSize, Dst.Q(), Vector.Q()); break;
++        case IR::RoundMode::PosInfinity: frintp(SubEmitSize, Dst.Q(), Vector.Q()); break;
++        case IR::RoundMode::TowardsZero: frintz(SubEmitSize, Dst.Q(), Vector.Q()); break;
++        case IR::RoundMode::Host: frinti(SubEmitSize, Dst.Q(), Vector.Q()); break;
++        }
+       }
+     }
+   }
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 9085ffd..cfaf393 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -678,6 +678,8 @@ private:
+                   ARMEmitter::Register Divisor);
+ 
+   void EmitSuspendInterruptCheck();
++  bool CarryInvertFollows(IR::Ref Node);
++  IR::Ref CarryInverted {}; // the CarryInvert CarryInvertFollows did already
+ 
+   void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF);
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp b/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp
+index dc17b12..6816f37 100644
+--- a/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/VectorOps.cpp
+@@ -13,6 +13,12 @@ $end_info$
+ 
+ namespace FEXCore::CPU {
+ 
++// 64-bit work on elements that fit in it more than once (MMX, and the halves the opcode dispatcher asks for): the
++// 64-bit form gives the same result, and small cores with a 64-bit vector unit take half the time for it.
++static bool IsHalfVector(const IR::IROp_Header* IROp) {
++  return IROp->Size == IR::OpSize::i64Bit && IROp->ElementSize != IR::OpSize::i64Bit;
++}
++
+ #define DEF_UNOP(FEXOp, ARMOp, ScalarCase)                                                                                          \
+   DEF_OP(FEXOp) {                                                                                                                   \
+     const auto Op = IROp->C<IR::IROp_##FEXOp>();                                                                                    \
+@@ -32,7 +38,11 @@ namespace FEXCore::CPU {
+       if (ElementSize == OpSize && ScalarCase) {                                                                                    \
+         ARMOp(SubRegSize, Dst.D(), Src.D());                                                                                        \
+       } else {                                                                                                                      \
+-        ARMOp(SubRegSize, Dst.Q(), Src.Q());                                                                                        \
++        if (IsHalfVector(IROp)) {                                                                                                   \
++          ARMOp(SubRegSize, Dst.D(), Src.D());                                                                                      \
++        } else {                                                                                                                    \
++          ARMOp(SubRegSize, Dst.Q(), Src.Q());                                                                                      \
++        }                                                                                                                           \
+       }                                                                                                                             \
+     }                                                                                                                               \
+   }
+@@ -74,10 +84,19 @@ namespace FEXCore::CPU {
+     if (HostSupportsSVE256 && Is256Bit) {                                                                                           \
+       ARMOp(SubRegSize, Dst.Z(), Vector1.Z(), Vector2.Z());                                                                         \
+     } else {                                                                                                                        \
+-      ARMOp(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());                                                                         \
++      if (IsHalfVector(IROp)) {                                                                                                     \
++        ARMOp(SubRegSize, Dst.D(), Vector1.D(), Vector2.D());                                                                       \
++      } else {                                                                                                                      \
++        ARMOp(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());                                                                       \
++      }                                                                                                                             \
+     }                                                                                                                               \
+   }
+ 
++// Two halves put together with one of them in place: an insert
++static bool ElementSizeIs64(const IR::IROp_Header* IROp) {
++  return IROp->Size == IR::OpSize::i128Bit && IROp->ElementSize == IR::OpSize::i64Bit;
++}
++
+ #define DEF_ZIPOP(FEXOp, ARMOp)                                                                                                     \
+   DEF_OP(FEXOp) {                                                                                                                   \
+     const auto Op = IROp->C<IR::IROp_##FEXOp>();                                                                                    \
+@@ -94,7 +113,11 @@ namespace FEXCore::CPU {
+     if (HostSupportsSVE256 && Is256Bit) {                                                                                           \
+       ARMOp(SubRegSize, Dst.Z(), VectorLower.Z(), VectorUpper.Z());                                                                 \
+     } else {                                                                                                                        \
+-      if (OpSize == IR::OpSize::i64Bit) {                                                                                           \
++      if (IROp->Op == IR::OP_VZIP && ElementSizeIs64(IROp) && Dst == VectorLower) {                                                 \
++        ins(ARMEmitter::SubRegSize::i64Bit, Dst, 1, VectorUpper, 0);                                                                \
++      } else if (IROp->Op == IR::OP_VZIP2 && ElementSizeIs64(IROp) && Dst == VectorUpper) {                                         \
++        ins(ARMEmitter::SubRegSize::i64Bit, Dst, 0, VectorLower, 1);                                                                \
++      } else if (OpSize == IR::OpSize::i64Bit) {                                                                                    \
+         ARMOp(SubRegSize, Dst.D(), VectorLower.D(), VectorUpper.D());                                                               \
+       } else {                                                                                                                      \
+         ARMOp(SubRegSize, Dst.Q(), VectorLower.Q(), VectorUpper.Q());                                                               \
+@@ -135,7 +158,11 @@ namespace FEXCore::CPU {
+         default: break;                                                                                                             \
+         }                                                                                                                           \
+       } else {                                                                                                                      \
+-        ARMOp(SubRegSize, Dst.Q(), Src.Q());                                                                                        \
++        if (IsHalfVector(IROp)) {                                                                                                   \
++          ARMOp(SubRegSize, Dst.D(), Src.D());                                                                                      \
++        } else {                                                                                                                    \
++          ARMOp(SubRegSize, Dst.Q(), Src.Q());                                                                                      \
++        }                                                                                                                           \
+       }                                                                                                                             \
+     }                                                                                                                               \
+   }
+@@ -175,7 +202,11 @@ namespace FEXCore::CPU {
+         default: break;                                                                                                             \
+         }                                                                                                                           \
+       } else {                                                                                                                      \
+-        ARMOp(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());                                                                       \
++        if (IsHalfVector(IROp)) {                                                                                                   \
++          ARMOp(SubRegSize, Dst.D(), Vector1.D(), Vector2.D());                                                                     \
++        } else {                                                                                                                    \
++          ARMOp(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());                                                                     \
++        }                                                                                                                           \
+       }                                                                                                                             \
+     }                                                                                                                               \
+   }
+@@ -1195,7 +1226,7 @@ DEF_OP(LoadNamedVectorConstant) {
+ 
+   const auto Dst = GetVReg(Node);
+   switch (Op->Constant) {
+-  case FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_ZERO: movi(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), 0); return;
++  case FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_ZERO: movi(ARMEmitter::SubRegSize::i64Bit, Dst.D(), 0); return;
+   default:
+     // Intentionally doing nothing.
+     break;
+@@ -1272,10 +1303,10 @@ DEF_OP(VMov) {
+   const auto Source = GetVReg(Op->Source);
+   const auto Sub64BitHandler = [&](ARMEmitter::SubRegSize InsertSize) {
+     if (Dst != Source) {
+-      movi(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), 0);
++      movi(ARMEmitter::SubRegSize::i64Bit, Dst.D(), 0);
+       ins(InsertSize, Dst, 0, Source, 0);
+     } else {
+-      movi(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), 0);
++      movi(ARMEmitter::SubRegSize::i64Bit, VTMP1.D(), 0);
+       ins(InsertSize, VTMP1, 0, Source, 0);
+       mov(Dst.Q(), VTMP1.Q());
+     }
+@@ -1525,7 +1556,11 @@ DEF_OP(VURAvg) {
+       urhadd(SubRegSize, Dst.Z(), Mask, Dst.Z(), Vector2.Z());
+     }
+   } else {
+-    urhadd(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
++    if (IsHalfVector(IROp)) {
++      urhadd(SubRegSize, Dst.D(), Vector1.D(), Vector2.D());
++    } else {
++      urhadd(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
++    }
+   }
+ }
+ 
+@@ -1679,23 +1714,55 @@ DEF_OP(VFMin) {
+ 
+     if (HostSupportsAFP) {
+       // AFP.AH lets fmin behave like x86 min
+-      fmin(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
++      if (IsHalfVector(IROp)) {
++        fmin(SubRegSize, Dst.D(), Vector1.D(), Vector2.D());
++      } else {
++        fmin(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
++      }
+       return;
+     }
+ 
+     if (Dst == Vector1) {
+       // Destination is already Vector1, need to insert Vector2 on false.
+-      fcmgt(SubRegSize, VTMP1.Q(), Vector2.Q(), Vector1.Q());
+-      bif(Dst.Q(), Vector2.Q(), VTMP1.Q());
++      if (IsHalfVector(IROp)) {
++        fcmgt(SubRegSize, VTMP1.D(), Vector2.D(), Vector1.D());
++      } else {
++        fcmgt(SubRegSize, VTMP1.Q(), Vector2.Q(), Vector1.Q());
++      }
++      if (IsHalfVector(IROp)) {
++        bif(Dst.D(), Vector2.D(), VTMP1.D());
++      } else {
++        bif(Dst.Q(), Vector2.Q(), VTMP1.Q());
++      }
+     } else if (Dst == Vector2) {
+       // Destination is already Vector2, Invert arguments and insert Vector1 on false.
+-      fcmgt(SubRegSize, VTMP1.Q(), Vector2.Q(), Vector1.Q());
+-      bit(Dst.Q(), Vector1.Q(), VTMP1.Q());
++      if (IsHalfVector(IROp)) {
++        fcmgt(SubRegSize, VTMP1.D(), Vector2.D(), Vector1.D());
++      } else {
++        fcmgt(SubRegSize, VTMP1.Q(), Vector2.Q(), Vector1.Q());
++      }
++      if (IsHalfVector(IROp)) {
++        bit(Dst.D(), Vector1.D(), VTMP1.D());
++      } else {
++        bit(Dst.Q(), Vector1.Q(), VTMP1.Q());
++      }
+     } else {
+       // Dst is not either source, need a move.
+-      fcmgt(SubRegSize, VTMP1.Q(), Vector2.Q(), Vector1.Q());
+-      mov(Dst.Q(), Vector1.Q());
+-      bif(Dst.Q(), Vector2.Q(), VTMP1.Q());
++      if (IsHalfVector(IROp)) {
++        fcmgt(SubRegSize, VTMP1.D(), Vector2.D(), Vector1.D());
++      } else {
++        fcmgt(SubRegSize, VTMP1.Q(), Vector2.Q(), Vector1.Q());
++      }
++      if (IsHalfVector(IROp)) {
++        mov(Dst.D(), Vector1.D());
++      } else {
++        mov(Dst.Q(), Vector1.Q());
++      }
++      if (IsHalfVector(IROp)) {
++        bif(Dst.D(), Vector2.D(), VTMP1.D());
++      } else {
++        bif(Dst.Q(), Vector2.Q(), VTMP1.Q());
++      }
+     }
+   }
+ }
+@@ -1738,23 +1805,55 @@ DEF_OP(VFMax) {
+ 
+     if (HostSupportsAFP) {
+       // AFP.AH lets fmax behave like x86 max
+-      fmax(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
++      if (IsHalfVector(IROp)) {
++        fmax(SubRegSize, Dst.D(), Vector1.D(), Vector2.D());
++      } else {
++        fmax(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
++      }
+       return;
+     }
+ 
+     if (Dst == Vector1) {
+       // Destination is already Vector1, need to insert Vector2 on true.
+-      fcmgt(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
+-      bif(Dst.Q(), Vector2.Q(), VTMP1.Q());
++      if (IsHalfVector(IROp)) {
++        fcmgt(SubRegSize, VTMP1.D(), Vector1.D(), Vector2.D());
++      } else {
++        fcmgt(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
++      }
++      if (IsHalfVector(IROp)) {
++        bif(Dst.D(), Vector2.D(), VTMP1.D());
++      } else {
++        bif(Dst.Q(), Vector2.Q(), VTMP1.Q());
++      }
+     } else if (Dst == Vector2) {
+       // Destination is already Vector2, Invert arguments and insert Vector1 on true.
+-      fcmgt(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
+-      bit(Dst.Q(), Vector1.Q(), VTMP1.Q());
++      if (IsHalfVector(IROp)) {
++        fcmgt(SubRegSize, VTMP1.D(), Vector1.D(), Vector2.D());
++      } else {
++        fcmgt(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
++      }
++      if (IsHalfVector(IROp)) {
++        bit(Dst.D(), Vector1.D(), VTMP1.D());
++      } else {
++        bit(Dst.Q(), Vector1.Q(), VTMP1.Q());
++      }
+     } else {
+       // Dst is not either source, need a move.
+-      fcmgt(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
+-      mov(Dst.Q(), Vector1.Q());
+-      bif(Dst.Q(), Vector2.Q(), VTMP1.Q());
++      if (IsHalfVector(IROp)) {
++        fcmgt(SubRegSize, VTMP1.D(), Vector1.D(), Vector2.D());
++      } else {
++        fcmgt(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
++      }
++      if (IsHalfVector(IROp)) {
++        mov(Dst.D(), Vector1.D());
++      } else {
++        mov(Dst.Q(), Vector1.Q());
++      }
++      if (IsHalfVector(IROp)) {
++        bif(Dst.D(), Vector2.D(), VTMP1.D());
++      } else {
++        bif(Dst.Q(), Vector2.Q(), VTMP1.Q());
++      }
+     }
+   }
+ }
+@@ -1776,7 +1875,7 @@ DEF_OP(VFRecp) {
+     // haku: the CPU's table (Context::SetRcpTable), a lane at a time.
+     const unsigned Lanes = IsScalar ? 1 : IR::OpSizeToSize(OpSize) / 4;
+     if (!IsScalar) {
+-      movi(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), 0);
++      movi(ARMEmitter::SubRegSize::i64Bit, VTMP1.D(), 0);
+     }
+     for (unsigned i = 0; i < Lanes; ++i) {
+       umov<ARMEmitter::SubRegSize::i32Bit>(TMP1, Vector, i);
+@@ -1917,7 +2016,7 @@ DEF_OP(VFRSqrt) {
+     // haku: the CPU's table (Context::SetRSqrtTable), a lane at a time.
+     const unsigned Lanes = IsScalar ? 1 : IR::OpSizeToSize(OpSize) / 4;
+     if (!IsScalar) {
+-      movi(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), 0);
++      movi(ARMEmitter::SubRegSize::i64Bit, VTMP1.D(), 0);
+     }
+     for (unsigned i = 0; i < Lanes; ++i) {
+       umov<ARMEmitter::SubRegSize::i32Bit>(TMP1, Vector, i);
+@@ -2052,7 +2151,11 @@ DEF_OP(VNot) {
+   if (HostSupportsSVE256 && Is256Bit) {
+     not_(ARMEmitter::SubRegSize::i8Bit, Dst.Z(), PRED_TMP_32B.Merging(), Vector.Z());
+   } else {
+-    mvn(ARMEmitter::SubRegSize::i8Bit, Dst.Q(), Vector.Q());
++    if (IsHalfVector(IROp)) {
++      mvn(ARMEmitter::SubRegSize::i8Bit, Dst.D(), Vector.D());
++    } else {
++      mvn(ARMEmitter::SubRegSize::i8Bit, Dst.Q(), Vector.Q());
++    }
+   }
+ }
+ 
+@@ -2090,17 +2193,41 @@ DEF_OP(VUMin) {
+     case IR::OpSize::i8Bit:
+     case IR::OpSize::i16Bit:
+     case IR::OpSize::i32Bit: {
+-      umin(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
++      if (IsHalfVector(IROp)) {
++        umin(SubRegSize, Dst.D(), Vector1.D(), Vector2.D());
++      } else {
++        umin(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
++      }
+       break;
+     }
+     case IR::OpSize::i64Bit: {
+       if (Dst != Vector1 && Dst != Vector2) {
+-        cmhi(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
+-        bsl(Dst.Q(), Vector2.Q(), Vector1.Q());
++        if (IsHalfVector(IROp)) {
++          cmhi(SubRegSize, Dst.D(), Vector1.D(), Vector2.D());
++        } else {
++          cmhi(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
++        }
++        if (IsHalfVector(IROp)) {
++          bsl(Dst.D(), Vector2.D(), Vector1.D());
++        } else {
++          bsl(Dst.Q(), Vector2.Q(), Vector1.Q());
++        }
+       } else {
+-        cmhi(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
+-        bsl(VTMP1.Q(), Vector2.Q(), Vector1.Q());
+-        mov(Dst.Q(), VTMP1.Q());
++        if (IsHalfVector(IROp)) {
++          cmhi(SubRegSize, VTMP1.D(), Vector1.D(), Vector2.D());
++        } else {
++          cmhi(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
++        }
++        if (IsHalfVector(IROp)) {
++          bsl(VTMP1.D(), Vector2.D(), Vector1.D());
++        } else {
++          bsl(VTMP1.Q(), Vector2.Q(), Vector1.Q());
++        }
++        if (IsHalfVector(IROp)) {
++          mov(Dst.D(), VTMP1.D());
++        } else {
++          mov(Dst.Q(), VTMP1.Q());
++        }
+       }
+       break;
+     }
+@@ -2143,17 +2270,41 @@ DEF_OP(VSMin) {
+     case IR::OpSize::i8Bit:
+     case IR::OpSize::i16Bit:
+     case IR::OpSize::i32Bit: {
+-      smin(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
++      if (IsHalfVector(IROp)) {
++        smin(SubRegSize, Dst.D(), Vector1.D(), Vector2.D());
++      } else {
++        smin(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
++      }
+       break;
+     }
+     case IR::OpSize::i64Bit: {
+       if (Dst != Vector1 && Dst != Vector2) {
+-        cmgt(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
+-        bsl(Dst.Q(), Vector2.Q(), Vector1.Q());
++        if (IsHalfVector(IROp)) {
++          cmgt(SubRegSize, Dst.D(), Vector1.D(), Vector2.D());
++        } else {
++          cmgt(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
++        }
++        if (IsHalfVector(IROp)) {
++          bsl(Dst.D(), Vector2.D(), Vector1.D());
++        } else {
++          bsl(Dst.Q(), Vector2.Q(), Vector1.Q());
++        }
+       } else {
+-        cmgt(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
+-        bsl(VTMP1.Q(), Vector2.Q(), Vector1.Q());
+-        mov(Dst.Q(), VTMP1.Q());
++        if (IsHalfVector(IROp)) {
++          cmgt(SubRegSize, VTMP1.D(), Vector1.D(), Vector2.D());
++        } else {
++          cmgt(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
++        }
++        if (IsHalfVector(IROp)) {
++          bsl(VTMP1.D(), Vector2.D(), Vector1.D());
++        } else {
++          bsl(VTMP1.Q(), Vector2.Q(), Vector1.Q());
++        }
++        if (IsHalfVector(IROp)) {
++          mov(Dst.D(), VTMP1.D());
++        } else {
++          mov(Dst.Q(), VTMP1.Q());
++        }
+       }
+       break;
+     }
+@@ -2196,17 +2347,41 @@ DEF_OP(VUMax) {
+     case IR::OpSize::i8Bit:
+     case IR::OpSize::i16Bit:
+     case IR::OpSize::i32Bit: {
+-      umax(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
++      if (IsHalfVector(IROp)) {
++        umax(SubRegSize, Dst.D(), Vector1.D(), Vector2.D());
++      } else {
++        umax(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
++      }
+       break;
+     }
+     case IR::OpSize::i64Bit: {
+       if (Dst != Vector1 && Dst != Vector2) {
+-        cmhi(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
+-        bsl(Dst.Q(), Vector1.Q(), Vector2.Q());
++        if (IsHalfVector(IROp)) {
++          cmhi(SubRegSize, Dst.D(), Vector1.D(), Vector2.D());
++        } else {
++          cmhi(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
++        }
++        if (IsHalfVector(IROp)) {
++          bsl(Dst.D(), Vector1.D(), Vector2.D());
++        } else {
++          bsl(Dst.Q(), Vector1.Q(), Vector2.Q());
++        }
+       } else {
+-        cmhi(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
+-        bsl(VTMP1.Q(), Vector1.Q(), Vector2.Q());
+-        mov(Dst.Q(), VTMP1.Q());
++        if (IsHalfVector(IROp)) {
++          cmhi(SubRegSize, VTMP1.D(), Vector1.D(), Vector2.D());
++        } else {
++          cmhi(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
++        }
++        if (IsHalfVector(IROp)) {
++          bsl(VTMP1.D(), Vector1.D(), Vector2.D());
++        } else {
++          bsl(VTMP1.Q(), Vector1.Q(), Vector2.Q());
++        }
++        if (IsHalfVector(IROp)) {
++          mov(Dst.D(), VTMP1.D());
++        } else {
++          mov(Dst.Q(), VTMP1.Q());
++        }
+       }
+       break;
+     }
+@@ -2249,17 +2424,41 @@ DEF_OP(VSMax) {
+     case IR::OpSize::i8Bit:
+     case IR::OpSize::i16Bit:
+     case IR::OpSize::i32Bit: {
+-      smax(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
++      if (IsHalfVector(IROp)) {
++        smax(SubRegSize, Dst.D(), Vector1.D(), Vector2.D());
++      } else {
++        smax(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
++      }
+       break;
+     }
+     case IR::OpSize::i64Bit: {
+       if (Dst != Vector1 && Dst != Vector2) {
+-        cmgt(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
+-        bsl(Dst.Q(), Vector1.Q(), Vector2.Q());
++        if (IsHalfVector(IROp)) {
++          cmgt(SubRegSize, Dst.D(), Vector1.D(), Vector2.D());
++        } else {
++          cmgt(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
++        }
++        if (IsHalfVector(IROp)) {
++          bsl(Dst.D(), Vector1.D(), Vector2.D());
++        } else {
++          bsl(Dst.Q(), Vector1.Q(), Vector2.Q());
++        }
+       } else {
+-        cmgt(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
+-        bsl(VTMP1.Q(), Vector1.Q(), Vector2.Q());
+-        mov(Dst.Q(), VTMP1.Q());
++        if (IsHalfVector(IROp)) {
++          cmgt(SubRegSize, VTMP1.D(), Vector1.D(), Vector2.D());
++        } else {
++          cmgt(SubRegSize, VTMP1.Q(), Vector1.Q(), Vector2.Q());
++        }
++        if (IsHalfVector(IROp)) {
++          bsl(VTMP1.D(), Vector1.D(), Vector2.D());
++        } else {
++          bsl(VTMP1.Q(), Vector1.Q(), Vector2.Q());
++        }
++        if (IsHalfVector(IROp)) {
++          mov(Dst.D(), VTMP1.D());
++        } else {
++          mov(Dst.Q(), VTMP1.Q());
++        }
+       }
+       break;
+     }
+@@ -2370,7 +2569,11 @@ DEF_OP(VCMPEQ) {
+     if (IsScalar) {
+       cmeq(SubRegSize.Scalar, Dst, Vector1, Vector2);
+     } else {
+-      cmeq(SubRegSize.Vector, Dst.Q(), Vector1.Q(), Vector2.Q());
++      if (IsHalfVector(IROp)) {
++        cmeq(SubRegSize.Vector, Dst.D(), Vector1.D(), Vector2.D());
++      } else {
++        cmeq(SubRegSize.Vector, Dst.Q(), Vector1.Q(), Vector2.Q());
++      }
+     }
+   }
+ }
+@@ -2412,7 +2615,11 @@ DEF_OP(VCMPEQZ) {
+     if (IsScalar) {
+       cmeq(SubRegSize.Scalar, Dst, Vector);
+     } else {
+-      cmeq(SubRegSize.Vector, Dst.Q(), Vector.Q());
++      if (IsHalfVector(IROp)) {
++        cmeq(SubRegSize.Vector, Dst.D(), Vector.D());
++      } else {
++        cmeq(SubRegSize.Vector, Dst.Q(), Vector.Q());
++      }
+     }
+   }
+ }
+@@ -2452,7 +2659,11 @@ DEF_OP(VCMPGT) {
+     if (IsScalar) {
+       cmgt(SubRegSize.Scalar, Dst, Vector1, Vector2);
+     } else {
+-      cmgt(SubRegSize.Vector, Dst.Q(), Vector1.Q(), Vector2.Q());
++      if (IsHalfVector(IROp)) {
++        cmgt(SubRegSize.Vector, Dst.D(), Vector1.D(), Vector2.D());
++      } else {
++        cmgt(SubRegSize.Vector, Dst.Q(), Vector1.Q(), Vector2.Q());
++      }
+     }
+   }
+ }
+@@ -2492,7 +2703,11 @@ DEF_OP(VUCMPGT) {
+     if (IsScalar) {
+       cmhi(SubRegSize.Scalar, Dst, Vector1, Vector2);
+     } else {
+-      cmhi(SubRegSize.Vector, Dst.Q(), Vector1.Q(), Vector2.Q());
++      if (IsHalfVector(IROp)) {
++        cmhi(SubRegSize.Vector, Dst.D(), Vector1.D(), Vector2.D());
++      } else {
++        cmhi(SubRegSize.Vector, Dst.Q(), Vector1.Q(), Vector2.Q());
++      }
+     }
+   }
+ }
+@@ -2531,7 +2746,11 @@ DEF_OP(VCMPGTZ) {
+     if (IsScalar) {
+       cmgt(SubRegSize.Scalar, Dst, Vector);
+     } else {
+-      cmgt(SubRegSize.Vector, Dst.Q(), Vector.Q());
++      if (IsHalfVector(IROp)) {
++        cmgt(SubRegSize.Vector, Dst.D(), Vector.D());
++      } else {
++        cmgt(SubRegSize.Vector, Dst.Q(), Vector.Q());
++      }
+     }
+   }
+ }
+@@ -2570,7 +2789,11 @@ DEF_OP(VCMPLTZ) {
+     if (IsScalar) {
+       cmlt(SubRegSize.Scalar, Dst, Vector);
+     } else {
+-      cmlt(SubRegSize.Vector, Dst.Q(), Vector.Q());
++      if (IsHalfVector(IROp)) {
++        cmlt(SubRegSize.Vector, Dst.D(), Vector.D());
++      } else {
++        cmlt(SubRegSize.Vector, Dst.Q(), Vector.Q());
++      }
+     }
+   }
+ }
+@@ -2609,7 +2832,11 @@ DEF_OP(VFCMPEQ) {
+       default: break;
+       }
+     } else {
+-      fcmeq(SubRegSize.Vector, Dst.Q(), Vector1.Q(), Vector2.Q());
++      if (IsHalfVector(IROp)) {
++        fcmeq(SubRegSize.Vector, Dst.D(), Vector1.D(), Vector2.D());
++      } else {
++        fcmeq(SubRegSize.Vector, Dst.Q(), Vector1.Q(), Vector2.Q());
++      }
+     }
+   }
+ }
+@@ -2649,8 +2876,16 @@ DEF_OP(VFCMPNEQ) {
+       }
+       mvn(ARMEmitter::SubRegSize::i8Bit, Dst.D(), Dst.D());
+     } else {
+-      fcmeq(SubRegSize.Vector, Dst.Q(), Vector1.Q(), Vector2.Q());
+-      mvn(ARMEmitter::SubRegSize::i8Bit, Dst.Q(), Dst.Q());
++      if (IsHalfVector(IROp)) {
++        fcmeq(SubRegSize.Vector, Dst.D(), Vector1.D(), Vector2.D());
++      } else {
++        fcmeq(SubRegSize.Vector, Dst.Q(), Vector1.Q(), Vector2.Q());
++      }
++      if (IsHalfVector(IROp)) {
++        mvn(ARMEmitter::SubRegSize::i8Bit, Dst.D(), Dst.D());
++      } else {
++        mvn(ARMEmitter::SubRegSize::i8Bit, Dst.Q(), Dst.Q());
++      }
+     }
+   }
+ }
+@@ -2689,7 +2924,11 @@ DEF_OP(VFCMPLT) {
+       default: break;
+       }
+     } else {
+-      fcmgt(SubRegSize.Vector, Dst.Q(), Vector2.Q(), Vector1.Q());
++      if (IsHalfVector(IROp)) {
++        fcmgt(SubRegSize.Vector, Dst.D(), Vector2.D(), Vector1.D());
++      } else {
++        fcmgt(SubRegSize.Vector, Dst.Q(), Vector2.Q(), Vector1.Q());
++      }
+     }
+   }
+ }
+@@ -2728,7 +2967,11 @@ DEF_OP(VFCMPGT) {
+       default: break;
+       }
+     } else {
+-      fcmgt(SubRegSize.Vector, Dst.Q(), Vector1.Q(), Vector2.Q());
++      if (IsHalfVector(IROp)) {
++        fcmgt(SubRegSize.Vector, Dst.D(), Vector1.D(), Vector2.D());
++      } else {
++        fcmgt(SubRegSize.Vector, Dst.Q(), Vector1.Q(), Vector2.Q());
++      }
+     }
+   }
+ }
+@@ -2767,7 +3010,11 @@ DEF_OP(VFCMPLE) {
+       default: break;
+       }
+     } else {
+-      fcmge(SubRegSize.Vector, Dst.Q(), Vector2.Q(), Vector1.Q());
++      if (IsHalfVector(IROp)) {
++        fcmge(SubRegSize.Vector, Dst.D(), Vector2.D(), Vector1.D());
++      } else {
++        fcmge(SubRegSize.Vector, Dst.Q(), Vector2.Q(), Vector1.Q());
++      }
+     }
+   }
+ }
+@@ -2816,9 +3063,21 @@ DEF_OP(VFCMPORD) {
+       default: break;
+       }
+     } else {
+-      fcmge(SubRegSize.Vector, VTMP1.Q(), Vector1.Q(), Vector2.Q());
+-      fcmgt(SubRegSize.Vector, VTMP2.Q(), Vector2.Q(), Vector1.Q());
+-      orr(Dst.Q(), VTMP1.Q(), VTMP2.Q());
++      if (IsHalfVector(IROp)) {
++        fcmge(SubRegSize.Vector, VTMP1.D(), Vector1.D(), Vector2.D());
++      } else {
++        fcmge(SubRegSize.Vector, VTMP1.Q(), Vector1.Q(), Vector2.Q());
++      }
++      if (IsHalfVector(IROp)) {
++        fcmgt(SubRegSize.Vector, VTMP2.D(), Vector2.D(), Vector1.D());
++      } else {
++        fcmgt(SubRegSize.Vector, VTMP2.Q(), Vector2.Q(), Vector1.Q());
++      }
++      if (IsHalfVector(IROp)) {
++        orr(Dst.D(), VTMP1.D(), VTMP2.D());
++      } else {
++        orr(Dst.Q(), VTMP1.Q(), VTMP2.Q());
++      }
+     }
+   }
+ }
+@@ -2865,10 +3124,26 @@ DEF_OP(VFCMPUNO) {
+       default: break;
+       }
+     } else {
+-      fcmge(SubRegSize.Vector, VTMP1.Q(), Vector1.Q(), Vector2.Q());
+-      fcmgt(SubRegSize.Vector, VTMP2.Q(), Vector2.Q(), Vector1.Q());
+-      orr(Dst.Q(), VTMP1.Q(), VTMP2.Q());
+-      mvn(ARMEmitter::SubRegSize::i8Bit, Dst.Q(), Dst.Q());
++      if (IsHalfVector(IROp)) {
++        fcmge(SubRegSize.Vector, VTMP1.D(), Vector1.D(), Vector2.D());
++      } else {
++        fcmge(SubRegSize.Vector, VTMP1.Q(), Vector1.Q(), Vector2.Q());
++      }
++      if (IsHalfVector(IROp)) {
++        fcmgt(SubRegSize.Vector, VTMP2.D(), Vector2.D(), Vector1.D());
++      } else {
++        fcmgt(SubRegSize.Vector, VTMP2.Q(), Vector2.Q(), Vector1.Q());
++      }
++      if (IsHalfVector(IROp)) {
++        orr(Dst.D(), VTMP1.D(), VTMP2.D());
++      } else {
++        orr(Dst.Q(), VTMP1.Q(), VTMP2.Q());
++      }
++      if (IsHalfVector(IROp)) {
++        mvn(ARMEmitter::SubRegSize::i8Bit, Dst.D(), Dst.D());
++      } else {
++        mvn(ARMEmitter::SubRegSize::i8Bit, Dst.Q(), Dst.Q());
++      }
+     }
+   }
+ }
+@@ -2912,20 +3187,36 @@ DEF_OP(VUShl) {
+   } else {
+     if (RangeCheck) {
+       if (ElementSize < IR::OpSize::i64Bit) {
+-        movi(SubRegSize, VTMP1.Q(), MaxShift);
+-        umin(SubRegSize, VTMP1.Q(), VTMP1.Q(), ShiftVector.Q());
++        movi(SubRegSize, VTMP1.D(), MaxShift);
++        if (IsHalfVector(IROp)) {
++          umin(SubRegSize, VTMP1.D(), VTMP1.D(), ShiftVector.D());
++        } else {
++          umin(SubRegSize, VTMP1.Q(), VTMP1.Q(), ShiftVector.Q());
++        }
+       } else {
+         LoadConstant(ARMEmitter::Size::i64Bit, TMP1, MaxShift);
+         dup(SubRegSize, VTMP1.Q(), TMP1.R());
+ 
+         // UMIN is silly on Adv.SIMD and doesn't have a variant that handles 64-bit elements
+-        cmhi(SubRegSize, VTMP2.Q(), ShiftVector.Q(), VTMP1.Q());
+-        bif(VTMP1.Q(), ShiftVector.Q(), VTMP2.Q());
++        if (IsHalfVector(IROp)) {
++          cmhi(SubRegSize, VTMP2.D(), ShiftVector.D(), VTMP1.D());
++        } else {
++          cmhi(SubRegSize, VTMP2.Q(), ShiftVector.Q(), VTMP1.Q());
++        }
++        if (IsHalfVector(IROp)) {
++          bif(VTMP1.D(), ShiftVector.D(), VTMP2.D());
++        } else {
++          bif(VTMP1.Q(), ShiftVector.Q(), VTMP2.Q());
++        }
+       }
+       ShiftVector = VTMP1;
+     }
+ 
+-    ushl(SubRegSize, Dst.Q(), Vector.Q(), ShiftVector.Q());
++    if (IsHalfVector(IROp)) {
++      ushl(SubRegSize, Dst.D(), Vector.D(), ShiftVector.D());
++    } else {
++      ushl(SubRegSize, Dst.Q(), Vector.Q(), ShiftVector.Q());
++    }
+   }
+ }
+ 
+@@ -2968,23 +3259,43 @@ DEF_OP(VUShr) {
+   } else {
+     if (RangeCheck) {
+       if (ElementSize < IR::OpSize::i64Bit) {
+-        movi(SubRegSize, VTMP1.Q(), MaxShift);
+-        umin(SubRegSize, VTMP1.Q(), VTMP1.Q(), ShiftVector.Q());
++        movi(SubRegSize, VTMP1.D(), MaxShift);
++        if (IsHalfVector(IROp)) {
++          umin(SubRegSize, VTMP1.D(), VTMP1.D(), ShiftVector.D());
++        } else {
++          umin(SubRegSize, VTMP1.Q(), VTMP1.Q(), ShiftVector.Q());
++        }
+       } else {
+         LoadConstant(ARMEmitter::Size::i64Bit, TMP1, MaxShift);
+         dup(SubRegSize, VTMP1.Q(), TMP1.R());
+ 
+         // UMIN is silly on Adv.SIMD and doesn't have a variant that handles 64-bit elements
+-        cmhi(SubRegSize, VTMP2.Q(), ShiftVector.Q(), VTMP1.Q());
+-        bif(VTMP1.Q(), ShiftVector.Q(), VTMP2.Q());
++        if (IsHalfVector(IROp)) {
++          cmhi(SubRegSize, VTMP2.D(), ShiftVector.D(), VTMP1.D());
++        } else {
++          cmhi(SubRegSize, VTMP2.Q(), ShiftVector.Q(), VTMP1.Q());
++        }
++        if (IsHalfVector(IROp)) {
++          bif(VTMP1.D(), ShiftVector.D(), VTMP2.D());
++        } else {
++          bif(VTMP1.Q(), ShiftVector.Q(), VTMP2.Q());
++        }
+       }
+       ShiftVector = VTMP1;
+     }
+ 
+     // Need to invert shift values to perform a right shift with USHL
+     // (USHR only has an immediate variant).
+-    neg(SubRegSize, VTMP1.Q(), ShiftVector.Q());
+-    ushl(SubRegSize, Dst.Q(), Vector.Q(), VTMP1.Q());
++    if (IsHalfVector(IROp)) {
++      neg(SubRegSize, VTMP1.D(), ShiftVector.D());
++    } else {
++      neg(SubRegSize, VTMP1.Q(), ShiftVector.Q());
++    }
++    if (IsHalfVector(IROp)) {
++      ushl(SubRegSize, Dst.D(), Vector.D(), VTMP1.D());
++    } else {
++      ushl(SubRegSize, Dst.Q(), Vector.Q(), VTMP1.Q());
++    }
+   }
+ }
+ 
+@@ -3027,23 +3338,43 @@ DEF_OP(VSShr) {
+   } else {
+     if (RangeCheck) {
+       if (ElementSize < IR::OpSize::i64Bit) {
+-        movi(SubRegSize, VTMP1.Q(), MaxShift);
+-        umin(SubRegSize, VTMP1.Q(), VTMP1.Q(), ShiftVector.Q());
++        movi(SubRegSize, VTMP1.D(), MaxShift);
++        if (IsHalfVector(IROp)) {
++          umin(SubRegSize, VTMP1.D(), VTMP1.D(), ShiftVector.D());
++        } else {
++          umin(SubRegSize, VTMP1.Q(), VTMP1.Q(), ShiftVector.Q());
++        }
+       } else {
+         LoadConstant(ARMEmitter::Size::i64Bit, TMP1, MaxShift);
+         dup(SubRegSize, VTMP1.Q(), TMP1.R());
+ 
+         // UMIN is silly on Adv.SIMD and doesn't have a variant that handles 64-bit elements
+-        cmhi(SubRegSize, VTMP2.Q(), ShiftVector.Q(), VTMP1.Q());
+-        bif(VTMP1.Q(), ShiftVector.Q(), VTMP2.Q());
++        if (IsHalfVector(IROp)) {
++          cmhi(SubRegSize, VTMP2.D(), ShiftVector.D(), VTMP1.D());
++        } else {
++          cmhi(SubRegSize, VTMP2.Q(), ShiftVector.Q(), VTMP1.Q());
++        }
++        if (IsHalfVector(IROp)) {
++          bif(VTMP1.D(), ShiftVector.D(), VTMP2.D());
++        } else {
++          bif(VTMP1.Q(), ShiftVector.Q(), VTMP2.Q());
++        }
+       }
+       ShiftVector = VTMP1;
+     }
+ 
+     // Need to invert shift values to perform a right shift with SSHL
+     // (SSHR only has an immediate variant).
+-    neg(SubRegSize, VTMP1.Q(), ShiftVector.Q());
+-    sshl(SubRegSize, Dst.Q(), Vector.Q(), VTMP1.Q());
++    if (IsHalfVector(IROp)) {
++      neg(SubRegSize, VTMP1.D(), ShiftVector.D());
++    } else {
++      neg(SubRegSize, VTMP1.Q(), ShiftVector.Q());
++    }
++    if (IsHalfVector(IROp)) {
++      sshl(SubRegSize, Dst.D(), Vector.D(), VTMP1.D());
++    } else {
++      sshl(SubRegSize, Dst.Q(), Vector.Q(), VTMP1.Q());
++    }
+   }
+ }
+ 
+@@ -3072,7 +3403,11 @@ DEF_OP(VUShlS) {
+     lsl(SubRegSize, Dst.Z(), Mask, Dst.Z(), VTMP1.Z());
+   } else {
+     dup(SubRegSize, VTMP1.Q(), ShiftScalar.Q(), 0);
+-    ushl(SubRegSize, Dst.Q(), Vector.Q(), VTMP1.Q());
++    if (IsHalfVector(IROp)) {
++      ushl(SubRegSize, Dst.D(), Vector.D(), VTMP1.D());
++    } else {
++      ushl(SubRegSize, Dst.Q(), Vector.Q(), VTMP1.Q());
++    }
+   }
+ }
+ 
+@@ -3101,8 +3436,16 @@ DEF_OP(VUShrS) {
+     lsr(SubRegSize, Dst.Z(), Mask, Dst.Z(), VTMP1.Z());
+   } else {
+     dup(SubRegSize, VTMP1.Q(), ShiftScalar.Q(), 0);
+-    neg(SubRegSize, VTMP1.Q(), VTMP1.Q());
+-    ushl(SubRegSize, Dst.Q(), Vector.Q(), VTMP1.Q());
++    if (IsHalfVector(IROp)) {
++      neg(SubRegSize, VTMP1.D(), VTMP1.D());
++    } else {
++      neg(SubRegSize, VTMP1.Q(), VTMP1.Q());
++    }
++    if (IsHalfVector(IROp)) {
++      ushl(SubRegSize, Dst.D(), Vector.D(), VTMP1.D());
++    } else {
++      ushl(SubRegSize, Dst.Q(), Vector.Q(), VTMP1.Q());
++    }
+   }
+ }
+ 
+@@ -3328,8 +3671,16 @@ DEF_OP(VSShrS) {
+     asr(SubRegSize, Dst.Z(), Mask, Dst.Z(), VTMP1.Z());
+   } else {
+     dup(SubRegSize, VTMP1.Q(), ShiftScalar.Q(), 0);
+-    neg(SubRegSize, VTMP1.Q(), VTMP1.Q());
+-    sshl(SubRegSize, Dst.Q(), Vector.Q(), VTMP1.Q());
++    if (IsHalfVector(IROp)) {
++      neg(SubRegSize, VTMP1.D(), VTMP1.D());
++    } else {
++      neg(SubRegSize, VTMP1.Q(), VTMP1.Q());
++    }
++    if (IsHalfVector(IROp)) {
++      sshl(SubRegSize, Dst.D(), Vector.D(), VTMP1.D());
++    } else {
++      sshl(SubRegSize, Dst.Q(), Vector.Q(), VTMP1.Q());
++    }
+   }
+ }
+ 
+@@ -3465,7 +3816,7 @@ DEF_OP(VExtr) {
+ 
+     // Upper bits are all now zero
+     UpperBits = VTMP1;
+-    movi(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), 0);
++    movi(ARMEmitter::SubRegSize::i64Bit, VTMP1.D(), 0);
+     Index -= IR::OpSizeToSize(OpSize);
+   }
+ 
+@@ -3507,7 +3858,7 @@ DEF_OP(VUShrI) {
+   const auto Vector = GetVReg(Op->Vector);
+ 
+   if (BitShift >= IR::OpSizeAsBits(ElementSize)) {
+-    movi(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), 0);
++    movi(ARMEmitter::SubRegSize::i64Bit, Dst.D(), 0);
+   } else {
+     if (HostSupportsSVE256 && Is256Bit) {
+       if (BitShift == 0) {
+@@ -3520,10 +3871,20 @@ DEF_OP(VUShrI) {
+     } else {
+       if (BitShift == 0) {
+         if (Dst != Vector) {
+-          mov(Dst.Q(), Vector.Q());
++          if (IsHalfVector(IROp)) {
++            mov(Dst.D(), Vector.D());
++          } else {
++            mov(Dst.Q(), Vector.Q());
++          }
+         }
+       } else {
+-        ushr(SubRegSize, Dst.Q(), Vector.Q(), BitShift);
++        if (OpSize == IR::OpSize::i64Bit && ElementSize == IR::OpSize::i64Bit) {
++          ushr(ARMEmitter::ScalarRegSize::i64Bit, Dst, Vector, BitShift);
++        } else if (IsHalfVector(IROp)) {
++          ushr(SubRegSize, Dst.D(), Vector.D(), BitShift);
++        } else {
++          ushr(SubRegSize, Dst.Q(), Vector.Q(), BitShift);
++        }
+       }
+     }
+   }
+@@ -3554,10 +3915,20 @@ DEF_OP(VSShrI) {
+   } else {
+     if (Shift == 0) {
+       if (Dst != Vector) {
+-        mov(Dst.Q(), Vector.Q());
++        if (IsHalfVector(IROp)) {
++          mov(Dst.D(), Vector.D());
++        } else {
++          mov(Dst.Q(), Vector.Q());
++        }
+       }
+     } else {
+-      sshr(SubRegSize, Dst.Q(), Vector.Q(), Shift);
++      if (OpSize == IR::OpSize::i64Bit && ElementSize == IR::OpSize::i64Bit) {
++        sshr(ARMEmitter::ScalarRegSize::i64Bit, Dst, Vector, Shift);
++      } else if (IsHalfVector(IROp)) {
++        sshr(SubRegSize, Dst.D(), Vector.D(), Shift);
++      } else {
++        sshr(SubRegSize, Dst.Q(), Vector.Q(), Shift);
++      }
+     }
+   }
+ }
+@@ -3576,7 +3947,7 @@ DEF_OP(VShlI) {
+   const auto Vector = GetVReg(Op->Vector);
+ 
+   if (BitShift >= IR::OpSizeAsBits(ElementSize)) {
+-    movi(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), 0);
++    movi(ARMEmitter::SubRegSize::i64Bit, Dst.D(), 0);
+   } else {
+     if (HostSupportsSVE256 && Is256Bit) {
+       if (BitShift == 0) {
+@@ -3589,10 +3960,20 @@ DEF_OP(VShlI) {
+     } else {
+       if (BitShift == 0) {
+         if (Dst != Vector) {
+-          mov(Dst.Q(), Vector.Q());
++          if (IsHalfVector(IROp)) {
++            mov(Dst.D(), Vector.D());
++          } else {
++            mov(Dst.Q(), Vector.Q());
++          }
+         }
+       } else {
+-        shl(SubRegSize, Dst.Q(), Vector.Q(), BitShift);
++        if (OpSize == IR::OpSize::i64Bit && ElementSize == IR::OpSize::i64Bit) {
++          shl(ARMEmitter::ScalarRegSize::i64Bit, Dst, Vector, BitShift);
++        } else if (IsHalfVector(IROp)) {
++          shl(SubRegSize, Dst.D(), Vector.D(), BitShift);
++        } else {
++          shl(SubRegSize, Dst.Q(), Vector.Q(), BitShift);
++        }
+       }
+     }
+   }
+@@ -3960,7 +4341,11 @@ DEF_OP(VSQXTNPair) {
+     splice<ARMEmitter::OpType::Destructive>(SubRegSize, Dst.Z(), Mask, Dst.Z(), VTMP2.Z());
+   } else {
+     if (OpSize == IR::OpSize::i64Bit) {
+-      zip1(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), VectorLower.Q(), VectorUpper.Q());
++      if (Dst == VectorLower) {
++        ins(ARMEmitter::SubRegSize::i64Bit, Dst, 1, VectorUpper, 0);
++      } else {
++        zip1(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), VectorLower.Q(), VectorUpper.Q());
++      }
+       sqxtn(SubRegSize, Dst, Dst);
+     } else {
+       if (Dst == VectorUpper) {
+@@ -4069,7 +4454,11 @@ DEF_OP(VSQXTUNPair) {
+     splice<ARMEmitter::OpType::Destructive>(SubRegSize, Dst.Z(), Mask, Dst.Z(), VTMP2.Z());
+   } else {
+     if (OpSize == IR::OpSize::i64Bit) {
+-      zip1(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), VectorLower.Q(), VectorUpper.Q());
++      if (Dst == VectorLower) {
++        ins(ARMEmitter::SubRegSize::i64Bit, Dst, 1, VectorUpper, 0);
++      } else {
++        zip1(ARMEmitter::SubRegSize::i64Bit, Dst.Q(), VectorLower.Q(), VectorUpper.Q());
++      }
+       sqxtun(SubRegSize, Dst, Dst);
+     } else {
+       if (Dst == VectorUpper) {
+@@ -4159,7 +4548,11 @@ DEF_OP(VMul) {
+   if (HostSupportsSVE256 && Is256Bit) {
+     mul(SubRegSize, Dst.Z(), Vector1.Z(), Vector2.Z());
+   } else {
+-    mul(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
++    if (IsHalfVector(IROp)) {
++      mul(SubRegSize, Dst.D(), Vector1.D(), Vector2.D());
++    } else {
++      mul(SubRegSize, Dst.Q(), Vector1.Q(), Vector2.Q());
++    }
+   }
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 869b92f..170c55f 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -161,6 +161,7 @@ public:
+     // Starting in the X87 state is better than starting in MMX state because
+     // MMX state is more work to initialize.
+     MMXState = MMXState_X87;
++    C1Clear = false;
+ 
+     // New block needs to reset segment telemetry.
+     SegmentsNeedReadCheck = ~0U;
+@@ -1466,6 +1467,9 @@ private:
+   // INVERTED).
+   bool CFInverted {};
+ 
++  // haku: the x87's C1 is known to be 0 (ClearX87C1).
++  bool C1Clear {};
++
+   // FEX convention for CF at the end of blocks: INVERTED.
+   const bool CFInvertedABI {true};
+ 
+@@ -1911,8 +1915,8 @@ private:
+   // operation reading carry or at the end of a block.
+   void RectifyCarryInvert(bool RequiredInvert) {
+     if (CFInverted != RequiredInvert) {
+-      if (CTX->HostFeatures.SupportsFlagM && !NZCVDirty) {
+-        // Invert as NZCV.
++      if (!NZCVDirty) {
++        // Invert as NZCV. haku: without FlagM too, so that it goes when the carry is dead.
+         _CarryInvert();
+         CachedNZCV = nullptr;
+       } else {
+@@ -1965,7 +1969,20 @@ private:
+     CFInverted = true;
+   }
+ 
++  // haku: clears the x87's C1, unless this block has (nothing but SetRFLAG and
++  // the 80-bit mode's stack faults sets it).
++  void ClearX87C1() {
++    if (!C1Clear || !ReducedPrecisionMode) {
++      SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Constant(0));
++      C1Clear = true;
++    }
++  }
++
+   void SetRFLAG(Ref Value, unsigned BitOffset, unsigned ValueOffset = 0, bool MustMask = false) {
++    if (BitOffset == FEXCore::X86State::X87FLAG_C1_LOC) {
++      C1Clear = false;
++    }
++
+     if (IsNZCV(BitOffset)) {
+       InsertNZCV(BitOffset, Value, ValueOffset, MustMask);
+       return;
+@@ -2423,7 +2440,7 @@ private:
+     }
+ 
+     SetRFLAG<FEXCore::X86State::X87FLAG_C0_LOC>(C);
+-    SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Constant(0));
++    ClearX87C1();
+     SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(V);
+     SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(Z);
+   }
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+index 5c2859b..4f0ee8e 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/Vector.cpp
+@@ -1801,6 +1801,10 @@ Ref OpDispatchBuilder::SHUFOpImpl(IR::OpSize DstSize, IR::OpSize ElementSize, Re
+       // Special case broadcast element 0.
+       return _VDupElement(DstSize, ElementSize, LHS, LaneShuffle & SelectionMask);
+     }
++    if (LHS == RHS && ElementSize == OpSize::i32Bit && !Is256Bit) {
++      // A register shuffled with itself: PSHUFD
++      return Single128Bit4ByteVectorShuffle(LHS, LaneShuffle);
++    }
+     if (ElementSize == OpSize::i32Bit) {
+       // We can shuffle optimally in a lot of cases.
+       // TODO: We can optimize more of these cases.
+@@ -2679,7 +2683,8 @@ Ref OpDispatchBuilder::Vector_CVT_Float_To_Int32Impl(OpcodeArgs, IR::OpSize DstS
+   } else {
+     // Otherwise, we have to do all the fixups, but vectorized.
+     if (HostRoundingMode) {
+-      Src = _Vector_FToI(SrcSize, SrcElementSize, Src, RoundMode::Host);
++      // CVTPS2PI: only the half it converts
++      Src = _Vector_FToI(SrcElementSize == OpSize::i32Bit ? DstSize : SrcSize, SrcElementSize, Src, RoundMode::Host);
+     }
+ 
+     OpSize OverflowConstSize = ZeroUpperHalf && SrcElementSize == OpSize::i64Bit ? DstSize / 2 : DstSize;
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
+index 443f2bf..269be81 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/X87.cpp
+@@ -653,7 +653,7 @@ void OpDispatchBuilder::FXCH(OpcodeArgs) {
+   if (Offset != 0) {
+     _F80StackXchange(Offset);
+   }
+-  SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Constant(0));
++  ClearX87C1();
+   StoreX87FIP(Op);
+ }
+ 
+@@ -704,7 +704,7 @@ void OpDispatchBuilder::FCOMI(OpcodeArgs, IR::OpSize Width, bool Integer, OpDisp
+ 
+   if (WhichFlags == FCOMIFlags::FLAGS_X87) {
+     SetRFLAG<FEXCore::X86State::X87FLAG_C0_LOC>(HostFlag_CF);
+-    SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Constant(0));
++    ClearX87C1();
+     SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(HostFlag_Unordered);
+     SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(HostFlag_ZF);
+   } else {
+@@ -747,7 +747,7 @@ void OpDispatchBuilder::FTST(OpcodeArgs) {
+   HostFlag_ZF = _Or(OpSize::i32Bit, HostFlag_ZF, HostFlag_Unordered);
+ 
+   SetRFLAG<FEXCore::X86State::X87FLAG_C0_LOC>(HostFlag_CF);
+-  SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Constant(0));
++  ClearX87C1();
+   SetRFLAG<FEXCore::X86State::X87FLAG_C2_LOC>(HostFlag_Unordered);
+   SetRFLAG<FEXCore::X86State::X87FLAG_C3_LOC>(HostFlag_ZF);
+ 
+@@ -773,7 +773,7 @@ void OpDispatchBuilder::X87ModifySTP(OpcodeArgs, bool Inc) {
+   }
+ 
+   // C1 set to 0
+-  SetRFLAG<FEXCore::X86State::X87FLAG_C1_LOC>(Constant(0));
++  ClearX87C1();
+   StoreX87FIP(Op);
+ }
+ 
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+index 7ba00ec..852b6ec 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -543,6 +543,15 @@ bool DeadFlagCalculationEliminination::ProcessBlock(IREmitter* IREmit, IRListVie
+     FlagsRead = CFG.Get(Op->TrueBlock)->Flags | CFG.Get(Op->FalseBlock)->Flags;
+   } else if (ExitOp->Op == IR::OP_JUMP) {
+     FlagsRead = CFG.Get(ExitOp->Args[0])->Flags;
++  } else if (ExitOp->Op == IR::OP_EXITFUNCTION) {
++    // haku: compiled code passes no flags into a function, and assembly
++    // returns at most N, Z, C and V.
++    const auto Hint = ExitOp->C<IR::IROp_ExitFunction>()->Hint;
++    if (Hint == IR::BranchHint::Call) {
++      FlagsRead = 0;
++    } else if (Hint == IR::BranchHint::Return) {
++      FlagsRead = FLAG_NZCV;
++    }
+   }
+ 
+   // Iterate the block in reverse
+diff --git a/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp b/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
+index dbd1f46..c45d856 100644
+--- a/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
+@@ -64,6 +64,10 @@ public:
+   // update top straight away the TopOffset is 1.
+   // If SlowPath is true, then TopOffset is always zero.
+   int8_t TopOffset = 0;
++  // haku: the lowest TopOffset was: below 0, registers from before were popped.
++  int8_t LowestOffset = 0;
++  // haku: tags were invalidated without a pop (FFREE, FNINIT).
++  bool TagsFreed = false;
+ 
+   FixedSizeStack() = default;
+ 
+@@ -80,6 +84,7 @@ public:
+     } else {
+       std::rotate(buffer.begin(), buffer.begin() + 1, buffer.end());
+       TopOffset--;
++      LowestOffset = std::min(LowestOffset, TopOffset);
+     }
+   }
+ 
+@@ -103,6 +108,8 @@ public:
+   void clear() {
+     buffer.fill({StackSlot::UNUSED, T::Invalid});
+     TopOffset = 0;
++    LowestOffset = 0;
++    TagsFreed = false;
+   }
+ 
+   void dump() const {
+@@ -121,6 +128,7 @@ public:
+ 
+   void setTagInvalid(size_t Index) {
+     buffer[Index].Type = StackSlot::INVALID;
++    TagsFreed = true;
+   }
+ 
+   // Returns a mask to set in AbridgedTagWord
+@@ -258,7 +266,7 @@ private:
+ 
+     switch (Op->StoreSize) {
+     case OpSize::i32Bit: {
+-      StackNode = IREmit->_Float_F64ToF32X87(OpSize::i32Bit, StackNode); // haku: the x87's underflow
++      StackNode = IREmit->_Float_FToF(OpSize::i32Bit, OpSize::i64Bit, StackNode);
+       [[fallthrough]];
+     }
+     case OpSize::i64Bit: {
+@@ -911,7 +919,10 @@ Ref X87StackOptimization::SynchronizeStackValues() {
+     Ref NewTop = GetOffsetTopWithCache_Slow(TopOffset, true);
+     SetTopWithCache_Slow(NewTop);
+   }
++  const bool OnlyPushedPopped = StackData.LowestOffset == 0 && !StackData.TagsFreed;
+   StackData.TopOffset = 0;
++  StackData.LowestOffset = 0;
++  StackData.TagsFreed = false;
+ 
+   // Before leaving we need to write the current values in the stack to
+   // context so that the values are correct. Copy SourceDataNode in the
+@@ -927,6 +938,12 @@ Ref X87StackOptimization::SynchronizeStackValues() {
+   { // Set valid tags
+     uint8_t ValidMask = StackData.getValidMask();
+     uint8_t InvalidMask = StackData.getInvalidMask();
++    if (OnlyPushedPopped) {
++      // haku: every register popped was pushed since the last time, so it was
++      // empty before that too (or the push was a stack overflow, which the
++      // reduced precision mode doesn't track).
++      InvalidMask = 0;
++    }
+     for (auto& Elem : TopValidCache) {
+       Elem = (ValidMask & 1) ? StackSlot::VALID : ((InvalidMask & 1) ? StackSlot::INVALID : StackSlot::UNUSED);
+ 

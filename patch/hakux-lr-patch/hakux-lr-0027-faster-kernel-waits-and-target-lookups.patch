@@ -1,0 +1,202 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Speed up kernel thread wait scans and render target lookups
+
+Avoid unnecessary full thread-table scans in kernel wait loops and
+accelerate render target address lookups.
+
+---
+ hw/xbox/hle/pb/pbdraw.c | 67 ++++++++++++++++++++++++++++++++++++++++++++++---
+ native/kernel/ke.c      | 32 ++++++++++++++---------
+ native/kernel/ps.c      |  5 ++--
+ 3 files changed, 86 insertions(+), 18 deletions(-)
+
+diff --git a/hw/xbox/hle/pb/pbdraw.c b/hw/xbox/hle/pb/pbdraw.c
+index 84ffdb2005..44be9dda72 100644
+--- a/hw/xbox/hle/pb/pbdraw.c
++++ b/hw/xbox/hle/pb/pbdraw.c
+@@ -1001,14 +1001,69 @@ static uint32_t object_view(uint32_t pa, uint32_t xfmt, uint32_t alt, uint32_t p
+ 
+ static const HleSurfDesc *object_desc(uint32_t id);
+ 
++#define OBJ_HT 2048
++static uint16_t g_obj_ht[OBJ_HT];       /* id -> objs[] index + 1 (0 empty) */
++static uint64_t g_obj_pa_bloom[4];      /* 256-bit Bloom filter of objs[].d.pa */
++static uint64_t g_obj_ht_gen = ~0ull;
++
++static inline uint32_t obj_pa_h1(uint32_t pa) { return ((pa >> 6) * 2654435761u) >> 24; }
++static inline uint32_t obj_pa_h2(uint32_t pa) { return ((pa >> 6) * 2246822519u) >> 24; }
++
++static void obj_ht_rebuild(void)
++{
++    memset(g_obj_ht, 0, sizeof(g_obj_ht));
++    memset(g_obj_pa_bloom, 0, sizeof(g_obj_pa_bloom));
++    for (unsigned i = 0; i < g_pd.nobjs; i++) {
++        const uint32_t id = g_pd.objs[i].id;
++        if (!id) {
++            continue;
++        }
++        uint32_t h = (id * 2654435761u) & (OBJ_HT - 1);
++        while (g_obj_ht[h]) {
++            h = (h + 1) & (OBJ_HT - 1);
++        }
++        g_obj_ht[h] = (uint16_t)(i + 1);
++        const uint32_t pa = g_pd.objs[i].d.pa;
++        const uint32_t h1 = obj_pa_h1(pa), h2 = obj_pa_h2(pa);
++        g_obj_pa_bloom[h1 >> 6] |= 1ull << (h1 & 63);
++        g_obj_pa_bloom[h2 >> 6] |= 1ull << (h2 & 63);
++    }
++    g_obj_ht_gen = g_objs_gen;
++}
++
++static inline bool obj_pa_maybe(uint32_t pa)
++{
++    if (!g_pd.nobjs) {
++        return false;
++    }
++    if (__builtin_expect(g_obj_ht_gen != g_objs_gen, 0)) {
++        obj_ht_rebuild();
++    }
++    const uint32_t h1 = obj_pa_h1(pa), h2 = obj_pa_h2(pa);
++    return ((g_obj_pa_bloom[h1 >> 6] >> (h1 & 63)) & 1) &&
++           ((g_obj_pa_bloom[h2 >> 6] >> (h2 & 63)) & 1);
++}
++
+ static PbObj *obj_of(uint32_t id)
+ {
+-    for (unsigned i = 0; id && i < g_pd.nobjs; i++) {
+-        if (g_pd.objs[i].id == id) {
+-            return &g_pd.objs[i];
++    if (!id || !g_pd.nobjs) {
++        return NULL;
++    }
++    if (__builtin_expect(g_obj_ht_gen != g_objs_gen, 0)) {
++        obj_ht_rebuild();
++    }
++    uint32_t h = (id * 2654435761u) & (OBJ_HT - 1);
++    for (;;) {
++        const uint16_t slot = g_obj_ht[h];
++        if (!slot) {
++            return NULL;
++        }
++        PbObj *o = &g_pd.objs[slot - 1];
++        if (o->id == id) {
++            return o;
+         }
++        h = (h + 1) & (OBJ_HT - 1);
+     }
+-    return NULL;
+ }
+ 
+ static uint64_t span_hash(uint32_t pa, uint32_t len);
+@@ -3082,6 +3137,7 @@ static uint32_t cube_of_targets(uint32_t pa, uint32_t code, uint32_t w, uint32_t
+             o->d.id = o->id;
+             o->d.parent = c->id;
+             o->d.face = (uint16_t)f;
++            g_objs_gen++;
+             o->d.levels = 1;
+             o->d.faces = 1;
+             HleCmdObj *v = begin(HLE_OP_OBJ_CREATE, sizeof(*v));
+@@ -3864,6 +3920,9 @@ static PbObj *tex_target(uint32_t pa, bool want_depth)
+ {
+     PbObj *best = NULL;
+     coh_adopt();
++    if (!obj_pa_maybe(pa)) {
++        return NULL;
++    }
+     for (unsigned i = 0; i < g_pd.nobjs; i++) {
+         PbObj *o = &g_pd.objs[i];
+         const HleFmtInfo *oi = o->d.pa == pa && !o->cube ? hle_fmt_info(o->d.xfmt) : NULL;
+diff --git a/native/kernel/ke.c b/native/kernel/ke.c
+index 90c2a4695e..59dad94f88 100644
+--- a/native/kernel/ke.c
++++ b/native/kernel/ke.c
+@@ -567,9 +567,10 @@ void nc_ke_quantum_end(NcKernel *k, NcThread *t)
+ 
+ uint64_t nc_ke_check_waits(NcKernel *k)
+ {
+-    const uint64_t now = nc_ke_now_ns();
++    uint64_t now = 0;
+     uint64_t earliest = 0;
+-    for (unsigned i = 0; i < NC_MAX_THREADS; i++) {
++    const unsigned hi = k->threads_hi;
++    for (unsigned i = 0; i < hi; i++) {
+         NcThread *t = &k->threads[i];
+         /* Suspended threads must not consume signals or acquire locks.
+          * Resume checks their waits again. */
+@@ -581,13 +582,18 @@ uint64_t nc_ke_check_waits(NcKernel *k)
+             nc_context_set_gpr(&t->ctx, NC_EAX, take(k, t, &t->wait, idx));
+             t->state = NC_T_READY;
+             nc_ke_unwaited(k, t, g_unwait_increment);
+-        } else if (t->wait.deadline_ns && now >= t->wait.deadline_ns) {
+-            /* A delay ends successfully; a wait times out. */
+-            nc_context_set_gpr(&t->ctx, NC_EAX, t->wait.count ? NC_STATUS_TIMEOUT : NC_STATUS_SUCCESS);
+-            t->state = NC_T_READY;
+-            nc_ke_unwaited(k, t, 0);
+-        } else if (t->wait.deadline_ns && (!earliest || t->wait.deadline_ns < earliest)) {
+-            earliest = t->wait.deadline_ns;
++        } else if (t->wait.deadline_ns) {
++            if (!now) {
++                now = nc_ke_now_ns();
++            }
++            if (now >= t->wait.deadline_ns) {
++                /* A delay ends successfully; a wait times out. */
++                nc_context_set_gpr(&t->ctx, NC_EAX, t->wait.count ? NC_STATUS_TIMEOUT : NC_STATUS_SUCCESS);
++                t->state = NC_T_READY;
++                nc_ke_unwaited(k, t, 0);
++            } else if (!earliest || t->wait.deadline_ns < earliest) {
++                earliest = t->wait.deadline_ns;
++            }
+         }
+     }
+     k->wait_due_ns = earliest;
+@@ -601,7 +607,8 @@ static void signaled(NcKernel *k, int increment)
+     g_unwait_increment = increment;
+     nc_ke_check_waits(k);
+     g_unwait_increment = 0;
+-    for (unsigned i = 0; i < NC_MAX_THREADS; i++) {
++    const unsigned hi = k->threads_hi;
++    for (unsigned i = 0; i < hi; i++) {
+         if (k->threads[i].state == NC_T_READY && k->current && k->threads[i].priority > k->current->priority) {
+             k->resched = true;
+             return;
+@@ -1251,13 +1258,14 @@ static uint64_t KeDelayExecutionThread(NcKernel *k, NcFrame *f, const uint32_t *
+          * short GPU wait 100 us or more. */
+         static const NcThread *s_last;
+         static uint64_t s_last_ns, s_spin_since;
+-        const uint64_t now = nc_ke_now_ns();
++        uint64_t now = nc_ke_now_ns();
+         const bool spinning = !k->resched && s_last == cur && now - s_last_ns < 20000;
+         if (!spinning) {
+             s_spin_since = now;
+         } else if (now - s_spin_since > 1000000) {
+             nc_irq_idle_wait(0, 20000);
+             nc_ke_update_time(k);
++            now = nc_ke_now_ns();
+         } else {
+ #if defined(__aarch64__)
+             /* Polling: a pause of a few ISBs (a fraction of a microsecond)
+@@ -1269,7 +1277,7 @@ static uint64_t KeDelayExecutionThread(NcKernel *k, NcFrame *f, const uint32_t *
+ #endif
+         }
+         s_last = cur;
+-        s_last_ns = nc_ke_now_ns();
++        s_last_ns = now;
+     }
+     return st;
+ }
+diff --git a/native/kernel/ps.c b/native/kernel/ps.c
+index 24f6c4234a..bd1c53c0b6 100644
+--- a/native/kernel/ps.c
++++ b/native/kernel/ps.c
+@@ -394,8 +394,9 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
+         if (k->resume_first && k->resume_first->state == NC_T_READY && !k->in_isr) {
+             next = k->resume_first;
+         } else {
+-            for (unsigned n = 0; n < NC_MAX_THREADS; n++) {
+-                NcThread *t = &k->threads[(start + n) % NC_MAX_THREADS];
++            const unsigned hi = k->threads_hi;
++            for (unsigned n = 0; n < hi; n++) {
++                NcThread *t = &k->threads[(start + n) % hi];
+                 if (t->state != NC_T_READY || t->suspend) {
+                     continue;
+                 }

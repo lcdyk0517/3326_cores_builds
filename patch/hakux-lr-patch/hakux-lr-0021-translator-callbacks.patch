@@ -1,0 +1,367 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Add the callbacks that hakux-fex-0005 to 0009 need
+
+They tell the translator whether an interrupt is due, which functions return
+flags, and the float stack a block was entered with. Add the cases for the
+translator tests.
+
+---
+ native/core/core.c             |   10 ++++
+ native/core/core.h             |    3 +
+ native/cpu/cpu.cpp             |   34 ++++++++++++-
+ native/cpu/cpu.h               |   16 +++++-
+ native/cpu/cpu_kvm.c           |    1 
+ tests/native/fexrun/fexrun.cpp |  103 +++++++++++++++++++++++++++++++++++++++-
+ 6 files changed, 160 insertions(+), 7 deletions(-)
+
+diff --git a/native/core/core.c b/native/core/core.c
+index ff64e87e8a..4dba446399 100644
+--- a/native/core/core.c
++++ b/native/core/core.c
+@@ -568,6 +568,9 @@ static enum NcGuestFault guest_fault(NcCore *c, const NcGuestAccess *a, const ch
+         }
+         return NC_GF_RETRY;
+     }
++    if (a->step && a->step(a->opaque)) {
++        return NC_GF_RETRY;
++    }
+     NcFrame *f = a->frame(a->opaque);
+     if (!f) {
+         nc_kernel_call_fault(&c->kernel, a->va, a->write);
+@@ -616,6 +619,12 @@ static NcFrame *fex_fault_frame(void *opaque)
+     return nc_cpu_fault_frame(x->cpu, x->ucontext);
+ }
+ 
++static bool fex_fault_step(void *opaque)
++{
++    const FexFault *x = opaque;
++    return nc_cpu_fault_step(x->cpu, x->ucontext);
++}
++
+ static uint32_t fex_fault_eip(void *opaque)
+ {
+     const FexFault *x = opaque;
+@@ -655,6 +664,7 @@ bool nc_core_fault(NcCore *c, int sig, siginfo_t *info, void *ucontext)
+         .info = info,
+         .ucontext = ucontext,
+         .frame = fex_fault_frame,
++        .step = fex_fault_step,
+         .eip = fex_fault_eip,
+         .opaque = &x,
+     };
+diff --git a/native/core/core.h b/native/core/core.h
+index 64eb6ed052..1a0dbd51bb 100644
+--- a/native/core/core.h
++++ b/native/core/core.h
+@@ -78,6 +78,9 @@ typedef struct NcGuestAccess {
+      * for the logs, 0 if unknown. Asked only when needed: FEX finds them
+      * from the host PC, too dear for every dirty-tracking fault. */
+     NcFrame *(*frame)(void *opaque);
++    /* FEX's backend: the guest comes back to this fault with the state and
++     * EIP exactly those of the instruction (nc_cpu_fault_step); or NULL */
++    bool (*step)(void *opaque);
+     uint32_t (*eip)(void *opaque);
+     void *opaque;
+ } NcGuestAccess;
+diff --git a/native/cpu/cpu.cpp b/native/cpu/cpu.cpp
+index 1d09b9f924..d8dbfb41e2 100644
+--- a/native/cpu/cpu.cpp
++++ b/native/cpu/cpu.cpp
+@@ -35,6 +35,8 @@ static_assert(NC_SYSOP_CPUID == static_cast<int>(FEXCore::Core::SystemOpKind::Cp
+ static_assert(NC_SYSOP_OTHER == static_cast<int>(FEXCore::Core::SystemOpKind::Other));
+ static_assert(NC_SYSOP_INTERRUPT == static_cast<int>(FEXCore::Core::SystemOpKind::Interrupt));
+ static_assert(NC_SYSOP_HOOK == static_cast<int>(FEXCore::Core::SystemOpKind::Hook));
++static_assert(NC_SYSOP_RETFLAGS == static_cast<int>(FEXCore::Core::SystemOpKind::ReturnedFlags));
++static_assert(NC_SYSOP_X87TOP == static_cast<int>(FEXCore::Core::SystemOpKind::X87Top));
+ static_assert(static_cast<int>(NC_EAX) == static_cast<int>(FEXCore::X86State::REG_RAX) &&
+               static_cast<int>(NC_EDI) == static_cast<int>(FEXCore::X86State::REG_RDI));
+ 
+@@ -111,6 +113,15 @@ public:
+     Frame->SystemOpInfo = 0;
+     const auto Op = static_cast<NcSysOp>(Info & 0xff);
+     const unsigned Size = (Info >> 8) & 0xff;
++    if (Op == NC_SYSOP_X87TOP) {
++      Frame->Thread->CTX->LearnX87Top(Frame->Thread);
++      return;
++    }
++    if (Op == NC_SYSOP_RETFLAGS) {
++      Frame->Thread->CTX->KeepReturnedFlags(Frame->Thread);
++      nc_log("hakuX-lr-native", "cpu: the code at %08x reads flags a function returned", static_cast<uint32_t>(Frame->State.rip));
++      return;
++    }
+     if (Info && Cfg.sysop(Cfg.opaque, reinterpret_cast<NcFrame*>(Frame), Op, Size)) {
+       return;
+     }
+@@ -476,7 +487,15 @@ extern "C" void nc_cpu_destroy(NcCpu* cpu) {
+ }
+ 
+ extern "C" void nc_cpu_run(NcCpu* cpu, const NcCpuContext* c) {
+-  nc_frame_load(reinterpret_cast<NcFrame*>(cpu->Thread->CurrentFrame), c);
++  auto* Frame = cpu->Thread->CurrentFrame;
++  nc_frame_load(reinterpret_cast<NcFrame*>(Frame), c);
++  // Requested before the guest's first instruction (a loaded state: kstate.c): taken there. Once it
++  // runs, only its loops and backward jumps look.
++  if (__atomic_load_n(&Frame->InterruptPending, __ATOMIC_ACQUIRE)) {
++    asm volatile("msr fpsr, xzr"); // none of the guest's (GuestFpFlags)
++    Frame->SystemOpInfo = NC_SYSOP_INTERRUPT;
++    cpu->Sys.HandleSyscall(Frame);
++  }
+   cpu->CTX->ExecuteThread(cpu->Thread);
+ }
+ 
+@@ -592,7 +611,7 @@ extern "C" uint32_t nc_cpu_guest_eip_at(NcCpu* cpu, uintptr_t host_pc) {
+   if (!cpu || !cpu->Thread) {
+     return 0;
+   }
+-  return static_cast<uint32_t>(cpu->CTX->RestoreRIPFromHostPC(cpu->Thread, host_pc));
++  return static_cast<uint32_t>(cpu->CTX->AccessRIPFromHostPC(cpu->Thread, host_pc));
+ }
+ 
+ // Both FEX calls only read the thread's frame and the code buffer list.
+@@ -750,6 +769,17 @@ extern "C" bool nc_cpu_unaligned_fault(NcCpu* cpu, int code, void* ucontext) {
+   return true;
+ }
+ 
++extern "C" bool nc_cpu_fault_step(NcCpu* cpu, void* ucontext) {
++  auto* uc = static_cast<ucontext_t*>(ucontext);
++  if (!cpu || !cpu->Thread || !cpu->CTX->IsAddressInCodeBuffer(cpu->Thread, uc->uc_mcontext.pc) ||
++      cpu->CTX->IsSingleInstAt(cpu->Thread, uc->uc_mcontext.pc) || !nc_cpu_fault_frame(cpu, ucontext)) {
++    return false;
++  }
++  nc_cpu_fault_resume(cpu, ucontext);
++  uc->uc_mcontext.regs[1] = 1; // ENTRY_FILL_SRA_SINGLE_INST_REG
++  return true;
++}
++
+ extern "C" bool nc_cpu_callret_fault(NcCpu* cpu, uintptr_t fault_addr, void* ucontext) {
+   if (!cpu || !cpu->Thread || !cpu->Thread->CallRetStackBase) {
+     return false;
+diff --git a/native/cpu/cpu.h b/native/cpu/cpu.h
+index d2afadecaf..6a3f948637 100644
+--- a/native/cpu/cpu.h
++++ b/native/cpu/cpu.h
+@@ -54,6 +54,10 @@ enum NcSysOp {
+     /* Not an instruction: EIP is a hooked address (NcCpuConfig.hook_query)
+      * about to run, size 0. To run it instead, nc_frame_bypass_hook. */
+     NC_SYSOP_HOOK,
++    /* FEX only, not passed on: the code at EIP, not run yet, reads flags a
++     * function returned, which that one's translation drops. */
++    NC_SYSOP_RETFLAGS,
++    NC_SYSOP_X87TOP,
+ };
+ 
+ typedef struct NcCpu NcCpu;
+@@ -178,8 +182,8 @@ void nc_cpu_state_capture(NcCpu *cpu, bool begin);
+  * true that once. Titles that never select it keep the plain reduced x87. */
+ bool nc_cpu_x87_single_check(NcCpu *cpu);
+ 
+-/* From any host thread: the guest leaves with NC_SYSOP_INTERRUPT at the start
+- * of its next block (or the next system op sees it pending). */
++/* From any host thread: the guest leaves with NC_SYSOP_INTERRUPT at its next
++ * loop round or jump back (or the next system op sees it pending). */
+ void nc_cpu_request_interrupt(NcCpu *cpu);
+ /* The guest CPU's thread: its RDTSC leaves out ticks more host counter ticks
+  * (the time the emulation was paused). */
+@@ -208,7 +212,8 @@ void nc_frame_set_eflags(NcFrame *f, uint32_t eflags);
+ uint64_t *nc_frame_regs(NcFrame *f);
+ uint64_t *nc_frame_rip(NcFrame *f);
+ 
+-/* Guest EIP for a host PC inside JIT code (fault reports), or 0. */
++/* Guest EIP for a host PC inside JIT code (fault reports), or 0: the
++ * instruction whose memory access is there. */
+ uint32_t nc_cpu_guest_eip_at(NcCpu *cpu, uintptr_t host_pc);
+ /* For a sampling profiler (a signal handler on the vCPU thread; lock-free):
+  * true when host_pc is in JIT code, *eip then the guest instruction it runs;
+@@ -224,6 +229,11 @@ bool nc_cpu_sample_pc(NcCpu *cpu, uintptr_t host_pc, uint32_t *eip);
+  * makes the guest run from it when the signal handler returns. */
+ NcFrame *nc_cpu_fault_frame(NcCpu *cpu, void *ucontext);
+ void nc_cpu_fault_resume(NcCpu *cpu, void *ucontext);
++/* Translations do loads early, which the guest's handler for a page fault
++ * could tell: the EIP is an earlier instruction's then, and pages used behind
++ * it are used again. So a fault for that handler first makes the guest go on
++ * one instruction by itself (true), and is taken when that one faults (false). */
++bool nc_cpu_fault_step(NcCpu *cpu, void *ucontext);
+ /* The faulting access was a write (a data abort's WnR). */
+ bool nc_cpu_fault_is_write(const void *ucontext);
+ 
+diff --git a/native/cpu/cpu_kvm.c b/native/cpu/cpu_kvm.c
+index af0bde7ed2..f95993d6c5 100644
+--- a/native/cpu/cpu_kvm.c
++++ b/native/cpu/cpu_kvm.c
+@@ -2441,6 +2441,7 @@ bool nc_cpu_sample_pc(NcCpu *cpu, uintptr_t host_pc, uint32_t *eip)
+ /* Guest code never raises a host signal here: a host fault is host code's. */
+ NcFrame *nc_cpu_fault_frame(NcCpu *cpu, void *ucontext) { return NULL; }
+ void nc_cpu_fault_resume(NcCpu *cpu, void *ucontext) {}
++bool nc_cpu_fault_step(NcCpu *cpu, void *ucontext) { return false; }
+ /* Host code's fault (a kernel call touching a page the title commits on its
+  * fault): #PF's error code, bit 1 set for a write. Reported as a read, a
+  * store went to the title's handler as one: Rainbow Six: Lockdown's pager
+diff --git a/tests/native/fexrun/fexrun.cpp b/tests/native/fexrun/fexrun.cpp
+index 002c2b4699..7505ea71b0 100644
+--- a/tests/native/fexrun/fexrun.cpp
++++ b/tests/native/fexrun/fexrun.cpp
+@@ -10,6 +10,9 @@
+ //     --multiblock 0|1      FEX Multiblock (default 1)
+ //     --timeout S           per-test timeout in seconds (default 10)
+ //     --verbose             print register dumps for failures
++//     --pagefaults N        only the N last used data pages are there: the
++//                           guest takes a page fault for others, and goes on
++//     --no-fault-steps      without going one instruction by itself first
+ //     --sysops              FEX system mode: privileged/system instructions
+ //                           exit to the test handler (tests/native/sysops)
+ //     --dump <dir>          write each test's output region (its .cfg's
+@@ -59,6 +62,8 @@
+ #include <ucontext.h>
+ #include <unistd.h>
+ 
++extern "C" char __executable_start; // the linker's
++
+ namespace {
+ 
+ // ---------------------------------------------------------------- config
+@@ -187,6 +192,18 @@ bool HandleSystemOp(FEXCore::Core::CpuStateFrame* Frame);
+ class HarnessSyscalls final : public FEXCore::HLE::SyscallHandler {
+ public:
+   void HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) override {
++    if ((Frame->SystemOpInfo & 0xff) == static_cast<uint64_t>(FEXCore::Core::SystemOpKind::ReturnedFlags)) {
++      Frame->SystemOpInfo = 0;
++      Frame->Thread->CTX->KeepReturnedFlags(Frame->Thread);
++      fprintf(stderr, "returned flags read at rip=0x%llx\n", (unsigned long long)Frame->State.rip);
++      return;
++    }
++    if ((Frame->SystemOpInfo & 0xff) == static_cast<uint64_t>(FEXCore::Core::SystemOpKind::X87Top)) {
++      Frame->SystemOpInfo = 0;
++      Frame->Thread->CTX->LearnX87Top(Frame->Thread);
++      fprintf(stderr, "another x87 top at rip=0x%llx\n", (unsigned long long)Frame->State.rip);
++      return;
++    }
+     if (Frame->SystemOpInfo && HandleSystemOp(Frame)) {
+       return;
+     }
+@@ -206,11 +223,25 @@ class HarnessSignals final : public FEXCore::SignalDelegator {};
+ 
+ uint64_t g_MemBase;
+ 
++// --pagefaults N: of the data pages only the N last used ones are there. Every other access is a page
++// fault the guest comes back from, as with a title that maps its pages when they are used: the state is
++// rebuilt from the signal and the guest runs from it, as native/cpu/cpu.cpp does.
++unsigned g_FaultPages;
++std::vector<uint64_t> g_PagesThere;
++std::vector<std::pair<uint64_t, uint64_t>> g_FaultRanges; // host addresses
++uint64_t g_PageFaults, g_FaultSteps;
++bool PageFault(uint64_t Address, ucontext_t* Uc);
++
+ void FaultHandler(int Sig, siginfo_t* Info, void* Ctx) {
++  if (Sig == SIGSEGV && g_FaultPages && PageFault(reinterpret_cast<uint64_t>(Info->si_addr), static_cast<ucontext_t*>(Ctx))) {
++    return;
++  }
+   const auto& Mc = static_cast<ucontext_t*>(Ctx)->uc_mcontext;
+   char Buf[256];
+-  int N = snprintf(Buf, sizeof(Buf), "fault sig=%d addr=%p pc=0x%llx x19=0x%llx x24=0x%llx base=0x%llx\n", Sig, Info->si_addr,
+-                   (unsigned long long)Mc.pc, (unsigned long long)Mc.regs[19], (unsigned long long)Mc.regs[24], (unsigned long long)g_MemBase);
++  const auto Image = reinterpret_cast<uint64_t>(&__executable_start);
++  int N = snprintf(Buf, sizeof(Buf), "fault sig=%d addr=%p pc=0x%llx (image+0x%llx, lr image+0x%llx) x19=0x%llx x24=0x%llx base=0x%llx\n", Sig,
++                   Info->si_addr, (unsigned long long)Mc.pc, (unsigned long long)(Mc.pc - Image), (unsigned long long)(Mc.regs[30] - Image),
++                   (unsigned long long)Mc.regs[19], (unsigned long long)Mc.regs[24], (unsigned long long)g_MemBase);
+   write(2, Buf, N);
+   _exit(2);
+ }
+@@ -279,11 +310,57 @@ struct GuestMem {
+ 
+ const GuestMem* g_Mem;
+ FEXCore::Core::InternalThreadState* g_Thread;
++FEXCore::SignalDelegator* g_Signals;
++bool g_NoFaultSteps;
+ std::thread g_Irq;
+ std::map<uint16_t, uint32_t> g_Ports;
+ std::map<uint32_t, uint64_t> g_Msrs;
+ uint32_t g_Cr[8] = {0x8001003Bu};
+ 
++bool PageFault(uint64_t Address, ucontext_t* Uc) {
++  bool Known = false;
++  for (auto [Start, End] : g_FaultRanges) {
++    Known |= Address >= Start && Address < End;
++  }
++  if (!Known) {
++    return false;
++  }
++  auto& Mc = Uc->uc_mcontext;
++  auto* CTX = g_Thread->CTX;
++  const bool Guest = CTX->IsAddressInCodeBuffer(g_Thread, Mc.pc);
++  const auto& Config = static_cast<FEXCore::SignalDelegator&>(*g_Signals).GetConfig();
++  if (Guest) {
++    auto& S = g_Thread->CurrentFrame->State;
++    const bool Step = !g_NoFaultSteps && !CTX->IsSingleInstAt(g_Thread, Mc.pc);
++    S.rip = CTX->RestoreRIPFromHostPC(g_Thread, Mc.pc);
++    for (size_t i = 0; i < Config.SRAGPRCount; i++) {
++      S.gregs[i] = Mc.regs[Config.SRAGPRMapping[i]];
++    }
++    const auto* Fp = reinterpret_cast<const fpsimd_context*>(Mc.__reserved);
++    for (size_t i = 0; i < Config.SRAFPRCount; i++) {
++      memcpy(&S.xmm.sse.data[i][0], &Fp->vregs[Config.SRAFPRMapping[i]], sizeof(__uint128_t));
++    }
++    const uint32_t EFlags = CTX->ReconstructCompactedEFLAGS(g_Thread, true, reinterpret_cast<const uint64_t*>(Mc.regs), Mc.pstate);
++    CTX->SetFlagsFromCompactedEFLAGS(g_Thread, EFlags);
++    Mc.pc = Config.AbsoluteLoopTopAddressFillSRA;
++    Mc.sp = g_Thread->CurrentFrame->ReturningStackLocation;
++    Mc.regs[1] = Step;
++    if (Step) {
++      ++g_FaultSteps; // and faults again, exactly
++      return true;
++    }
++  }
++  ++g_PageFaults;
++  const uint64_t Page = Address & ~(PAGE - 1);
++  mprotect(reinterpret_cast<void*>(Page), PAGE, PROT_READ | PROT_WRITE);
++  g_PagesThere.push_back(Page);
++  if (g_PagesThere.size() > g_FaultPages) {
++    mprotect(reinterpret_cast<void*>(g_PagesThere.front()), PAGE, PROT_NONE);
++    g_PagesThere.erase(g_PagesThere.begin());
++  }
++  return true;
++}
++
+ uint64_t HostCounter() {
+   uint64_t V;
+   asm volatile("mrs %0, cntvct_el0" : "=r"(V));
+@@ -606,11 +683,29 @@ int RunOne(const Options& Opt, const std::string& Bin, const std::string& Cfg, c
+   State.rip = CODE_START;
+ 
+   g_Thread = Thread;
++  g_Signals = &Signals;
++  if (g_FaultPages) {
++    // From 1 MiB up: not the code
++    for (auto [Start, Size] : M.Mapped) {
++      if (Start >= 0x10'0000) {
++        const auto Host = reinterpret_cast<uint64_t>(M.Host(Start));
++        g_FaultRanges.emplace_back(Host, Host + Size);
++        mprotect(reinterpret_cast<void*>(Host), Size, PROT_NONE);
++      }
++    }
++  }
+   CTX->ExecuteThread(Thread);
+   if (g_Irq.joinable()) {
+     g_Irq.join();
+   }
+ 
++  if (g_FaultPages) {
++    for (auto [Start, End] : g_FaultRanges) {
++      mprotect(reinterpret_cast<void*>(Start), End - Start, PROT_READ | PROT_WRITE);
++    }
++    fprintf(stderr, "page faults %llu, steps %llu\n", (unsigned long long)g_PageFaults, (unsigned long long)g_FaultSteps);
++  }
++
+   FEXCore::Core::CPUState Out;
+   memcpy(&Out, &State, sizeof(Out));
+   if (AVX) {
+@@ -740,6 +835,10 @@ int main(int argc, char** argv) {
+       Opt.TimeoutSec = std::stoi(Next());
+     } else if (A == "--verbose") {
+       Opt.Verbose = true;
++    } else if (A == "--pagefaults") {
++      g_FaultPages = std::stoul(Next());
++    } else if (A == "--no-fault-steps") {
++      g_NoFaultSteps = true;
+     } else if (A == "--sysops") {
+       Opt.SysOps = true;
+     } else if (A == "--dump") {

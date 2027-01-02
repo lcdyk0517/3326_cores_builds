@@ -1,0 +1,314 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Use plain loads and stores for atomics when the guest has one CPU
+
+The guest's other threads and interrupts run in the same host thread, so nothing
+can come in between. Also drop the carry kept by INC and DEC when it is dead,
+and jump past blocks that became empty.
+
+---
+ FEXCore/Source/Interface/Core/JIT/ALUOps.cpp       |    9 ++
+ FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp    |   80 +++++++++++++-------
+ FEXCore/Source/Interface/Core/JIT/JITClass.h       |    5 +
+ FEXCore/Source/Interface/Core/OpcodeDispatcher.h   |    6 +-
+ .../Passes/RedundantFlagCalculationElimination.cpp |   38 ++++++----
+ 5 files changed, 92 insertions(+), 46 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+index aeffdf3..da1b4e6 100644
+--- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+@@ -349,7 +349,14 @@ bool Arm64JITCore::CarryInvertFollows(IR::Ref Node) {
+ 
+ DEF_OP(RmifNZCV) {
+   auto Op = IROp->C<IR::IROp_RmifNZCV>();
+-  LOGMAN_THROW_A_FMT(CTX->HostFeatures.SupportsFlagM, "Unsupported flagm op");
++  if (!CTX->HostFeatures.SupportsFlagM) {
++    // haku: one flag, from the value's lowest bit
++    LOGMAN_THROW_A_FMT(std::has_single_bit(Op->Mask) && (Op->Rotate + std::countr_zero(Op->Mask)) % 64 == 0, "Unsupported flagm op");
++    mrs(TMP1, ARMEmitter::SystemRegister::NZCV);
++    bfi(ARMEmitter::Size::i32Bit, TMP1, GetZeroableReg(Op->Src), 28 + std::countr_zero(Op->Mask), 1);
++    msr(ARMEmitter::SystemRegister::NZCV, TMP1);
++    return;
++  }
+ 
+   rmif(GetZeroableReg(Op->Src).X(), Op->Rotate, Op->Mask);
+ }
+diff --git a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
+index fcfcbd3..b95c889 100644
+--- a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
+@@ -10,6 +10,37 @@ $end_info$
+ #include "Interface/Core/JIT/JITClass.h"
+ 
+ namespace FEXCore::CPU {
++// haku: a guest with one CPU (system mode) has its other threads and its interrupt handlers in this very
++// host thread: they come between instructions, not in the middle of one. Its atomic operations are plain
++// ones, without the exclusive monitor and the ordering, which this kind of CPU waits long for.
++void Arm64JITCore::AtomicLoad(ARMEmitter::SubRegSize Size, ARMEmitter::Register Dst, ARMEmitter::Register Addr) {
++  if (!CTX->SystemOps) {
++    ldaxr(Size, Dst, Addr);
++    return;
++  }
++  switch (Size) {
++  case ARMEmitter::SubRegSize::i8Bit: ldrb(Dst, Addr); break;
++  case ARMEmitter::SubRegSize::i16Bit: ldrh(Dst, Addr); break;
++  case ARMEmitter::SubRegSize::i32Bit: ldr(Dst.W(), Addr); break;
++  default: ldr(Dst.X(), Addr); break;
++  }
++}
++
++void Arm64JITCore::AtomicStore(ARMEmitter::SubRegSize Size, ARMEmitter::Register Status, ARMEmitter::Register Src, ARMEmitter::Register Addr,
++                               ARMEmitter::BackwardLabel* Again) {
++  if (!CTX->SystemOps) {
++    stlxr(Size, Status, Src, Addr);
++    (void)cbnz(ARMEmitter::Size::i32Bit, Status, Again);
++    return;
++  }
++  switch (Size) {
++  case ARMEmitter::SubRegSize::i8Bit: strb(Src, Addr); break;
++  case ARMEmitter::SubRegSize::i16Bit: strh(Src, Addr); break;
++  case ARMEmitter::SubRegSize::i32Bit: str(Src.W(), Addr); break;
++  default: str(Src.X(), Addr); break;
++  }
++}
++
+ DEF_OP(CASPair) {
+   auto Op = IROp->C<IR::IROp_CASPair>();
+   LOGMAN_THROW_A_FMT(IROp->ElementSize == IR::OpSize::i32Bit || IROp->ElementSize == IR::OpSize::i64Bit, "Wrong element size");
+@@ -115,7 +146,7 @@ DEF_OP(CAS) {
+     ARMEmitter::ForwardLabel LoopNotExpected;
+     ARMEmitter::ForwardLabel LoopExpected;
+     (void)Bind(&LoopTop);
+-    ldaxr(SubEmitSize, TMP2, MemSrc);
++    AtomicLoad(SubEmitSize, TMP2, MemSrc);
+     if (IROp->Size == IR::OpSize::i8Bit) {
+       cmp(EmitSize, TMP2, Expected, ARMEmitter::ExtendedType::UXTB, 0);
+     } else if (IROp->Size == IR::OpSize::i16Bit) {
+@@ -124,8 +155,7 @@ DEF_OP(CAS) {
+       cmp(EmitSize, TMP2, Expected);
+     }
+     (void)b(ARMEmitter::Condition::CC_NE, &LoopNotExpected);
+-    stlxr(SubEmitSize, TMP3, Desired, MemSrc);
+-    (void)cbnz(EmitSize, TMP3, &LoopTop);
++    AtomicStore(SubEmitSize, TMP3, Desired, MemSrc, &LoopTop);
+     mov(EmitSize, Dst, Expected);
+     (void)b(&LoopExpected);
+ 
+@@ -133,7 +163,9 @@ DEF_OP(CAS) {
+     mov(EmitSize, Dst, TMP2.R());
+     // exclusive monitor needs to be cleared here
+     // Might have hit the case where ldaxr was hit but stlxr wasn't
+-    clrex();
++    if (!CTX->SystemOps) {
++      clrex();
++    }
+     (void)Bind(&LoopExpected);
+   }
+ }
+@@ -160,9 +192,8 @@ DEF_OP(AtomicSwap) {
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+-    ldaxr(SubEmitSize, TMP2, MemSrc);
+-    stlxr(SubEmitSize, TMP4, Src, MemSrc);
+-    (void)cbnz(EmitSize, TMP4, &LoopTop);
++    AtomicLoad(SubEmitSize, TMP2, MemSrc);
++    AtomicStore(SubEmitSize, TMP4, Src, MemSrc, &LoopTop);
+     ubfm(EmitSize, GetReg(Node), TMP2, 0, IR::OpSizeAsBits(OpSize) - 1);
+   }
+ }
+@@ -180,10 +211,9 @@ DEF_OP(AtomicFetchAdd) {
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+-    ldaxr(SubEmitSize, TMP2, MemSrc);
++    AtomicLoad(SubEmitSize, TMP2, MemSrc);
+     add(EmitSize, TMP3, TMP2, Src);
+-    stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
+-    (void)cbnz(EmitSize, TMP4, &LoopTop);
++    AtomicStore(SubEmitSize, TMP4, TMP3, MemSrc, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
+   }
+ }
+@@ -202,10 +232,9 @@ DEF_OP(AtomicFetchSub) {
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+-    ldaxr(SubEmitSize, TMP2, MemSrc);
++    AtomicLoad(SubEmitSize, TMP2, MemSrc);
+     sub(EmitSize, TMP3, TMP2, Src);
+-    stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
+-    (void)cbnz(EmitSize, TMP4, &LoopTop);
++    AtomicStore(SubEmitSize, TMP4, TMP3, MemSrc, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
+   }
+ }
+@@ -224,10 +253,9 @@ DEF_OP(AtomicFetchAnd) {
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+-    ldaxr(SubEmitSize, TMP2, MemSrc);
++    AtomicLoad(SubEmitSize, TMP2, MemSrc);
+     and_(EmitSize, TMP3, TMP2, Src);
+-    stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
+-    (void)cbnz(EmitSize, TMP4, &LoopTop);
++    AtomicStore(SubEmitSize, TMP4, TMP3, MemSrc, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
+   }
+ }
+@@ -245,10 +273,9 @@ DEF_OP(AtomicFetchCLR) {
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+-    ldaxr(SubEmitSize, TMP2, MemSrc);
++    AtomicLoad(SubEmitSize, TMP2, MemSrc);
+     bic(EmitSize, TMP3, TMP2, Src);
+-    stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
+-    (void)cbnz(EmitSize, TMP4, &LoopTop);
++    AtomicStore(SubEmitSize, TMP4, TMP3, MemSrc, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
+   }
+ }
+@@ -266,10 +293,9 @@ DEF_OP(AtomicFetchOr) {
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+-    ldaxr(SubEmitSize, TMP2, MemSrc);
++    AtomicLoad(SubEmitSize, TMP2, MemSrc);
+     orr(EmitSize, TMP3, TMP2, Src);
+-    stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
+-    (void)cbnz(EmitSize, TMP4, &LoopTop);
++    AtomicStore(SubEmitSize, TMP4, TMP3, MemSrc, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
+   }
+ }
+@@ -287,10 +313,9 @@ DEF_OP(AtomicFetchXor) {
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+-    ldaxr(SubEmitSize, TMP2, MemSrc);
++    AtomicLoad(SubEmitSize, TMP2, MemSrc);
+     eor(EmitSize, TMP3, TMP2, Src);
+-    stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
+-    (void)cbnz(EmitSize, TMP4, &LoopTop);
++    AtomicStore(SubEmitSize, TMP4, TMP3, MemSrc, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
+   }
+ }
+@@ -316,10 +341,9 @@ DEF_OP(AtomicFetchNeg) {
+   } else {
+     ARMEmitter::BackwardLabel LoopTop;
+     (void)Bind(&LoopTop);
+-    ldaxr(SubEmitSize, TMP2, MemSrc);
++    AtomicLoad(SubEmitSize, TMP2, MemSrc);
+     neg(EmitSize, TMP3, TMP2);
+-    stlxr(SubEmitSize, TMP4, TMP3, MemSrc);
+-    (void)cbnz(EmitSize, TMP4, &LoopTop);
++    AtomicStore(SubEmitSize, TMP4, TMP3, MemSrc, &LoopTop);
+     mov(EmitSize, GetReg(Node), TMP2.R());
+   }
+ }
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 1248cb1..fff1bea 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -690,6 +690,11 @@ private:
+   bool CarryInvertFollows(IR::Ref Node);
+   IR::Ref CarryInverted {}; // the CarryInvert CarryInvertFollows did already
+ 
++  // haku: the two halves of a guest's atomic operation without LSE
++  void AtomicLoad(ARMEmitter::SubRegSize Size, ARMEmitter::Register Dst, ARMEmitter::Register Addr);
++  void AtomicStore(ARMEmitter::SubRegSize Size, ARMEmitter::Register Status, ARMEmitter::Register Src, ARMEmitter::Register Addr,
++                   ARMEmitter::BackwardLabel* Again);
++
+   void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF);
+ 
+   [[nodiscard]] CodeBuffer::CodeBufferAllocation AllocateCodeBufferInSharedCache(size_t Size);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index 270e1a9..fd63035 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -1917,7 +1917,11 @@ private:
+     // Heuristic to choose rmif vs msr.
+     bool PreferRmif = !NZCVDirty || FlagOffset || MustMask;
+ 
+-    if (CTX->HostFeatures.SupportsFlagM && PreferRmif) {
++    // haku: the carry an INC or DEC keeps goes this way without FlagM too, so that it goes when it is
++    // dead, as it nearly always is.
++    const bool KeptCarry = BitOffset == X86State::RFLAG_CF_RAW_LOC && !NZCVDirty && !FlagOffset && !MustMask;
++
++    if ((CTX->HostFeatures.SupportsFlagM && PreferRmif) || KeptCarry) {
+       // Update NZCV
+       if (NZCVDirty && CachedNZCV) {
+         _StoreNZCV(CachedNZCV);
+diff --git a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+index 0aff37f..6622995 100644
+--- a/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/RedundantFlagCalculationElimination.cpp
+@@ -161,7 +161,7 @@ public:
+ private:
+   FlagInfo Classify(IRListView& CurrentIR, Ref CodeNode, IROp_Header* Node);
+   FlagInfo ClassifyRAX(IRListView& CurrentIR, Ref CodeNode, IROp_Header* IROp);
+-  void SkipEmptyBlocks(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode);
++  void SkipEmptyBlocks(IREmitter* IREmit, IRListView& CurrentIR, IROp_Header* Exit, Ref CodeNode);
+ 
+   // haku: the load of RAX whose only use is the insert of a new AL or AX into it
+   Ref RAXPassedOn {};
+@@ -831,27 +831,33 @@ void DeadFlagCalculationEliminination::OptimizeParity(IREmitter* IREmit, IRListV
+ }
+ 
+ // haku: a jump to a block that only jumps on goes where that one goes (X87FusedJump's ways to its
+-// targets, once nothing is left to do on them).
+-void DeadFlagCalculationEliminination::SkipEmptyBlocks(IREmitter* IREmit, IRListView& CurrentIR, IROp_CondJump* Op, Ref CodeNode) {
+-  const auto Follow = [&](OrderedNodeWrapper Target) -> Ref {
++// targets, once nothing is left to do on them but the constants it had).
++void DeadFlagCalculationEliminination::SkipEmptyBlocks(IREmitter* IREmit, IRListView& CurrentIR, IROp_Header* Exit, Ref CodeNode) {
++  const auto Follow = [&](uint8_t Arg) {
++    const auto Start = CurrentIR.GetNode(Exit->Args[Arg]);
++    auto Target = Start;
+     for (unsigned Hops = 0; Hops < 4; ++Hops) {
+-      auto BlockIROp = CurrentIR.GetOp<IR::IROp_CodeBlock>(Target);
+-      auto First = CurrentIR.at(BlockIROp->Begin);
+-      ++First;
+-      auto [Node, IROp] = First();
++      auto Code = CurrentIR.at(CurrentIR.GetOp<IR::IROp_CodeBlock>(Target)->Begin);
++      IROp_Header* IROp;
++      do {
++        ++Code;
++        IROp = Code().Header;
++      } while (IROp->Op == OP_INLINECONSTANT || IROp->Op == OP_GUESTOPCODE);
+       if (IROp->Op != OP_JUMP) {
+         break;
+       }
+-      Target = IROp->Args[0];
++      Target = CurrentIR.GetNode(IROp->Args[0]);
++    }
++    if (Target != Start) {
++      IREmit->ReplaceNodeArgument(CodeNode, Arg, Target);
+     }
+-    return CurrentIR.GetNode(Target);
+   };
+ 
+-  if (auto True = Follow(Op->TrueBlock); True != CurrentIR.GetNode(Op->TrueBlock)) {
+-    IREmit->ReplaceNodeArgument(CodeNode, Op->TrueBlock_Index, True);
+-  }
+-  if (auto False = Follow(Op->FalseBlock); False != CurrentIR.GetNode(Op->FalseBlock)) {
+-    IREmit->ReplaceNodeArgument(CodeNode, Op->FalseBlock_Index, False);
++  if (Exit->Op == OP_CONDJUMP) {
++    Follow(IROp_CondJump::TrueBlock_Index);
++    Follow(IROp_CondJump::FalseBlock_Index);
++  } else if (Exit->Op == OP_JUMP) {
++    Follow(IROp_Jump::TargetBlock_Index);
+   }
+ }
+ 
+@@ -917,8 +923,8 @@ void DeadFlagCalculationEliminination::Run(IREmitter* IREmit) {
+       if ((FlagsOut & FLAG_NZCV) == 0 && Op->FromNZCV) {
+         FoldBranch(IREmit, CurrentIR, Op, ExitNode);
+       }
+-      SkipEmptyBlocks(IREmit, CurrentIR, Op, ExitNode);
+     }
++    SkipEmptyBlocks(IREmit, CurrentIR, ExitOp, ExitNode);
+   }
+ 
+   if (CurrentIR.GetHeader()->ReadsParity) {

@@ -1,0 +1,895 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Keep translations in a file for the next run
+
+Add Context::KeepTranslations. A start and a few scenes took 3.5 to 13 seconds
+of translating on an RK3326, each time anew.
+
+A translation is used again when the guest code is the same byte for byte, the
+hooks are the same, and what was learned of returned flags and x87 tops agrees
+with what it was made with. The file belongs to one build of the core and one
+set of settings; any other starts it anew. A thread of its own reads and writes
+it.
+
+---
+ FEXCore/Source/CMakeLists.txt                      |    1 
+ FEXCore/Source/Interface/Context/Context.h         |    6 
+ FEXCore/Source/Interface/Core/Core.cpp             |   23 +
+ FEXCore/Source/Interface/Core/Frontend.cpp         |   20 +
+ FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp |    1 
+ FEXCore/Source/Interface/Core/TranslationStore.cpp |  533 ++++++++++++++++++++
+ FEXCore/Source/Interface/Core/TranslationStore.h   |  104 ++++
+ .../IR/Passes/x87StackOptimizationPass.cpp         |    2 
+ FEXCore/include/FEXCore/Core/Context.h             |   20 +
+ 9 files changed, 705 insertions(+), 5 deletions(-)
+
+diff --git a/FEXCore/Source/CMakeLists.txt b/FEXCore/Source/CMakeLists.txt
+index cf2fb32..059d762 100644
+--- a/FEXCore/Source/CMakeLists.txt
++++ b/FEXCore/Source/CMakeLists.txt
+@@ -27,6 +27,7 @@ set(SRCS
+   Interface/Core/CPUID.cpp
+   Interface/Core/Frontend.cpp
+   Interface/Core/SharedCodeBufferManager.cpp
++  Interface/Core/TranslationStore.cpp
+   Interface/Core/OpcodeDispatcher/AVX_128.cpp
+   Interface/Core/OpcodeDispatcher/Crypto.cpp
+   Interface/Core/OpcodeDispatcher/Flags.cpp
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index f1abcfe..6be647b 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -6,6 +6,7 @@
+ #include "Interface/Core/CPUID.h"
+ #include "Interface/Core/DiskCache.h"
+ #include "Interface/Core/SharedCodeBufferManager.h"
++#include "Interface/Core/TranslationStore.h"
+ #include <Interface/IR/IntrusiveIRList.h>
+ #include <FEXCore/Config/Config.h>
+ #include <FEXCore/Core/Context.h>
+@@ -535,6 +536,11 @@ public:
+   uint8_t X87TopNow = 0; // when the translation being made begins
+   void LearnX87Top(FEXCore::Core::InternalThreadState* Thread) override;
+ 
++  TranslationStore Translations; // haku
++  void KeepTranslations(const TranslationStoreConfig& Config) override {
++    Translations.Open(this, Config);
++  }
++
+   // haku: see Context::EnableSystemOps / SetGuestCycleCounterRatio / SetIDTRegister / SetHookQuery
+   // / EnableX87SinglePrecision.
+   bool SystemOps = false;
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 7e6a5ed..d18a9c6 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -654,6 +654,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+     // haku: not translated before the embedder knows (the other blocks leave to the dispatcher: Finalize)
+     const bool ReturnedFlagsRead = SystemOps && !ReturnedFlagsKept && Thread->FrontendDecoder->FindReturnedFlagsRead();
+     if (ReturnedFlagsRead) {
++      Translations.Now.Usable = false;
+       Thread->OpDispatcher->SetNewBlockIfChanged(GuestRIP);
+       Thread->OpDispatcher->StartNewBlock();
+       Thread->OpDispatcher->ReturnedFlagsExit();
+@@ -745,9 +746,11 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+         Thread->OpDispatcher->FlushRegisterCache(true);
+ 
+         // haku: the embedder takes over before a hooked instruction.
+-        if (SystemOps && HookQuery && TableInfo && HookQuery(HookQueryOpaque, InstAddress)) {
++        const bool Hooked = SystemOps && HookQuery && TableInfo && HookQuery(HookQueryOpaque, InstAddress);
++        if (Hooked) {
+           Thread->OpDispatcher->HookCheck(InstAddress, GuestRIP);
+         }
++        Translations.Now.Insts.push_back(DecodedInfo->InstSize | (Hooked ? TranslationStore::Assumptions::HOOKED : 0));
+ 
+         // haku: all of them, for InstructionScheduling, which keeps what is needed
+         Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP, false);
+@@ -845,6 +848,10 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+           HadInvalidInst = true;
+         }
+ 
++        if (HadDispatchError || HadInvalidInst) {
++          Translations.Now.Usable = false;
++        }
++
+         const bool NeedsBlockEnd = (HadDispatchError && TotalInstructions > 0) ||
+                                    (Thread->OpDispatcher->NeedsBlockEnder() && i + 1 == InstsInBlock) || HadInvalidInst;
+ 
+@@ -920,6 +927,8 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+   // missed frame): over 4 ms is logged, its frontend + passes and backend.
+   const auto CompileStart = std::chrono::steady_clock::now();
+ 
++  Translations.Now.Reset();
++
+   // Generate IR + Meta Info
+   auto [IRView, TotalInstructions, TotalInstructionsLength, StartAddr, Length, NeedsAddGuestCodeRanges] =
+     GenerateIR(Thread, GuestRIP, Config.GDBSymbols(), MaxInst);
+@@ -1006,6 +1015,14 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     return HostCode;
+   }
+ 
++  // haku: made in an earlier run, or in this one before it was dropped
++  const bool KeepTranslation = Translations.Enabled() && MaxInst == 0;
++  if (KeepTranslation) {
++    if (const auto HostCode = Translations.Load(Thread, GuestRIP)) {
++      return HostCode;
++    }
++  }
++
+   Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
+ 
+   std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
+@@ -1138,6 +1155,10 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     }
+   }
+ 
++  if (KeepTranslation && NeedsAddGuestCodeRanges) {
++    Translations.Add(Thread, GuestRIP, CompiledCode, *DebugData->Relocations);
++  }
++
+   // Insert to lookup cache
+   for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
+     Thread->LookupCache->AddBlockMapping(Thread, GuestAddr, CodePages, HostAddr);
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 00eaf01..a6f43c7 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1290,6 +1290,7 @@ bool Decoder::FindReturnedFlagsRead() const {
+       // Not decoded with the call: its first instruction.
+       const DecodedInst Behind {.PC = Return};
+       unsigned Unset = 3;
++      CTX->Translations.Now.Behind.push_back(Return);
+       return ReadsFlagsFirst(CTX, &Behind, 1, Unset);
+     }
+ 
+@@ -1347,9 +1348,13 @@ bool Decoder::FindReturnedFlagsRead() const {
+     }
+     if (Last.TableInfo->Flags & InstFlags::FLAGS_CALL) {
+       const bool Known = Last.OP == 0xE8 && Last.Src[0].IsLiteral();
+-      if (!(Known && CTX->ReturnedFlagsFunctions.contains(Target(Last))) && ReadBehindCall(Last)) {
+-        CTX->AddReturnedFlagsFunction(Known ? std::optional(Target(Last)) : std::nullopt);
+-        Found = true;
++      if (ReadBehindCall(Last)) {
++        if (Known && CTX->ReturnedFlagsFunctions.contains(Target(Last))) {
++          CTX->Translations.Now.Callees.push_back(Target(Last));
++        } else {
++          CTX->AddReturnedFlagsFunction(Known ? std::optional(Target(Last)) : std::nullopt);
++          Found = true;
++        }
+       }
+     } else if (Kept) {
+       // Its last part, jumped to
+@@ -1358,7 +1363,12 @@ bool Decoder::FindReturnedFlagsRead() const {
+       case 0x80 ... 0x8F:
+       case 0xE9:
+       case 0xEB:
+-        if (!FindBlock(Target(Last)) && !CTX->ReturnedFlagsFunctions.contains(Target(Last))) {
++        if (FindBlock(Target(Last))) {
++          break;
++        }
++        if (CTX->ReturnedFlagsFunctions.contains(Target(Last))) {
++          CTX->Translations.Now.Callees.push_back(Target(Last));
++        } else {
+           CTX->AddReturnedFlagsFunction(Target(Last));
+           Found = true;
+         }
+@@ -1368,6 +1378,8 @@ bool Decoder::FindReturnedFlagsRead() const {
+         if (!CTX->ReturnKeepsFlags(Last.PC)) {
+           CTX->AddReturnedFlagsFunction(Block.Entry);
+           Found = true;
++        } else if (Last.PC - EntryPoint >= CTX->RETURNED_FLAGS_RANGE) {
++          CTX->Translations.Now.Callees.push_back(*std::prev(CTX->ReturnedFlagsFunctions.upper_bound(Last.PC)));
+         }
+         break;
+       default: break;
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index b8860b9..2f7f24f 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -119,6 +119,7 @@ void OpDispatchBuilder::RETOp(OpcodeArgs) {
+     // them is found before it runs (Decoder::FindReturnedFlagsRead).
+     FlushRegisterCache();
+     _InvalidateFlags(AllEFLAGS);
++    CTX->Translations.Now.Returns.push_back(Op->PC);
+   }
+ 
+   // Store the new RIP
+diff --git a/FEXCore/Source/Interface/Core/TranslationStore.cpp b/FEXCore/Source/Interface/Core/TranslationStore.cpp
+new file mode 100644
+index 0000000..e0bf4f1
+--- /dev/null
++++ b/FEXCore/Source/Interface/Core/TranslationStore.cpp
+@@ -0,0 +1,533 @@
++// SPDX-License-Identifier: MIT
++/*
++$info$
++tags: glue|block-database
++desc: haku: keeps translations in a file for the next run
++$end_info$
++*/
++#include "Interface/Context/Context.h"
++#include "Interface/Core/LookupCache.h"
++#include "Interface/Core/TranslationStore.h"
++
++#include <FEXCore/Core/CoreState.h>
++#include <FEXCore/Core/X86Enums.h>
++#include <FEXCore/Debug/InternalThreadState.h>
++#include <FEXCore/HLE/SyscallHandler.h>
++#include <FEXCore/Utils/LogManager.h>
++#include <FEXCore/Utils/TypeDefines.h>
++
++#include <algorithm>
++#include <chrono>
++#include <csignal>
++#include <cstring>
++#include <fcntl.h>
++#include <sys/file.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <xxhash.h>
++
++namespace FEXCore {
++struct TranslationStore::FileHeader {
++  static constexpr uint64_t MAGIC = 0x3130'5341'5254'4B48; // "HKTRAS01"
++  uint64_t Magic;
++  uint64_t Key; // of all that is the same for every translation of a run
++};
++
++/**
++ * Behind it, 32-bit words: the guest blocks (start, size), the entry points (guest address, offset in the
++ * host code), the callees, the returns, the code behind calls, the guards. Then the instruction lengths,
++ * the host code and zeros up to a multiple of 8 bytes.
++ */
++struct TranslationStore::Record {
++  uint32_t Size; // all of it
++  uint32_t RIP;
++  uint64_t Check; // XXH3 of all behind this field
++  uint64_t CodeHash;
++  uint32_t HostSize;
++  uint32_t LinkerOffset; // where the exit linker's address goes in the host code
++  uint32_t InstCount;
++  uint32_t Flags;
++  uint16_t BlockCount, EntryCount, CalleeCount, ReturnCount, BehindCount, GuardCount;
++  uint32_t FoundCount; // of the instructions with a hook that was found while running
++
++  enum : uint32_t {
++    X87_SINGLE = 1 << 0,     // made with Context::X87SinglePrecision
++    ALL_FLAGS_KEPT = 1 << 1, // made with Context::ReturnedFlagsKept
++    FLAGS_KEPT = 1 << 2,     // its returned flags are read
++    TOP_KNOWN = 1 << 3,      // X87Tops has the top it was made with
++  };
++  struct Pair {
++    uint32_t First, Second;
++  };
++
++  static constexpr size_t CHECK_FROM = 16;
++
++  uint64_t MakeCheck() const {
++    return XXH3_64bits(reinterpret_cast<const uint8_t*>(this) + CHECK_FROM, Size - CHECK_FROM);
++  }
++  static size_t WordCount(const Record& R) {
++    return 2u * R.BlockCount + 2u * R.EntryCount + R.CalleeCount + R.ReturnCount + R.BehindCount + 2u * R.GuardCount;
++  }
++  size_t NeededSize() const {
++    return AlignUp(sizeof(Record) + WordCount(*this) * sizeof(uint32_t) + size_t {InstCount} + HostSize, 8);
++  }
++
++  const uint32_t* Words() const {
++    return reinterpret_cast<const uint32_t*>(this + 1);
++  }
++  std::span<const Pair> Blocks() const {
++    return {reinterpret_cast<const Pair*>(Words()), BlockCount};
++  }
++  std::span<const Pair> Entries() const {
++    return {Blocks().data() + BlockCount, EntryCount};
++  }
++  std::span<const uint32_t> Callees() const {
++    return {Words() + 2u * BlockCount + 2u * EntryCount, CalleeCount};
++  }
++  std::span<const uint32_t> Returns() const {
++    return {Callees().data() + CalleeCount, ReturnCount};
++  }
++  std::span<const uint32_t> Behind() const {
++    return {Returns().data() + ReturnCount, BehindCount};
++  }
++  std::span<const Pair> Guards() const {
++    return {reinterpret_cast<const Pair*>(Behind().data() + BehindCount), GuardCount};
++  }
++  std::span<const uint8_t> Insts() const {
++    return {reinterpret_cast<const uint8_t*>(Words() + WordCount(*this)), InstCount};
++  }
++  std::span<const uint8_t> HostCode() const {
++    return {Insts().data() + InstCount, HostSize};
++  }
++};
++
++void TranslationStore::Open(FEXCore::Context::ContextImpl* CTX, const FEXCore::Context::TranslationStoreConfig& Config) {
++  LOGMAN_THROW_A_FMT(CTX->SystemOps && !CTX->Config.Is64BitMode, "Only 32-bit guests in system mode");
++  this->CTX = CTX;
++  this->Config = Config;
++  this->Config.Path = nullptr; // the caller's
++
++  // All that goes into every translation. Id stands for the translator itself.
++  const auto Options = FEXCore::Config::SerializeForCache();
++  const auto Features = CTX->HostFeatures.HashForCaching();
++  const struct {
++    uint64_t Id, Options, HostFeatures, CycleCounterRatio, IDTBase;
++    uint32_t IDTLimit;
++    uint8_t ProcessFeatures, MemoryBase, RSqrtTable, RcpTable;
++  } Settings {
++    .Id = XXH3_64bits(Config.Id, Config.IdSize),
++    .Options = XXH3_64bits(Options.data(), Options.size()),
++    .HostFeatures = Features.HostFeaturesHash,
++    .CycleCounterRatio = CTX->GuestCycleCounterRatioQ32,
++    .IDTBase = CTX->IDTBase,
++    .IDTLimit = CTX->IDTLimit,
++    .ProcessFeatures = std::bit_cast<uint8_t>(Features.ProcessFeaturesHash),
++    .MemoryBase = CTX->GuestMemoryBase != 0,
++    .RSqrtTable = CTX->RSqrtTable != nullptr,
++    .RcpTable = CTX->RcpTable != nullptr,
++  };
++  static_assert(std::has_unique_object_representations_v<decltype(Settings)>);
++  Key = XXH3_64bits(&Settings, sizeof(Settings));
++
++  FD = open(Config.Path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
++  if (FD == -1 || flock(FD, LOCK_EX | LOCK_NB) != 0) {
++    LogMan::Msg::IFmt("haku: no translations kept: {}: {}", Config.Path, strerror(errno));
++    if (FD != -1) {
++      close(FD);
++      FD = -1;
++    }
++    return;
++  }
++
++  // The thread takes no signals.
++  sigset_t All, Old;
++  sigfillset(&All);
++  pthread_sigmask(SIG_SETMASK, &All, &Old);
++  const auto Entry = [](void* Self) -> void* {
++    pthread_setname_np(pthread_self(), "translations");
++    static_cast<TranslationStore*>(Self)->ReadFile();
++    static_cast<TranslationStore*>(Self)->WriteFile();
++    return nullptr;
++  };
++  const int Error = pthread_create(&FileThread, nullptr, Entry, this);
++  pthread_sigmask(SIG_SETMASK, &Old, nullptr);
++  if (Error) {
++    LogMan::Msg::IFmt("haku: no translations kept: no thread: {}", strerror(Error));
++    close(FD);
++    FD = -1;
++  }
++}
++
++TranslationStore::~TranslationStore() {
++  if (FD == -1) {
++    return;
++  }
++  {
++    std::scoped_lock lk {Lock};
++    Stop = true;
++  }
++  Wake.notify_one();
++  pthread_join(FileThread, nullptr);
++  LogMan::Msg::IFmt("haku: translations: {} made, {} used from earlier, {} didn't fit; {} bytes in the file", Made.size(), Used, Refused, FileEnd);
++  if (Map) {
++    munmap(const_cast<uint8_t*>(Map), MapSize);
++  }
++  close(FD);
++}
++
++void TranslationStore::ReadFile() {
++  const auto Start = std::chrono::steady_clock::now();
++  struct stat Stat {};
++  FileHeader Header {};
++  if (fstat(FD, &Stat) == 0 && pread(FD, &Header, sizeof(Header), 0) == sizeof(Header) && Header.Magic == FileHeader::MAGIC && Header.Key == Key) {
++    void* Ptr = mmap(nullptr, Stat.st_size, PROT_READ, MAP_PRIVATE, FD, 0);
++    if (Ptr != MAP_FAILED) {
++      Map = static_cast<const uint8_t*>(Ptr);
++      MapSize = Stat.st_size;
++      madvise(Ptr, MapSize, MADV_WILLNEED);
++    }
++  }
++
++  size_t Count {};
++  FileEnd = sizeof(Header);
++  if (Map) {
++    // They become usable as they are read: the ones needed first are first in the file.
++    fextl::vector<const Record*> Batch;
++    const auto Enter = [&] {
++      std::scoped_lock lk {Lock};
++      for (const auto* R : Batch) {
++        Index[R->RIP].push_back(R);
++      }
++      Count += Batch.size();
++      Batch.clear();
++    };
++    while (FileEnd + sizeof(Record) <= MapSize) {
++      const auto* R = reinterpret_cast<const Record*>(Map + FileEnd);
++      if (R->Size < sizeof(Record) || R->Size > MapSize - FileEnd || R->Size != R->NeededSize() || R->Check != R->MakeCheck()) {
++        break; // the write a power cut stopped
++      }
++      Batch.push_back(R);
++      FileEnd += R->Size;
++      if (Batch.size() == 64) {
++        Enter();
++      }
++    }
++    Enter();
++  } else {
++    // Another version's, or none yet
++    Header = {.Magic = FileHeader::MAGIC, .Key = Key};
++    if (ftruncate(FD, 0) != 0 || pwrite(FD, &Header, sizeof(Header), 0) != sizeof(Header)) {
++      FileEnd = MAX_FILE_SIZE; // nothing more is written
++    }
++  }
++  if (FileEnd < MapSize && ftruncate(FD, FileEnd) != 0) {
++    FileEnd = MAX_FILE_SIZE;
++  }
++  LogMan::Msg::IFmt("haku: {} translations of earlier runs, {} bytes, read in {} ms", Count, FileEnd,
++                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - Start).count());
++}
++
++void TranslationStore::WriteFile() {
++  fextl::vector<const Record*> Batch;
++  fextl::vector<uint8_t> Buffer;
++  std::unique_lock lk {Lock};
++  for (;;) {
++    Wake.wait(lk, [&] { return Stop || Written < Made.size(); });
++    if (Written == Made.size()) {
++      return;
++    }
++    // More are likely to follow
++    Wake.wait_for(lk, std::chrono::seconds(2), [&] { return Stop; });
++
++    Batch.clear();
++    for (; Written < Made.size(); ++Written) {
++      const auto* R = reinterpret_cast<const Record*>(Made[Written].data());
++      const auto& Variants = Index[R->RIP];
++      // Made before the file's own was read
++      if (std::ranges::any_of(Variants, [&](const Record* Other) { return Other != R && Other->Check == R->Check && Other->Size == R->Size; })) {
++        continue;
++      }
++      Batch.push_back(R);
++    }
++    lk.unlock();
++
++    Buffer.clear();
++    for (const auto* R : Batch) {
++      const auto* Bytes = reinterpret_cast<const uint8_t*>(R);
++      Buffer.insert(Buffer.end(), Bytes, Bytes + R->Size);
++    }
++    if (FileEnd + Buffer.size() <= MAX_FILE_SIZE) {
++      size_t Done {};
++      while (Done < Buffer.size()) {
++        const auto Result = pwrite(FD, Buffer.data() + Done, Buffer.size() - Done, FileEnd + Done);
++        if (Result <= 0) {
++          LogMan::Msg::IFmt("haku: translations can't be written: {}", strerror(errno));
++          break;
++        }
++        Done += Result;
++      }
++      // Where one stopped, the next run's reading ends: no more behind it
++      FileEnd = Done == Buffer.size() ? FileEnd + Done : MAX_FILE_SIZE;
++    }
++    lk.lock();
++  }
++}
++
++bool TranslationStore::Readable(uint64_t Address, uint64_t Size) const {
++  return !Config.Readable || Config.Readable(Config.Opaque, Address, Size);
++}
++
++std::optional<uint64_t> TranslationStore::HashCode(const Record& R) const {
++  uint64_t Hash {};
++  const auto Add = [&](uint32_t Start, uint32_t Size) {
++    if (!Readable(Start, Size)) {
++      return false;
++    }
++    Hash = XXH3_64bits_withSeed(CTX->GuestToHost<const uint8_t>(Start), Size, Hash);
++    return true;
++  };
++  for (const auto& [Start, Size] : R.Blocks()) {
++    if (!Add(Start, Size)) {
++      return std::nullopt;
++    }
++  }
++  for (const auto Start : R.Behind()) {
++    if (!Add(Start, std::min<uint32_t>(Assumptions::BEHIND, FEXCore::Utils::FEX_PAGE_SIZE - Start % FEXCore::Utils::FEX_PAGE_SIZE))) {
++      return std::nullopt;
++    }
++  }
++  return Hash;
++}
++
++static uint32_t CommonFlags(const FEXCore::Context::ContextImpl* CTX, uint64_t RIP, uint32_t Single, uint32_t AllKept, uint32_t Kept) {
++  return (CTX->X87SinglePrecision.load(std::memory_order_relaxed) ? Single : 0) | (CTX->ReturnedFlagsKept ? AllKept : 0) |
++         (CTX->ReturnedFlagsFunctions.contains(RIP) ? Kept : 0);
++}
++
++// Sets hooks found in an earlier run, where the rest fits.
++bool TranslationStore::Fits(FEXCore::Core::InternalThreadState* Thread, const Record& R) const {
++  if ((R.Flags & ~Record::TOP_KNOWN) != CommonFlags(CTX, R.RIP, Record::X87_SINGLE, Record::ALL_FLAGS_KEPT, Record::FLAGS_KEPT)) {
++    return false;
++  }
++
++  // Its own code tests the tops: one known to be another is only left out for not getting there again.
++  const uint8_t TopNow = Thread->CurrentFrame->State.flags[X86State::X87FLAG_TOP_LOC] & 7;
++  for (const auto& [Address, Top] : R.Guards()) {
++    if (Address == R.RIP && Top != TopNow) {
++      return false;
++    }
++    if (const auto It = CTX->X87Tops.find(Address); It != CTX->X87Tops.end() && It->second != Top) {
++      return false;
++    }
++  }
++
++  if (std::ranges::any_of(R.Callees(), [&](uint32_t Entry) { return !CTX->ReturnedFlagsFunctions.contains(Entry); }) ||
++      std::ranges::any_of(R.Returns(), [&](uint32_t RIP) { return CTX->ReturnKeepsFlags(RIP); })) {
++    return false;
++  }
++
++  if (HashCode(R) != R.CodeHash) {
++    return false;
++  }
++
++  if (CTX->HookQuery) {
++    const auto* Inst = R.Insts().data();
++    for (const auto& [Start, Size] : R.Blocks()) {
++      for (uint32_t Offset = 0; Offset < Size; ++Inst) {
++        const uint32_t Address = Start + Offset;
++        bool Hooked = CTX->HookQuery(CTX->HookQueryOpaque, Address);
++        if (!Hooked && (*Inst & Assumptions::FOUND)) {
++          Config.SetFoundHook(Config.Opaque, Address);
++          Hooked = CTX->HookQuery(CTX->HookQueryOpaque, Address);
++        }
++        if (Hooked != ((*Inst & Assumptions::HOOKED) != 0)) {
++          return false;
++        }
++        Offset += *Inst & Assumptions::LENGTH;
++      }
++    }
++  }
++  return true;
++}
++
++uintptr_t TranslationStore::Load(FEXCore::Core::InternalThreadState* Thread, uint64_t RIP) {
++  if (RIP >> 32 || Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC]) {
++    return 0;
++  }
++
++  std::array<const Record*, MAX_VARIANTS> Variants;
++  size_t Count {};
++  {
++    std::scoped_lock lk {Lock};
++    if (const auto It = Index.find(RIP); It != Index.end()) {
++      Count = std::min(It->second.size(), Variants.size());
++      std::copy_n(It->second.begin(), Count, Variants.begin());
++    }
++  }
++  // First the ones with most hooks found: with fewer the rest would be found again
++  std::stable_sort(Variants.begin(), Variants.begin() + Count, [](const Record* A, const Record* B) { return A->FoundCount > B->FoundCount; });
++  const auto Found = std::find_if(Variants.begin(), Variants.begin() + Count, [&](const Record* R) { return Fits(Thread, *R); });
++  if (Found == Variants.begin() + Count) {
++    Refused += Count != 0;
++    return 0;
++  }
++  const auto& R = **Found;
++  ++Used;
++
++  const auto Code = Thread->CPUBackend->LoadCachedCode(R.HostCode());
++  const uint64_t Linker =
++    CPU::GetNamedSymbolLiteral(*CTX, CPU::RelocNamedSymbolLiteral::NamedSymbol::SYMBOL_LITERAL_EXITFUNCTION_LINKER);
++  memcpy(Code.BlockBegin + R.LinkerOffset, &Linker, sizeof(Linker));
++
++  if (R.Flags & Record::TOP_KNOWN) {
++    CTX->X87Tops.emplace(RIP, Thread->CurrentFrame->State.flags[X86State::X87FLAG_TOP_LOC] & 7);
++  }
++
++  // As the decoder counts them: the pages the longest instruction could reach from each
++  constexpr uint32_t PAGE_SIZE = FEXCore::Utils::FEX_PAGE_SIZE;
++  fextl::vector<uint64_t> Pages;
++  for (const auto& [Start, Size] : R.Blocks()) {
++    for (uint64_t Page = AlignDown(Start, PAGE_SIZE); Page < uint64_t {Start} + Size + 15; Page += PAGE_SIZE) {
++      if (std::ranges::find(Pages, Page) == Pages.end()) {
++        Pages.push_back(Page);
++      }
++    }
++  }
++  fextl::vector<uint64_t> Entries;
++  for (const auto& [Address, Offset] : R.Entries()) {
++    Entries.push_back(Address);
++  }
++  for (const auto Page : Pages) {
++    if (Thread->LookupCache->AddBlockExecutableRange(Thread, Entries, Page, PAGE_SIZE)) {
++      CTX->SyscallHandler->MarkGuestExecutableRange(Thread, Page, PAGE_SIZE);
++    }
++  }
++  uintptr_t Result {};
++  for (const auto& [Address, Offset] : R.Entries()) {
++    Thread->LookupCache->AddBlockMapping(Thread, Address, Pages, Code.BlockBegin + Offset);
++    if (Address == RIP) {
++      Result = reinterpret_cast<uintptr_t>(Code.BlockBegin + Offset);
++    }
++  }
++  return Result;
++}
++
++void TranslationStore::Add(FEXCore::Core::InternalThreadState* Thread, uint64_t RIP, const CPU::CPUBackend::CompiledCode& Code,
++                           std::span<const CPU::Relocation> Relocations) {
++  if (!Now.Usable || RIP >> 32 || Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC]) {
++    return;
++  }
++
++  // Guest addresses are the same next time.
++  std::optional<uint32_t> LinkerOffset;
++  for (const auto& Relocation : Relocations) {
++    switch (Relocation.Header.Type) {
++    case CPU::RelocationTypes::RELOC_GUEST_RIP_LITERAL:
++    case CPU::RelocationTypes::RELOC_GUEST_RIP_MOVE: break;
++    case CPU::RelocationTypes::RELOC_NAMED_SYMBOL_LITERAL:
++      if (LinkerOffset) {
++        return;
++      }
++      LinkerOffset = Relocation.Header.Offset;
++      break;
++    default: return;
++    }
++  }
++  if (!LinkerOffset) {
++    return;
++  }
++
++  fextl::vector<Record::Pair> Blocks;
++  size_t Inst {};
++  uint32_t FoundCount {};
++  for (const auto& Block : Thread->FrontendDecoder->GetDecodedBlockInfo()->Blocks) {
++    if (Block.BlockStatus != Frontend::Decoder::DecodedBlockStatus::SUCCESS) {
++      return;
++    }
++    uint32_t Size {};
++    for (size_t i = 0; i < Block.NumInstructions && Inst < Now.Insts.size(); ++i) {
++      auto& What = Now.Insts[Inst++];
++      if ((What & Assumptions::HOOKED) && Config.HookFound && Config.HookFound(Config.Opaque, Block.Entry + Size)) {
++        What |= Assumptions::FOUND;
++        ++FoundCount;
++      }
++      Size += What & Assumptions::LENGTH;
++    }
++    if (Size != Block.Size) {
++      return; // not all of it was translated
++    }
++    if (Size) {
++      Blocks.push_back({static_cast<uint32_t>(Block.Entry), Size});
++    }
++  }
++  if (Blocks.empty() || Inst != Now.Insts.size()) {
++    return;
++  }
++
++  const auto Top = CTX->X87Tops.find(RIP);
++  const bool TopKnown = Top != CTX->X87Tops.end() && Top->second == (Thread->CurrentFrame->State.flags[X86State::X87FLAG_TOP_LOC] & 7);
++
++  Record Head {
++    .RIP = static_cast<uint32_t>(RIP),
++    .HostSize = static_cast<uint32_t>(Code.Size),
++    .LinkerOffset = *LinkerOffset,
++    .InstCount = static_cast<uint32_t>(Now.Insts.size()),
++    .Flags = CommonFlags(CTX, RIP, Record::X87_SINGLE, Record::ALL_FLAGS_KEPT, Record::FLAGS_KEPT) | (TopKnown ? Record::TOP_KNOWN : 0),
++    .BlockCount = static_cast<uint16_t>(Blocks.size()),
++    .EntryCount = static_cast<uint16_t>(Code.EntryPoints.size()),
++    .CalleeCount = static_cast<uint16_t>(Now.Callees.size()),
++    .ReturnCount = static_cast<uint16_t>(Now.Returns.size()),
++    .BehindCount = static_cast<uint16_t>(Now.Behind.size()),
++    .GuardCount = static_cast<uint16_t>(Now.Guards.size()),
++    .FoundCount = FoundCount,
++  };
++  if (std::max({Blocks.size(), Code.EntryPoints.size(), Now.Callees.size(), Now.Returns.size(), Now.Behind.size(), Now.Guards.size()}) >
++      UINT16_MAX) {
++    return;
++  }
++  Head.Size = Head.NeededSize();
++
++  fextl::vector<uint64_t> Data(Head.Size / sizeof(uint64_t));
++  auto* R = reinterpret_cast<Record*>(Data.data());
++  *R = Head;
++  auto* At = reinterpret_cast<uint8_t*>(R + 1);
++  const auto Put = [&At](const auto& Items) {
++    const auto Bytes = std::as_bytes(std::span(Items));
++    memcpy(At, Bytes.data(), Bytes.size());
++    At += Bytes.size();
++  };
++  fextl::vector<Record::Pair> Entries;
++  for (const auto& [Address, Host] : Code.EntryPoints) {
++    Entries.push_back({static_cast<uint32_t>(Address), static_cast<uint32_t>(Host - Code.BlockBegin)});
++  }
++  Put(Blocks);
++  Put(Entries);
++  Put(Now.Callees);
++  Put(Now.Returns);
++  Put(Now.Behind);
++  Put(Now.Guards);
++  Put(Now.Insts);
++  // The linker's address isn't the same next time
++  memcpy(At, Code.BlockBegin, Code.Size);
++  memset(At + *LinkerOffset, 0, sizeof(uint64_t));
++
++  const auto Hash = HashCode(*R);
++  if (!Hash) {
++    return;
++  }
++  R->CodeHash = *Hash;
++  R->Check = R->MakeCheck();
++
++  {
++    std::scoped_lock lk {Lock};
++    auto& Variants = Index[R->RIP];
++    if (Variants.size() >= MAX_VARIANTS) {
++      return;
++    }
++    Variants.push_back(R);
++    Made.push_back(std::move(Data));
++  }
++  Wake.notify_one();
++}
++} // namespace FEXCore
+diff --git a/FEXCore/Source/Interface/Core/TranslationStore.h b/FEXCore/Source/Interface/Core/TranslationStore.h
+new file mode 100644
+index 0000000..961e2b1
+--- /dev/null
++++ b/FEXCore/Source/Interface/Core/TranslationStore.h
+@@ -0,0 +1,104 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include "Interface/Core/CPUBackend.h"
++#include "Interface/Core/JIT/Relocations.h"
++
++#include <FEXCore/Core/Context.h>
++#include <FEXCore/fextl/robin_map.h>
++#include <FEXCore/fextl/vector.h>
++
++#include <condition_variable>
++#include <cstdint>
++#include <mutex>
++#include <pthread.h>
++#include <span>
++
++namespace FEXCore {
++/**
++ * haku: translations kept in a file from one run to the next (Context::KeepTranslations), in system mode.
++ *
++ * One is used again only at its own address, when the guest's code there is the same byte for byte and all
++ * else it depends on is as it was: the hooks, and what was learned about returned flags and x87 stack tops
++ * (Assumptions). All on the guest's thread, but for the file: a thread of its own reads and writes it.
++ */
++class TranslationStore {
++public:
++  ~TranslationStore();
++
++  void Open(FEXCore::Context::ContextImpl* CTX, const FEXCore::Context::TranslationStoreConfig& Config);
++
++  bool Enabled() const {
++    return FD != -1;
++  }
++
++  // What the translation being made depends on, but for the code itself. Its makers note it.
++  struct Assumptions {
++    struct Guard {
++      uint32_t Address;
++      uint32_t Top;
++    };
++    static constexpr uint8_t HOOKED = 0x80;
++    static constexpr uint8_t FOUND = 0x40; // TranslationStoreConfig::HookFound
++    static constexpr uint8_t LENGTH = 0x0f;
++    static constexpr uint32_t BEHIND = 16; // bytes looked at, as far as they are on one page
++
++    bool Usable = false;             // it can be kept
++    fextl::vector<uint8_t> Insts;    // of the guest blocks in order: their length, HOOKED, FOUND
++    fextl::vector<uint32_t> Callees; // functions whose returned flags it reads: they have to keep them
++    fextl::vector<uint32_t> Returns; // returns of its own that leave no flags
++    fextl::vector<uint32_t> Behind;  // code of another translation it looked at, behind a call
++    fextl::vector<Guard> Guards;     // x87 tops it expects
++
++    void Reset() {
++      Usable = true;
++      Insts.clear();
++      Callees.clear();
++      Returns.clear();
++      Behind.clear();
++      Guards.clear();
++    }
++  } Now;
++
++  // The translation of the code at RIP made earlier, entered in the lookup cache. 0: there is none that fits.
++  uintptr_t Load(FEXCore::Core::InternalThreadState* Thread, uint64_t RIP);
++
++  // Keeps the translation just made of the code at RIP. It must not have run yet: running links it to others.
++  void Add(FEXCore::Core::InternalThreadState* Thread, uint64_t RIP, const CPU::CPUBackend::CompiledCode& Code,
++           std::span<const CPU::Relocation> Relocations);
++
++private:
++  struct FileHeader;
++  struct Record;
++
++  bool Readable(uint64_t Address, uint64_t Size) const;
++  std::optional<uint64_t> HashCode(const Record& R) const;
++  bool Fits(FEXCore::Core::InternalThreadState* Thread, const Record& R) const;
++
++  void ReadFile();
++  void WriteFile();
++
++  static constexpr size_t MAX_VARIANTS = 16;       // of the code at one address: it may keep changing
++  static constexpr uint64_t MAX_FILE_SIZE = 128 << 20;
++
++  FEXCore::Context::ContextImpl* CTX {};
++  FEXCore::Context::TranslationStoreConfig Config {};
++  uint64_t Key {};
++
++  int FD = -1;
++  const uint8_t* Map {};
++  size_t MapSize {};
++  uint64_t FileEnd {};
++  pthread_t FileThread {};
++
++  std::mutex Lock; // of what follows
++  std::condition_variable Wake;
++  fextl::robin_map<uint32_t, fextl::vector<const Record*>> Index;
++  fextl::vector<fextl::vector<uint64_t>> Made; // this run's records
++  size_t Written {};                           // how many of them are in the file
++  bool Stop = false;
++
++  // For the log
++  uint64_t Used {}, Refused {};
++};
++} // namespace FEXCore
+diff --git a/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp b/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
+index dfb5ca5..441a67d 100644
+--- a/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
+@@ -1367,6 +1367,8 @@ void X87StackOptimization::Run(IREmitter* Emit) {
+       if (Block.State == TopState::KNOWN && Block.WantsTop && !Block.Tested && Block.Guest) {
+         IREmit->SetWriteCursor(CurrentIR.GetNode(BlockIROp->Begin));
+         IREmit->_GuardX87Top(Block.Top, BlockIROp->GuestEntryOffset);
++        CTX->Translations.Now.Guards.push_back(
++          {static_cast<uint32_t>(HeaderOp->OriginalRIP + BlockIROp->GuestEntryOffset), Block.Top});
+       }
+       if (Block.State == TopState::KNOWN && (Block.Tested || (Block.WantsTop && Block.Guest))) {
+         ContextTop = Block.Top;
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index db81a5a..19e1062 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -46,6 +46,20 @@ using CustomIREntrypointHandler = std::function<void(uintptr_t Entrypoint, IR::I
+ 
+ using ExitHandler = std::function<void(Core::InternalThreadState* Thread)>;
+ 
++// haku: for Context::KeepTranslations
++struct TranslationStoreConfig {
++  const char* Path;
++  const void* Id; // anything that is another one whenever the translator is: the program's build ID
++  size_t IdSize;
++  // Whether all of a guest address range can be read. Not set: always.
++  bool (*Readable)(void* Opaque, uint64_t Address, uint64_t Size);
++  // Whether a hook (SetHookQuery) is there only since something was found while the guest ran, and to set such
++  // a one at once: else each run finds them one by one, and translates the code around them anew each time.
++  bool (*HookFound)(void* Opaque, uint64_t Address);
++  void (*SetFoundHook)(void* Opaque, uint64_t Address);
++  void* Opaque;
++};
++
+ class Context {
+ public:
+   virtual ~Context() = default;
+@@ -267,6 +281,12 @@ public:
+   using HookQueryFn = bool (*)(void* Opaque, uint64_t GuestRIP);
+   FEX_DEFAULT_VISIBILITY virtual void SetHookQuery(HookQueryFn Fn, void* Opaque) = 0;
+ 
++  /**
++   * @brief haku: keeps this context's translations in a file, and uses the ones earlier runs left there where
++   * they still fit, for a 32-bit guest in system mode. Call it when all of the above is set, before the guest runs.
++   */
++  FEX_DEFAULT_VISIBILITY virtual void KeepTranslations(const TranslationStoreConfig& Config) = 0;
++
+   /**
+    * @brief Adds a new Thunk trampoline handler
+    *

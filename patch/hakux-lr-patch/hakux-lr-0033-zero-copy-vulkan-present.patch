@@ -1,0 +1,148 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Zero-copy Vulkan present for uncropped frames with refcounted slots
+
+Present uncropped frames directly without an extra copy pass and hold
+6 refcounted display slots until wait_sync_index() completes.
+
+---
+ hw/xbox/hle/vk/display.c |  9 ++++++---
+ hw/xbox/hle/vk/display.h |  2 +-
+ native/libretro/vulkan.c | 48 ++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 55 insertions(+), 4 deletions(-)
+
+diff --git a/hw/xbox/hle/vk/display.c b/hw/xbox/hle/vk/display.c
+index 1a6c7b42c0..d1f26ec641 100644
+--- a/hw/xbox/hle/vk/display.c
++++ b/hw/xbox/hle/vk/display.c
+@@ -18,7 +18,7 @@ typedef struct HleDispSlot {
+     VkImageView view;
+     VkDeviceMemory mem;
+     int state;
+-    bool held;
++    uint8_t held;
+     bool written;               /* its copy submitted (hle_disp_end_write) */
+     uint32_t swap_id;
+     uint64_t value;
+@@ -57,6 +57,7 @@ static bool slot_create(HleDispSlot *s, uint32_t w, uint32_t h)
+ {
+     VkImageCreateInfo ici = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++        .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+         .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .extent = { w, h, 1 }, .mipLevels = 1, .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+@@ -376,7 +377,7 @@ bool hle_disp_acquire(HleDispFrame *f)
+                 shown = g_disp.last_shown;
+                 front_ns = s->front_ns;
+             }
+-            s->held = true;
++            s->held++;
+             *f = (HleDispFrame){ i, g_disp.gen, s->swap_id, g_disp.w, g_disp.h, s->value, s->img, s->view };
+             found = true;
+             break;
+@@ -476,7 +477,9 @@ uint8_t *hle_disp_read_front(uint32_t *w, uint32_t *h)
+ void hle_disp_release(int slot)
+ {
+     hle_mutex_lock(&g_disp.lock);
+-    g_disp.s[slot].held = false;
++    if (g_disp.s[slot].held) {
++        g_disp.s[slot].held--;
++    }
+     hle_cond_broadcast(&g_disp.cond);
+     hle_mutex_unlock(&g_disp.lock);
+ }
+diff --git a/hw/xbox/hle/vk/display.h b/hw/xbox/hle/vk/display.h
+index 1404c98663..ddef3b5621 100644
+--- a/hw/xbox/hle/vk/display.h
++++ b/hw/xbox/hle/vk/display.h
+@@ -15,7 +15,7 @@
+  * next frame (done, waiting for its vblank) and the one being rendered: with
+  * the guest's lead of 2 swaps, three slots made the render thread wait for
+  * a free one nearly every frame. */
+-#define HLE_DISP_SLOTS 4
++#define HLE_DISP_SLOTS 6
+ 
+ /* Once, before the presenter may come (hle_back_start). */
+ void hle_disp_setup(void);
+diff --git a/native/libretro/vulkan.c b/native/libretro/vulkan.c
+index 17e9ebffd1..0c49006454 100644
+--- a/native/libretro/vulkan.c
++++ b/native/libretro/vulkan.c
+@@ -37,6 +37,10 @@ static struct {
+     VkCommandBuffer cb;
+     uint32_t w, h;
+     struct retro_vulkan_image ri;   /* set_image's: valid until video_cb returns */
++    struct retro_vulkan_image direct_ri;
++    int held_slot;
++    uint32_t held_gen;
++    bool held;
+ } g_ex[MAX_SYNC];
+ 
+ #define T (g_hvk.t)
+@@ -123,8 +127,24 @@ static struct {
+     uint32_t gen, swap_id, w, h, cx, cy;
+ } g_handed;
+ 
++static void release_held_all(void)
++{
++    hle_disp_use_begin();
++    const uint32_t gen = hle_disp_gen();
++    for (unsigned i = 0; i < MAX_SYNC; i++) {
++        if (g_ex[i].held) {
++            if (g_ex[i].held_gen == gen) {
++                hle_disp_release(g_ex[i].held_slot);
++            }
++            g_ex[i].held = false;
++        }
++    }
++    hle_disp_use_end();
++}
++
+ static void destroy_images(void)
+ {
++    release_held_all();
+     g_handed.valid = false;
+     for (unsigned i = 0; i < MAX_SYNC; i++) {
+         if (g_ex[i].view) {
+@@ -320,6 +340,12 @@ bool nc_lr_vk_run(retro_video_refresh_t video, bool repeat, bool *shown)
+     g_vk->wait_sync_index(g_vk->handle);
+ 
+     hle_disp_use_begin();
++    if (idx < MAX_SYNC && g_ex[idx].held) {
++        if (g_ex[idx].held_gen == hle_disp_gen()) {
++            hle_disp_release(g_ex[idx].held_slot);
++        }
++        g_ex[idx].held = false;
++    }
+     HleDispFrame f;
+     nc_lr_video_pickup();
+     if (idx >= MAX_SYNC || !hle_disp_acquire(&f)) {
+@@ -339,6 +365,28 @@ bool nc_lr_vk_run(retro_video_refresh_t video, bool repeat, bool *shown)
+         return true;
+     }
+     const uint32_t ow = f.w - 2 * cx, oh = f.h - 2 * cy;
++    if (cx == 0 && cy == 0) {
++        /* Uncropped frame: hand the display slot's image directly to RetroArch
++         * without a 640x480 vkCmdCopyImage, and keep the slot held until this
++         * sync index finishes on the GPU (wait_sync_index above). */
++        const VkImageViewCreateInfo vci = {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = f.img,
++            .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
++            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
++        g_ex[idx].direct_ri = (struct retro_vulkan_image){
++            f.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, vci};
++        nc_lr_video_size(f.w, f.h, ow, oh);
++        g_vk->set_command_buffers(g_vk->handle, 0, NULL);
++        g_vk->set_image(g_vk->handle, &g_ex[idx].direct_ri, 0, NULL, VK_QUEUE_FAMILY_IGNORED);
++        video(RETRO_HW_FRAME_BUFFER_VALID, ow, oh, 0);
++        g_handed = (typeof(g_handed)){true, f.gen, f.swap_id, f.w, f.h, cx, cy};
++        g_ex[idx].held = true;
++        g_ex[idx].held_slot = f.slot;
++        g_ex[idx].held_gen = f.gen;
++        *shown = true;
++        hle_disp_use_end();
++        return true;
++    }
+     if (!export_image(idx, ow, oh)) {
+         hle_disp_release(f.slot);
+         hle_disp_use_end();

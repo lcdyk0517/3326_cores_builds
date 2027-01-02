@@ -1,0 +1,41 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Request transparent huge pages for FEX JIT code buffers
+
+Use MADV_HUGEPAGE on SharedCodeBufferManager allocations to reduce
+instruction TLB misses on Cortex-A35.
+
+---
+ .../Interface/Core/SharedCodeBufferManager.cpp     |   13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index 22f83a1..63b11c1 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -18,6 +18,8 @@ namespace FEXCore::CPU {
+ static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 64;
+ // We don't want to move above 128MB atm because that means we will have to encode longer jumps
+ static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
++// haku: the part of the first buffer to put on huge pages from the start.
++static constexpr size_t CLAIMED_CODE_SIZE = 1024 * 1024 * 16;
+ 
+ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+   : AllocatedSize(Size) {
+@@ -36,7 +38,16 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+   }
+ 
+   // Huge-pages reduce the amount of iTLB misses dramatically when it works.
+-  FEXCore::Allocator::VirtualTHPControl(Ptr, Size, FEXCore::Allocator::THPControl::Enable);
++  // haku: claimed here, for as much code as a title translates, while memory is still in large pieces: on 1 GiB there are none left
++  // once the game runs, and every try to put one together stops it. The rest goes without.
++  constexpr uintptr_t HugeSize = 2 * 1024 * 1024;
++  const uintptr_t Begin = (reinterpret_cast<uintptr_t>(Ptr) + HugeSize - 1) & ~(HugeSize - 1);
++  const uintptr_t End = std::min(Begin + CLAIMED_CODE_SIZE, reinterpret_cast<uintptr_t>(Ptr) + Size - HugeSize);
++  FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<void*>(Begin), End - Begin, FEXCore::Allocator::THPControl::Enable);
++  for (uintptr_t Page = Begin; Page < End; Page += HugeSize) {
++    *reinterpret_cast<volatile uint8_t*>(Page) = 0;
++  }
++  FEXCore::Allocator::VirtualTHPControl(Ptr, Size, FEXCore::Allocator::THPControl::Disable);
+ 
+   LookupCache = fextl::make_unique<GuestToHostMap>();
+ 

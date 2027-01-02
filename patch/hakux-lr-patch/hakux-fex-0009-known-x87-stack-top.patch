@@ -1,0 +1,715 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Take the top of the x87 stack as known when translating a block
+
+Registers are at fixed places then instead of computed ones, which took up to a
+tenth of the translated code in Halo. A test in front of the code guards it; a
+block entered with different tops is translated without.
+
+Also test for interrupts in a block that ends with a jump back at the size
+limit of a translation, which had no test.
+
+---
+ FEXCore/Source/Interface/Context/Context.h         |    6 
+ FEXCore/Source/Interface/Core/Core.cpp             |   15 +
+ FEXCore/Source/Interface/Core/Frontend.cpp         |    4 
+ FEXCore/Source/Interface/Core/Frontend.h           |    1 
+ FEXCore/Source/Interface/Core/JIT/BranchOps.cpp    |   10 +
+ FEXCore/Source/Interface/Core/JIT/JIT.cpp          |   19 +
+ FEXCore/Source/Interface/Core/JIT/JITClass.h       |    7 
+ FEXCore/Source/Interface/Core/LookupCache.h        |   15 +
+ FEXCore/Source/Interface/IR/IR.json                |    6 
+ FEXCore/Source/Interface/IR/PassManager.cpp        |    3 
+ FEXCore/Source/Interface/IR/Passes.h               |    6 
+ .../IR/Passes/x87StackOptimizationPass.cpp         |  302 +++++++++++++++++++-
+ FEXCore/include/FEXCore/Core/Context.h             |    7 
+ FEXCore/include/FEXCore/Core/CoreState.h           |    3 
+ 14 files changed, 391 insertions(+), 13 deletions(-)
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 89ab697..f1abcfe 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -529,6 +529,12 @@ public:
+   bool ReturnKeepsFlags(uint64_t RIP) const;
+   void KeepReturnedFlags(FEXCore::Core::InternalThreadState* Thread) override;
+ 
++  // haku: the x87 stack tops guest blocks ran with, or X87_TOP_VARIES. Used on the guest's thread only.
++  static constexpr uint8_t X87_TOP_VARIES = 0xff;
++  fextl::map<uint64_t, uint8_t> X87Tops;
++  uint8_t X87TopNow = 0; // when the translation being made begins
++  void LearnX87Top(FEXCore::Core::InternalThreadState* Thread) override;
++
+   // haku: see Context::EnableSystemOps / SetGuestCycleCounterRatio / SetIDTRegister / SetHookQuery
+   // / EnableX87SinglePrecision.
+   bool SystemOps = false;
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index d537343..7e6a5ed 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -168,6 +168,20 @@ void ContextImpl::KeepReturnedFlags(FEXCore::Core::InternalThreadState* Thread)
+   ReturnedFlagsAdded.clear();
+ }
+ 
++void ContextImpl::LearnX87Top(FEXCore::Core::InternalThreadState* Thread) {
++  const auto& State = Thread->CurrentFrame->State;
++  const uint8_t Top = State.flags[X86State::X87FLAG_TOP_LOC] & 7;
++  if (const auto [It, New] = X87Tops.try_emplace(State.rip, Top); !New) {
++    It->second = X87_TOP_VARIES;
++  }
++
++  const auto Header = reinterpret_cast<const CPU::CPUBackend::JITCodeHeader*>(State.InlineJITBlockHeader);
++  const auto HostBegin = reinterpret_cast<uintptr_t>(Header);
++  const auto Tail = reinterpret_cast<const CPU::CPUBackend::JITCodeTail*>(HostBegin + Header->OffsetToBlockTail);
++  std::scoped_lock Lock(CodeInvalidationMutex);
++  Thread->LookupCache->EraseTranslation(Tail->RIP, Tail->GuestSize, HostBegin, HostBegin + Tail->Size);
++}
++
+ const CPU::CPUBackend::JITCodeHeader* ContextImpl::FindBlockHeader(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
+   if (SystemOps) {
+     return Thread->CPUBackend->FindBlockHeader(HostPC);
+@@ -875,6 +889,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+   }
+ 
+   // Run the passmanager over the IR from the dispatcher
++  X87TopNow = Thread->CurrentFrame->State.flags[X86State::X87FLAG_TOP_LOC] & 7;
+   Thread->PassManager->Run(IREmitter);
+ 
+   // Debug
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 2221a1a..00eaf01 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1945,6 +1945,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+       // Check if we need to end the entire multiblock
+       FinalInstruction = DecodedSize >= MaxInst || DecodedSize >= DefaultDecodedBufferSize || TotalInstructions >= MaxInst;
+       if (FinalInstruction) {
++        EndsWithBranch = !InstCanContinue();
+         break;
+       }
+ 
+@@ -2003,7 +2004,7 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+ 
+   for (auto& Block : BlockInfo.Blocks) {
+     Block.IsEntryPoint = BlockInfo.EntryPoints.contains(Block.Entry);
+-    Block.IsLoopTarget = !CTX->Config.Multiblock || LoopTargets.contains(Block.Entry);
++    Block.IsLoopTarget = !CTX->Config.Multiblock || EndsWithBranch || LoopTargets.contains(Block.Entry);
+   }
+ 
+   // now that multiblock has settled down, remove any branch masks we put down that didn't end the block
+@@ -2018,6 +2019,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
+   BlockInfo.Blocks.clear();
+   VisitedBlocks.clear();
+   LoopTargets.clear();
++  EndsWithBranch = false;
+   // Reset internal state management
+   Paused = false;
+   BlockResume = -1;
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index cc6a075..cb1a19e 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -212,6 +212,7 @@ private:
+   fextl::set<uint64_t> BlocksToDecode;
+   fextl::set<uint64_t> VisitedBlocks;
+   fextl::set<uint64_t> LoopTargets; // haku: targets of backward branches in this unit
++  bool EndsWithBranch {};           // haku: at the size limit; where to is not in LoopTargets
+   fextl::set<uint64_t>* ExternalBranches {nullptr};
+ 
+   const fextl::robin_map<uint32_t, GuestRelocationType>* Relocations {nullptr};
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index 82a697a..4a7beb6 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -290,6 +290,16 @@ DEF_OP(CondJump) {
+   PendingTargetLabel = JumpTarget(Op->FalseBlock);
+ }
+ 
++DEF_OP(GuardX87Top) {
++  const auto Op = IROp->C<IR::IROp_GuardX87Top>();
++  ldrb(TMP1, STATE, offsetof(FEXCore::Core::CPUState, flags) + X86State::X87FLAG_TOP_LOC);
++  if (Op->Top) {
++    sub(ARMEmitter::Size::i32Bit, TMP1, TMP1, Op->Top);
++  }
++  X87TopExits.push_back({.GuestEntryOffset = Op->GuestEntryOffset, .Label = {}});
++  cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, &X87TopExits.back().Label);
++}
++
+ DEF_OP(Syscall) {
+   SpillStaticRegs(TMP1);
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 9c250b2..c2846f2 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -888,6 +888,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   CallReturnTargets.clear();
+   PendingJumpThunks.clear();
+   ReturnLookups = {};
++  X87TopExits.clear();
+   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+ 
+@@ -1028,6 +1029,24 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+     }
+   }
+ 
++  if (!X87TopExits.empty()) {
++    ARMEmitter::ForwardLabel Leave;
++    for (auto& Exit : X87TopExits) {
++      BindOrRestart(&Exit.Label);
++      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, Entry + Exit.GuestEntryOffset);
++      if (&Exit != &X87TopExits.back()) {
++        b_OrRestart(&Leave);
++      }
++    }
++    BindOrRestart(&Leave);
++    str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, rip));
++    adr_OrRestart(TMP1, &JITCodeHeaderLabel);
++    str(TMP1, STATE, offsetof(FEXCore::Core::CPUState, InlineJITBlockHeader));
++    LoadConstant(ARMEmitter::Size::i64Bit, TMP1, static_cast<uint64_t>(FEXCore::Core::SystemOpKind::X87Top));
++    str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, SystemOpInfo));
++    Op_Syscall(nullptr, {});
++  }
++
+   ARMEmitter::ForwardLabel l_ExitLink;
+   for (auto& PendingJumpThunk : PendingJumpThunks) {
+     // Align as 64-bit atomics are used on the HostCode field.
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index fff1bea..8b5a53c 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -119,6 +119,13 @@ private:
+     ARMEmitter::ForwardLabel Label;
+   };
+   std::array<ReturnLookup, 32> ReturnLookups;
++
++  // haku: where blocks that expected another x87 top go (GuardX87Top)
++  struct X87TopExit {
++    uint32_t GuestEntryOffset;
++    ARMEmitter::ForwardLabel Label;
++  };
++  fextl::vector<X87TopExit> X87TopExits;
+   void EmitTargetLookup(ARMEmitter::Register RipReg);
+ 
+   Utils::PoolBufferWithTimedRetirement<uint8_t*, 5000, 500> TempCodeBufferAllocator;
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 391d485..fa98a79 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -338,6 +338,21 @@ public:
+     }
+   }
+ 
++  // haku: forgets one translation, of the guest code at Start, by the host code it has
++  void EraseTranslation(uint64_t Start, uint64_t Length, uintptr_t HostBegin, uintptr_t HostEnd) {
++    auto lk = Shared->AcquireWriteLock();
++    const auto Last = Shared->CodePages.upper_bound((Start + Length - 1) >> 12);
++    for (auto Page = Shared->CodePages.lower_bound(Start >> 12); Page != Last; ++Page) {
++      for (const auto Address : Page->second) {
++        const auto Block = Shared->BlockList.find(Address);
++        if (Block != Shared->BlockList.end() && Block->second.HostCode >= HostBegin && Block->second.HostCode < HostEnd) {
++          InvalidateCache(Address, lk);
++          Shared->Erase(Address, lk);
++        }
++      }
++    }
++  }
++
+   // Invalidates all L1/L2 entries for all guest block that intersect the given range
+   bool InvalidateCacheRange(uint64_t Start, uint64_t Length) {
+     auto lk = Shared->AcquireWriteLock();
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index 17f94f5..dc511c4 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -343,6 +343,12 @@
+       "CallbackReturn": {
+         "HasSideEffects": true
+       },
++      "GuardX87Top u8:$Top, u32:$GuestEntryOffset": {
++        "HasSideEffects": true,
++        "Desc": ["haku: starts a guest block that takes the x87's TOP to be this. When it isn't, leaves as",
++                 "SystemOpKind::X87Top with RIP there"
++                ]
++      },
+       "Syscall": {
+         "HasSideEffects": true,
+         "Desc": ["Dispatches a guest syscall through to the SyscallHandler class"
+diff --git a/FEXCore/Source/Interface/IR/PassManager.cpp b/FEXCore/Source/Interface/IR/PassManager.cpp
+index f0de027..ba60d07 100644
+--- a/FEXCore/Source/Interface/IR/PassManager.cpp
++++ b/FEXCore/Source/Interface/IR/PassManager.cpp
+@@ -73,8 +73,7 @@ void PassManager::AddDefaultPasses(Context::ContextImpl* ctx) {
+   // We only specifically disable optimization passes if desired, as IR output should
+   // still be well-formed regardless of the modifications made to it.
+   if (!DisablePasses()) {
+-    InsertPass(CreateX87StackOptimizationPass(ctx->HostFeatures, ctx->Config.Is64BitMode ? IR::OpSize::i64Bit : IR::OpSize::i32Bit,
+-                                              &ctx->X87SinglePrecision));
++    InsertPass(CreateX87StackOptimizationPass(ctx->HostFeatures, ctx->Config.Is64BitMode ? IR::OpSize::i64Bit : IR::OpSize::i32Bit, ctx));
+     InsertPass(CreateDeadFlagCalculationEliminination());
+     InsertPass(CreateInstructionScheduling());
+   }
+diff --git a/FEXCore/Source/Interface/IR/Passes.h b/FEXCore/Source/Interface/IR/Passes.h
+index 84f89a8..00f1194 100644
+--- a/FEXCore/Source/Interface/IR/Passes.h
++++ b/FEXCore/Source/Interface/IR/Passes.h
+@@ -10,6 +10,10 @@ class CPUIDEmu;
+ struct HostFeatures;
+ } // namespace FEXCore
+ 
++namespace FEXCore::Context {
++class ContextImpl;
++}
++
+ namespace FEXCore::IR {
+ class Pass;
+ 
+@@ -17,7 +21,7 @@ fextl::unique_ptr<Pass> CreateDeadFlagCalculationEliminination();
+ fextl::unique_ptr<Pass> CreateInstructionScheduling();
+ fextl::unique_ptr<Pass> CreateRegisterAllocationPass(const CPUIDEmu* CPUID);
+ // haku: SinglePrecision, Context::EnableX87SinglePrecision's flag.
+-fextl::unique_ptr<Pass> CreateX87StackOptimizationPass(const HostFeatures&, OpSize GPROpSize, const std::atomic<bool>* SinglePrecision);
++fextl::unique_ptr<Pass> CreateX87StackOptimizationPass(const HostFeatures&, OpSize GPROpSize, Context::ContextImpl* CTX);
+ 
+ namespace Validation {
+   fextl::unique_ptr<Pass> CreateIRValidation();
+diff --git a/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp b/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
+index 846078e..dfb5ca5 100644
+--- a/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
++++ b/FEXCore/Source/Interface/IR/Passes/x87StackOptimizationPass.cpp
+@@ -9,6 +9,7 @@
+ #include "FEXCore/Utils/Profiler.h"
+ #include "FEXCore/Core/HostFeatures.h"
+ #include "Interface/Core/Addressing.h"
++#include "Interface/Context/Context.h"
+ 
+ #include <array>
+ #include <cstddef>
+@@ -159,10 +160,10 @@ private:
+ 
+ class X87StackOptimization final : public Pass {
+ public:
+-  X87StackOptimization(const FEXCore::HostFeatures& Features, OpSize GPROpSize, const std::atomic<bool>* SinglePrecision)
++  X87StackOptimization(const FEXCore::HostFeatures& Features, OpSize GPROpSize, Context::ContextImpl* CTX)
+     : Features(Features)
+     , GPROpSize(GPROpSize)
+-    , SinglePrecision(SinglePrecision) {
++    , CTX(CTX) {
+     FEX_CONFIG_OPT(ReducedPrecision, X87REDUCEDPRECISION);
+     FEX_CONFIG_OPT(ReducedPrecisionControl, X87REDUCEDPRECISIONCONTROL);
+     ReducedPrecisionMode = ReducedPrecision;
+@@ -183,7 +184,7 @@ private:
+   // seen the guest select single precision (Context::EnableX87SinglePrecision)
+   // carry it: a guest that never does runs the plain reduced x87.
+   bool PrecisionControl = false;
+-  const std::atomic<bool>* SinglePrecision;
++  Context::ContextImpl* CTX;
+   bool RoundSingle = false; // this translation's: PrecisionControl and the flag
+   // All ones while FCW.PC selects single precision, else zero; built at the
+   // block's first rounded operation, built again after a store to FCW.
+@@ -478,6 +479,49 @@ private:
+ 
+   // Keeping IREmitter not to pass arguments around
+   IREmitter* IREmit = nullptr;
++
++  // haku: the x87's top is a number known now, not one to load and compute with, in the blocks it can be
++  // followed to from the entries of the translation. For the entry the code is about to run at it is the
++  // current one, and for the return of a call the one the call was made with, or one below if the code
++  // there uses a register it hasn't filled: a returned float. Where that is a guess, GuardX87Top tests it
++  // before the first block that needs it (Context::LearnX87Top).
++  enum class TopState : uint8_t { NONE, KNOWN, UNKNOWN };
++  struct TopBlock {
++    Ref Node {};
++    uint32_t Successors[2] {NO_BLOCK, NO_BLOCK};
++    uint32_t ReturnBlock = NO_BLOCK;
++    int8_t Pushed = 0;     // registers pushed, less those popped (since TopSet)
++    int8_t Needs = 0;      // registers the block uses that were filled before it
++    bool HasX87 = false;
++    bool WantsTop = false; // it has x87 code, or it's this guest block's only later
++    bool Guest = false;    // starts a guest instruction: a place for GuardX87Top
++    bool Learned = false;  // Top is what X87Tops says
++    bool Forced = false;   // so is State, and nothing got here yet
++    TopState TopSet = TopState::NONE; // the block sets the top, to SetTop
++    uint8_t SetTop = 0;
++    TopState State = TopState::NONE; // where the block begins
++    bool Tested = false;
++    uint8_t Top = 0;
++  };
++  static constexpr uint32_t NO_BLOCK = ~0U;
++  fextl::vector<TopBlock> TopBlocks;
++  fextl::vector<uint32_t> TopWork;
++  std::optional<uint8_t> ContextTop {}; // what the context's top is, as far as code was generated
++  void FindTops(const IRListView& IR);
++  void SummarizeTop(const IRListView& IR, TopBlock& Block);
++  bool ReturnsFloat(uint32_t Block, unsigned Depth) const;
++  std::optional<uint8_t> KnownTop(OrderedNodeWrapper Top) const {
++    const auto Header = IREmit->ViewIR().GetOp<IROp_Header>(Top);
++    switch (Header->Op) {
++    case OP_CONSTANT: return Header->C<IROp_Constant>()->Constant & 7;
++    case OP_INLINECONSTANT: return Header->C<IROp_InlineConstant>()->Constant & 7;
++    default: return std::nullopt;
++    }
++  }
++  std::optional<uint8_t> KnownTop(Ref Top) const {
++    return KnownTop(IREmit->WrapNode(Top));
++  }
++  Ref RegisterMask(uint8_t Mask, uint8_t Top);
+ };
+ 
+ inline const X87StackOptimization::StackMemberInfo X87StackOptimization::StackMemberInfo::Invalid {nullptr};
+@@ -527,7 +571,9 @@ inline void X87StackOptimization::MigrateToSlowPathIf(bool ShouldMigrate) {
+ }
+ 
+ inline Ref X87StackOptimization::GetTopWithCache_Slow() {
+-  if (!TopOffsetCache[0]) {
++  if (!TopOffsetCache[0] && ContextTop) {
++    TopOffsetCache[0] = GetConstant(*ContextTop);
++  } else if (!TopOffsetCache[0]) {
+     TopOffsetCache[0] = IREmit->_LoadContextGPR(OpSize::i8Bit, offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::X87FLAG_TOP_LOC);
+   }
+   return TopOffsetCache[0];
+@@ -545,6 +591,9 @@ inline Ref X87StackOptimization::GetOffsetTopWithCache_Slow(uint8_t Offset, bool
+   }
+ 
+   auto* OffsetTop = GetTopWithCache_Slow();
++  if (const auto Top = KnownTop(OffsetTop)) {
++    return TopOffsetCache[Offset] = GetConstant((*Top + Offset) & 7);
++  }
+   if (Offset != 0) {
+     OffsetTop = IREmit->_And(OpSize::i32Bit, IREmit->Add(OpSize::i32Bit, OffsetTop, Offset), GetConstant(7));
+     // GetTopWithCache_Slow already sets the cache so we don't need to set it here for offset == 0
+@@ -633,7 +682,12 @@ inline Ref X87StackOptimization::LoadStackValueAtOffset_Slow(uint8_t Offset, boo
+   if (!TopValueCache[Offset]) {
+     // haku: context-indexed access, not LoadMem on a FormContextAddress pointer: the
+     // x87 register file is host memory, which LoadMem would put behind the guest memory base.
+-    Ref Value = IREmit->_LoadContextIndexed(GetOffsetTopWithCache_Slow(Offset), Size, MMBaseOffset(), 16, RegClass::FPR);
++    Ref Value {};
++    if (const auto Slot = KnownTop(GetOffsetTopWithCache_Slow(Offset))) {
++      Value = IREmit->_LoadContextFPR(Size, MMBaseOffset() + *Slot * 16);
++    } else {
++      Value = IREmit->_LoadContextIndexed(GetOffsetTopWithCache_Slow(Offset), Size, MMBaseOffset(), 16, RegClass::FPR);
++    }
+     if (Examine) {
+       return Value; // as it is, and not cached: a read after it must still fault
+     }
+@@ -946,8 +1000,20 @@ inline void X87StackOptimization::UpdateTopForPush_Slow() {
+   FlushTopPending = true;
+ }
+ 
++// haku: the bits of the registers an offset mask names, when it is or-ed to the tags. Four times the byte (only
++// the lowest is stored), as neighbours around the stack are an instruction's immediate that way.
++Ref X87StackOptimization::RegisterMask(uint8_t Mask, uint8_t Top) {
++  const uint32_t Registers = std::rotl(Mask, Top);
++  const uint32_t Repeated = Registers * 0x01010101U;
++  return IREmit->_Constant(ARMEmitter::Emitter::IsImmLogical(Repeated, 32) ? Repeated : Registers);
++}
++
+ void X87StackOptimization::FlushCachedRegs() {
++  if (FlushTopPending && ContextTop && KnownTop(TopOffsetCache[0]) == ContextTop) {
++    FlushTopPending = false;
++  }
+   if (FlushTopPending) {
++    ContextTop = KnownTop(TopOffsetCache[0]);
+     IREmit->_StoreContextGPR(OpSize::i8Bit, TopOffsetCache[0], offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::X87FLAG_TOP_LOC);
+     FlushTopPending = false;
+   }
+@@ -956,7 +1022,11 @@ void X87StackOptimization::FlushCachedRegs() {
+   for (size_t i = 0; i < FlushValuesPending.size(); i++) {
+     if (FlushValuesPending[i]) {
+       // haku: see LoadStackValueAtOffset_Slow.
+-      IREmit->_StoreContextIndexed(TopValueCache[i], GetOffsetTopWithCache_Slow(i), Size, MMBaseOffset(), 16, RegClass::FPR);
++      if (const auto Slot = KnownTop(GetOffsetTopWithCache_Slow(i))) {
++        IREmit->_StoreContextFPR(Size, TopValueCache[i], MMBaseOffset() + *Slot * 16);
++      } else {
++        IREmit->_StoreContextIndexed(TopValueCache[i], GetOffsetTopWithCache_Slow(i), Size, MMBaseOffset(), 16, RegClass::FPR);
++      }
+       // store
+       FlushValuesPending[i] = false;
+     }
+@@ -980,6 +1050,15 @@ void X87StackOptimization::FlushCachedRegs() {
+         if (ValidMask == 0xff || InvalidMask == 0xff) {
+           // If InvalidMask == 0xff then ValidMask = 0
+           return GetConstant(ValidMask);
++        } else if (const auto Top = KnownTop(GetTopWithCache_Slow())) {
++          Ref NewFTW = GetFTW();
++          if (ValidMask) {
++            NewFTW = IREmit->_Or(OpSize::i32Bit, NewFTW, RegisterMask(ValidMask, *Top));
++          }
++          if (InvalidMask) {
++            NewFTW = IREmit->_And(OpSize::i32Bit, NewFTW, RegisterMask(~InvalidMask, *Top));
++          }
++          return NewFTW;
+         } else {
+           Ref NewFTW = GetFTW();
+           Ref RotAmount {};
+@@ -1068,6 +1147,194 @@ Ref X87StackOptimization::SynchronizeStackValues() {
+   return TopValue;
+ }
+ 
++// haku: what a block does with the x87's top, from its x87 operations before they are lowered.
++void X87StackOptimization::SummarizeTop(const IRListView& IR, TopBlock& Block) {
++  const auto Uses = [&](uint8_t Offset) {
++    if (Block.TopSet == TopState::NONE) {
++      Block.Needs = std::max<int8_t>(Block.Needs, Offset + 1 - Block.Pushed);
++    }
++  };
++  for (auto [CodeNode, IROp] : IR.GetCode(Block.Node)) {
++    if (IROp->Op == OP_STORECONTEXT &&
++        IROp->C<IROp_StoreContext>()->Offset == offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::X87FLAG_TOP_LOC) {
++      const auto Value = KnownTop(IROp->C<IROp_StoreContext>()->Value);
++      Block.TopSet = Value ? TopState::KNOWN : TopState::UNKNOWN;
++      Block.SetTop = Value.value_or(0);
++      Block.Pushed = 0;
++      continue;
++    }
++    if (!LoweredX87(IROp->Op)) {
++      continue;
++    }
++    Block.HasX87 = true;
++    switch (IROp->Op) {
++    case OP_F80ADDSTACK: Uses(std::max(IROp->C<IROp_F80AddStack>()->SrcStack1, IROp->C<IROp_F80AddStack>()->SrcStack2)); break;
++    case OP_F80SUBSTACK: Uses(std::max(IROp->C<IROp_F80SubStack>()->SrcStack1, IROp->C<IROp_F80SubStack>()->SrcStack2)); break;
++    case OP_F80MULSTACK: Uses(std::max(IROp->C<IROp_F80MulStack>()->SrcStack1, IROp->C<IROp_F80MulStack>()->SrcStack2)); break;
++    case OP_F80DIVSTACK: Uses(std::max(IROp->C<IROp_F80DivStack>()->SrcStack1, IROp->C<IROp_F80DivStack>()->SrcStack2)); break;
++    case OP_F80CMPSTACK: Uses(IROp->C<IROp_F80CmpStack>()->SrcStack); break;
++    case OP_F80STACKXCHANGE: Uses(IROp->C<IROp_F80StackXchange>()->SrcStack); break;
++    case OP_F80VBSLSTACK: Uses(std::max(IROp->C<IROp_F80VBSLStack>()->SrcStack1, IROp->C<IROp_F80VBSLStack>()->SrcStack2)); break;
++    case OP_READSTACKVALUE: Uses(IROp->C<IROp_ReadStackValue>()->StackLocation); break;
++    case OP_F80FPREMSTACK:
++    case OP_F80FPREM1STACK:
++    case OP_F80SCALESTACK: Uses(1); break;
++    case OP_F80FYL2XSTACK:
++    case OP_F80FYL2XP1STACK:
++    case OP_F80ATANSTACK:
++      Uses(1);
++      --Block.Pushed;
++      break;
++    case OP_F80PTANSTACK:
++    case OP_F80SINCOSSTACK:
++      Uses(0);
++      ++Block.Pushed;
++      break;
++    case OP_PUSHSTACK: ++Block.Pushed; break;
++    case OP_COPYPUSHSTACK:
++      Uses(IROp->C<IROp_CopyPushStack>()->StackLocation);
++      ++Block.Pushed;
++      break;
++    case OP_POPSTACKDESTROY:
++      Uses(0);
++      --Block.Pushed;
++      break;
++    case OP_INCSTACKTOP: --Block.Pushed; break;
++    case OP_DECSTACKTOP: ++Block.Pushed; break;
++    case OP_INITSTACK:
++    case OP_INVALIDATESTACK:
++    case OP_STACKVALIDTAG:
++    case OP_SYNCSTACKTOSLOW:
++    case OP_STACKTOPVALUE:
++    case OP_STACKFORCESLOW: break;
++    default: Uses(0); break;
++    }
++  }
++
++  auto Last = IR.at(IR.GetOp<IROp_CodeBlock>(Block.Node)->Last);
++  --Last;
++  const auto [ExitNode, Exit] = Last();
++  const auto ID = [&](OrderedNodeWrapper Arg) { return IR.GetOp<IROp_CodeBlock>(Arg)->ID; };
++  if (Exit->Op == OP_CONDJUMP) {
++    Block.Successors[0] = ID(Exit->C<IROp_CondJump>()->TrueBlock);
++    Block.Successors[1] = ID(Exit->C<IROp_CondJump>()->FalseBlock);
++  } else if (Exit->Op == OP_JUMP) {
++    Block.Successors[0] = ID(Exit->C<IROp_Jump>()->TargetBlock);
++  } else if (Exit->Op == OP_EXITFUNCTION && !Exit->C<IROp_ExitFunction>()->CallReturnBlock.IsInvalid()) {
++    Block.ReturnBlock = ID(Exit->C<IROp_ExitFunction>()->CallReturnBlock);
++  }
++}
++
++// haku: whether the first x87 code from a call's return on uses a register it hasn't filled
++bool X87StackOptimization::ReturnsFloat(uint32_t ID, unsigned Depth) const {
++  const auto& Block = TopBlocks[ID];
++  if (Block.HasX87 || Block.TopSet != TopState::NONE || Depth == 0) {
++    return Block.Needs > 0;
++  }
++  return std::ranges::any_of(Block.Successors, [&](uint32_t Next) { return Next != NO_BLOCK && ReturnsFloat(Next, Depth - 1); });
++}
++
++void X87StackOptimization::FindTops(const IRListView& IR) {
++  TopBlocks.clear();
++  if (!CTX->SystemOps || !ReducedPrecisionMode) {
++    return;
++  }
++  const auto Entry = IR.GetHeader()->OriginalRIP;
++  auto& Tops = CTX->X87Tops;
++  TopBlocks.resize(IR.GetHeader()->BlockCount);
++  TopWork.clear();
++  uint32_t First = NO_BLOCK;
++  for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
++    const auto Op = BlockHeader->C<IROp_CodeBlock>();
++    auto& Block = TopBlocks[Op->ID];
++    Block.Node = BlockNode;
++    Block.Guest = Op->EntryPoint || Op->GuestEntryOffset;
++    SummarizeTop(IR, Block);
++    Block.WantsTop = Block.HasX87;
++    if (Op->EntryPoint && Op->GuestEntryOffset == 0) {
++      First = Op->ID;
++    }
++    if (Block.Guest) {
++      if (const auto It = Tops.find(Entry + Op->GuestEntryOffset); It != Tops.end()) {
++        Block.Learned = Block.Forced = true;
++        Block.State = It->second == Context::ContextImpl::X87_TOP_VARIES ? TopState::UNKNOWN : TopState::KNOWN;
++        Block.Top = It->second & 7;
++      }
++    }
++  }
++  if (First == NO_BLOCK) {
++    TopBlocks.clear();
++    return;
++  }
++
++  // x87 code in blocks no guard can be in: before them
++  for (bool Changed = true; Changed;) {
++    Changed = false;
++    for (auto& Block : TopBlocks) {
++      if (Block.Node && !Block.WantsTop && std::ranges::any_of(Block.Successors, [&](uint32_t Next) {
++            return Next != NO_BLOCK && !TopBlocks[Next].Guest && TopBlocks[Next].WantsTop;
++          })) {
++        Block.WantsTop = Changed = true;
++      }
++    }
++  }
++
++  const auto Reach = [&](uint32_t ID, TopState State, uint8_t Top, bool Tested) {
++    auto& Block = TopBlocks[ID];
++    Tested &= !IR.GetOp<IROp_CodeBlock>(Block.Node)->EntryPoint;
++    const auto Old = std::tuple {Block.State, Block.Tested};
++    if (Block.State == TopState::NONE) {
++      Block.State = State;
++      Block.Top = Top;
++      Block.Tested = Tested;
++    } else if (Block.Forced) {
++      // The first to get here: nothing is tested yet
++      Block.Tested = false;
++      Block.Forced = false;
++      TopWork.push_back(ID);
++      return;
++    } else if (Block.State == TopState::KNOWN) {
++      Block.Tested &= Tested && Block.Top == Top;
++      if (State != TopState::KNOWN || (Block.Top != Top && !Block.Learned)) {
++        Block.State = TopState::UNKNOWN;
++      }
++    }
++    if (Old != std::tuple {Block.State, Block.Tested}) {
++      TopWork.push_back(ID);
++    }
++  };
++
++  auto& Start = TopBlocks[First];
++  if (Start.WantsTop && !Start.Forced) {
++    Tops.emplace(Entry, CTX->X87TopNow);
++  } else if (Start.Forced && Start.State == TopState::KNOWN && Start.Top != CTX->X87TopNow) {
++    Tops[Entry] = Context::ContextImpl::X87_TOP_VARIES;
++    Start.State = TopState::UNKNOWN;
++  }
++  Reach(First, TopState::KNOWN, CTX->X87TopNow, false);
++  while (!TopWork.empty()) {
++    const auto& Block = TopBlocks[TopWork.back()];
++    TopWork.pop_back();
++    auto State = Block.State;
++    auto Top = Block.Top;
++    bool Tested = Block.Tested || (Block.Guest && Block.WantsTop);
++    if (Block.TopSet != TopState::NONE) {
++      State = Block.TopSet;
++      Top = Block.SetTop;
++      Tested = true;
++    }
++    Top = (Top - Block.Pushed) & 7;
++    for (const auto Next : Block.Successors) {
++      if (Next != NO_BLOCK) {
++        Reach(Next, State, Top, Tested);
++      }
++    }
++    if (Block.ReturnBlock != NO_BLOCK) {
++      Reach(Block.ReturnBlock, State, State == TopState::KNOWN && ReturnsFloat(Block.ReturnBlock, 6) ? (Top - 1) & 7 : Top, false);
++    }
++  }
++}
++
+ void X87StackOptimization::Run(IREmitter* Emit) {
+   FEXCORE_PROFILE_SCOPED("PassManager::x87StackOpt");
+ 
+@@ -1082,7 +1349,9 @@ void X87StackOptimization::Run(IREmitter* Emit) {
+ 
+   // Initialize IREmit member
+   IREmit = Emit;
+-  RoundSingle = PrecisionControl && SinglePrecision && SinglePrecision->load(std::memory_order_relaxed);
++  RoundSingle = PrecisionControl && CTX->X87SinglePrecision.load(std::memory_order_relaxed);
++
++  FindTops(CurrentIR);
+ 
+   // Run optimization proper
+   for (auto [BlockNode, BlockHeader] : CurrentIR.GetBlocks()) {
+@@ -1092,7 +1361,22 @@ void X87StackOptimization::Run(IREmitter* Emit) {
+     Reset();
+ 
+     IREmit->SetCurrentCodeBlock(BlockNode);
++    ContextTop.reset();
++    if (!TopBlocks.empty()) {
++      const auto& Block = TopBlocks[BlockIROp->ID];
++      if (Block.State == TopState::KNOWN && Block.WantsTop && !Block.Tested && Block.Guest) {
++        IREmit->SetWriteCursor(CurrentIR.GetNode(BlockIROp->Begin));
++        IREmit->_GuardX87Top(Block.Top, BlockIROp->GuestEntryOffset);
++      }
++      if (Block.State == TopState::KNOWN && (Block.Tested || (Block.WantsTop && Block.Guest))) {
++        ContextTop = Block.Top;
++      }
++    }
+     for (auto [CodeNode, IROp] : CurrentIR.GetCode(BlockNode)) {
++      if (IROp->Op == OP_STORECONTEXT &&
++          IROp->C<IROp_StoreContext>()->Offset == offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::X87FLAG_TOP_LOC) {
++        ContextTop = KnownTop(IROp->C<IROp_StoreContext>()->Value);
++      }
+       if (IROp->Op == OP_STORECONTEXT && IROp->C<IROp_StoreContext>()->Offset == offsetof(FEXCore::Core::CPUState, FCW)) {
+         PCMaskCache = {}; // FLDCW, FRSTOR, FNINIT...: the precision or rounding may change
+         RCCache = {};
+@@ -1624,7 +1908,7 @@ void X87StackOptimization::Run(IREmitter* Emit) {
+   }
+ }
+ 
+-fextl::unique_ptr<Pass> CreateX87StackOptimizationPass(const HostFeatures& Features, OpSize GPROpSize, const std::atomic<bool>* SinglePrecision) {
+-  return fextl::make_unique<X87StackOptimization>(Features, GPROpSize, SinglePrecision);
++fextl::unique_ptr<Pass> CreateX87StackOptimizationPass(const HostFeatures& Features, OpSize GPROpSize, Context::ContextImpl* CTX) {
++  return fextl::make_unique<X87StackOptimization>(Features, GPROpSize, CTX);
+ }
+ } // namespace FEXCore::IR
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index fe7663a..db81a5a 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -250,6 +250,13 @@ public:
+    */
+   FEX_DEFAULT_VISIBILITY virtual void KeepReturnedFlags(FEXCore::Core::InternalThreadState* Thread) = 0;
+ 
++  /**
++   * @brief haku: for SystemOpKind::X87Top, on the guest's thread. In system mode code is translated for the
++   * x87 stack top it is expected to run with, and tests for it. This drops the translation that left; the
++   * next one expects the top there is now, or none where there has been more than one.
++   */
++  FEX_DEFAULT_VISIBILITY virtual void LearnX87Top(FEXCore::Core::InternalThreadState* Thread) = 0;
++
+   /**
+    * @brief haku: hooked guest addresses (system mode). Fn is asked at translation time
+    * for every guest instruction address; before one it answers true for, the JIT leaves
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index a9eac0a..c1904f7 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -480,6 +480,9 @@ enum class SystemOpKind : uint8_t {
+   // Not an instruction: the code at State.rip, not run yet, looks at the flags a function returned, which
+   // that one's translation drops: call Context::KeepReturnedFlags. The size is 0.
+   ReturnedFlags,
++  // Not an instruction: the code at State.rip, not run yet, was translated for another x87 stack top:
++  // call Context::LearnX87Top. The size is 0.
++  X87Top,
+ };
+ 
+ // Each guest JIT frame has one of these

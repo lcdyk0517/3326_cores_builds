@@ -1,0 +1,335 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Fill a 4:3 screen without cutting every game's edges
+
+RetroArch doesn't tell the core the screen's size, and Screen Format's Auto
+took an unknown one as wide: Burnout 3 drew for 16:9 on a handheld's 4:3
+screen. The kernel's list of the screen's modes tells it now.
+
+Crop Overscan has a new default, Auto: it removes the 16 black lines at the
+top and the bottom in the 10x11 pixel modes, which Burnout 3 uses, and shows
+the whole frame of any other game. On took 3.75% from each edge of every game,
+scaled the rest up and copied each picture once more.
+
+---
+ native/dev/dev.h               |  6 ++++
+ native/dev/nv2a.c              | 27 +++++++++++++++
+ native/kernel/ex.c             |  1 +
+ native/libretro/libretro_int.h |  3 +-
+ native/libretro/options.c      | 76 ++++++++++++++++++++++++++++++++++++------
+ native/libretro/video.c        | 22 ++++++++----
+ tests/native/libretro/check.py |  6 ++--
+ 7 files changed, 121 insertions(+), 20 deletions(-)
+
+diff --git a/native/dev/dev.h b/native/dev/dev.h
+index 79c4656213..b7c6edaf98 100644
+--- a/native/dev/dev.h
++++ b/native/dev/dev.h
+@@ -25,6 +25,12 @@ void nc_dev_nv2a_refresh(unsigned hz);
+  * push-buffer decoder's display size; fb, the frame buffer it shows (a title
+  * drawing it with the CPU). */
+ void nc_dev_nv2a_display_mode(uint32_t pitch, uint32_t xfmt, unsigned hz, uint32_t fb);
++/* The AV mode the title set (AvSetDisplayMode, kept in a state); 0: none yet.
++ * _tall_pixels: one of the 10x11 pixel modes (D3DPRESENTFLAG_10X11PIXELASPECTRATIO,
++ * the mode's registers 0x0F-0x12). */
++void nc_dev_nv2a_av_mode_set(uint32_t mode);
++void nc_dev_nv2a_av_mode_forget(void);      /* the game is unloaded */
++bool nc_dev_nv2a_tall_pixels(void);
+ /* A mod's vblank: n times the video mode's rate (1-4; before the title boots). */
+ void nc_dev_nv2a_vblank_multiply(unsigned n);
+ /* A vsync of the panel the frames are shown on (host monotonic ns, the
+diff --git a/native/dev/nv2a.c b/native/dev/nv2a.c
+index 72aa0008df..13f603ce09 100644
+--- a/native/dev/nv2a.c
++++ b/native/dev/nv2a.c
+@@ -1057,6 +1057,30 @@ void nc_dev_nv2a_display_mode(uint32_t pitch, uint32_t xfmt, unsigned hz, uint32
+     }
+ }
+ 
++/* The AV mode is kept in the last word of PRAMDAC's page, where the NV2A has
++ * no register: a state has the page, so it comes back with the state. */
++#define AV_MODE_WORD 0x680FFC
++static uint32_t g_av_mode_last;     /* this game's, for a state from before the word was kept */
++
++void nc_dev_nv2a_av_mode_forget(void)
++{
++    g_av_mode_last = 0;
++}
++
++void nc_dev_nv2a_av_mode_set(uint32_t mode)
++{
++    g_av_mode_last = mode;
++    if (g_regs) {
++        nc_wr32(g_regs + AV_MODE_WORD, mode);
++    }
++}
++
++bool nc_dev_nv2a_tall_pixels(void)
++{
++    const uint32_t reg = g_regs ? (nc_rd32(g_regs + AV_MODE_WORD) >> 16) & 0xFFu : 0;
++    return reg >= 0x0F && reg <= 0x12;
++}
++
+ void nc_dev_nv2a_vblank_multiply(unsigned n)
+ {
+     g_vblank_mul = n >= 1 && n <= 4 ? n : 1;
+@@ -1257,6 +1281,9 @@ bool nc_nv2a_state_load(NcRd *r, unsigned v)
+     if (!pages_get(r, g_regs, NV2A_SIZE, st.npages)) {
+         return false;
+     }
++    if (!nc_rd32(g_regs + AV_MODE_WORD)) {
++        nc_dev_nv2a_av_mode_set(g_av_mode_last);
++    }
+     user_mirror_all();              /* Older states saved the FIFO values only in CACHE1. */
+     /* (a state from before the flush bit stopped being kept: the guest
+      * reads the register file, and would wait on the bit for good) */
+diff --git a/native/kernel/ex.c b/native/kernel/ex.c
+index c724eefb29..239a05c8e9 100644
+--- a/native/kernel/ex.c
++++ b/native/kernel/ex.c
+@@ -835,6 +835,7 @@ static uint64_t AvSetDisplayMode(NcKernel *k, NcFrame *f, const uint32_t *a)
+         /* AV mode bit 30: the 50 Hz modes (PAL 576-line timings, as
+          * 0x58030314 is); the 480-line, 480p and HD modes are 60 Hz. */
+         nc_dev_nv2a_refresh(a[2] & 0x40000000u ? 50 : 60);
++        nc_dev_nv2a_av_mode_set(a[2]);
+         nc_dev_nv2a_display_mode(a[4], a[3], a[2] & 0x40000000u ? 50 : 60, a[5]);
+     }
+     return 0;
+diff --git a/native/libretro/libretro_int.h b/native/libretro/libretro_int.h
+index bec886bdc1..e267e16914 100644
+--- a/native/libretro/libretro_int.h
++++ b/native/libretro/libretro_int.h
+@@ -78,7 +78,8 @@ void nc_lr_video_size(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh);
+ void nc_lr_video_set_widescreen(bool on);
+ /* The game unloaded: the frame state and its read-back buffer gone. */
+ void nc_lr_video_reset(void);
+-void nc_lr_video_set_crop(bool on);
++typedef enum NcLrCrop { NC_LR_CROP_OFF, NC_LR_CROP_ON, NC_LR_CROP_AUTO } NcLrCrop;
++void nc_lr_video_set_crop(NcLrCrop crop);
+ 
+ /* options.c — the core options: declared to the frontend
+  * (retro_set_environment), applied to the console before it boots
+diff --git a/native/libretro/options.c b/native/libretro/options.c
+index cdcf0137e4..8c780de6fd 100644
+--- a/native/libretro/options.c
++++ b/native/libretro/options.c
+@@ -16,6 +16,7 @@
+ #include "native/dev/usb.h"
+ #include "hw/xbox/hle/accuracy.h"
+ 
++#include <dirent.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -87,10 +88,12 @@ static struct retro_core_option_v2_definition g_defs[OPT_COUNT + 1] = {
+         "potato"},
+     [OPT_CROP] = {
+         "hakux_crop_overscan", "Crop Overscan", NULL,
+-        "Removes 3.75% from each edge to hide the TV overscan border. Off shows the full frame.",
++        "Auto removes the black lines above and below the picture in games that leave them, such as "
++        "Burnout 3. On removes 3.75% from each edge of every game to hide the TV overscan border. "
++        "Off shows the full frame.",
+         NULL, NULL,
+-        {{"enabled", "On"}, {"disabled", "Off"}, {NULL, NULL}},
+-        "enabled"},
++        {{"auto", "Auto"}, {"enabled", "On"}, {"disabled", "Off"}, {NULL, NULL}},
++        "auto"},
+     [OPT_FORMAT] = {
+         "hakux_screen_format", "Screen Format", NULL,
+         "Sets the console's screen format. Widescreen uses 16:9; Letterbox fits 16:9 inside 4:3. "
+@@ -402,9 +405,58 @@ static bool widescreen_title(uint32_t title_id)
+     return false;
+ }
+ 
+-/* The display's shape, where the frontend tells: a 16:9 picture on a 4:3
+- * display would only be the smaller for it. Not every frontend does
+- * (RetroArch up to 1.22.2 doesn't): a display not known is taken as wide, as
++static NcLrCrop crop_of(int value)
++{
++    const char *v = g_defs[OPT_CROP].values[value].value;
++    return !strcmp(v, "auto") ? NC_LR_CROP_AUTO : !strcmp(v, "enabled") ? NC_LR_CROP_ON : NC_LR_CROP_OFF;
++}
++
++/* The size of the connected screen by the kernel's list of its modes, the
++ * preferred one first; the widest of several. A panel mounted turned has its
++ * long side as the height. */
++static bool drm_display_size(unsigned *width, unsigned *height)
++{
++    bool found = false;
++#ifdef __linux__
++    DIR *dir = opendir("/sys/class/drm");
++    for (const struct dirent *e; dir && (e = readdir(dir));) {
++        char path[320], line[32] = "";
++        unsigned w = 0, h = 0;
++        if (strncmp(e->d_name, "card", 4) || !strchr(e->d_name, '-')) {
++            continue;
++        }
++        snprintf(path, sizeof(path), "/sys/class/drm/%s/status", e->d_name);
++        FILE *f = fopen(path, "r");
++        const bool connected = f && fgets(line, sizeof(line), f) && !strncmp(line, "connected", 9);
++        if (f) {
++            fclose(f);
++        }
++        snprintf(path, sizeof(path), "/sys/class/drm/%s/modes", e->d_name);
++        f = connected ? fopen(path, "r") : NULL;
++        const bool ok = f && fgets(line, sizeof(line), f) && sscanf(line, "%ux%u", &w, &h) == 2 && w && h;
++        if (f) {
++            fclose(f);
++        }
++        if (!ok) {
++            continue;
++        }
++        const unsigned lw = w > h ? w : h, lh = w > h ? h : w;
++        if (!found || (uint64_t)lw * *height > (uint64_t)*width * lh) {
++            *width = lw;
++            *height = lh;
++        }
++        found = true;
++    }
++    if (dir) {
++        closedir(dir);
++    }
++#endif
++    return found;
++}
++
++/* The display's shape: a 16:9 picture on a 4:3 display would only be the
++ * smaller for it. Not every frontend tells (RetroArch up to 1.22.2 doesn't):
++ * the kernel does then. A display not known to it either is taken as wide, as
+  * nearly every one is, and Normal remains to be set by hand on one that
+  * isn't. */
+ static void display_query(void)
+@@ -414,7 +466,11 @@ static void display_query(void)
+     m.version = 1;
+     m.size = sizeof(m);
+     int wide = -1;
+-    if (nc_lr_env(RETRO_ENVIRONMENT_GET_DISPLAY_METADATA, &m) && m.geo.native_width && m.geo.native_height) {
++    bool known = nc_lr_env(RETRO_ENVIRONMENT_GET_DISPLAY_METADATA, &m) && m.geo.native_width && m.geo.native_height;
++    if (!known) {
++        known = drm_display_size(&m.geo.native_width, &m.geo.native_height);
++    }
++    if (known) {
+         wide = (uint64_t)m.geo.native_width * 10 >= (uint64_t)m.geo.native_height * 16;
+     }
+     if (wide != __atomic_exchange_n(&g_display_wide, wide, __ATOMIC_ACQ_REL)) {
+@@ -472,7 +528,7 @@ void nc_lr_options_apply(void)
+     nc_hle_set_render_scale(scale);
+     const int scale_720p = atoi(g_defs[OPT_SCALE_720P].values[g_applied[OPT_SCALE_720P]].value);
+     nc_hle_set_render_scale_720p(scale_720p);
+-    const bool crop = strcmp(g_defs[OPT_CROP].values[g_applied[OPT_CROP]].value, "disabled") != 0;
++    const NcLrCrop crop = crop_of(g_applied[OPT_CROP]);
+     nc_lr_video_set_crop(crop);
+     const bool rumble = strcmp(g_defs[OPT_RUMBLE].values[g_applied[OPT_RUMBLE]].value, "enabled") == 0;
+     nc_lr_input_set_rumble(rumble);
+@@ -543,7 +599,7 @@ void nc_lr_options_apply(void)
+     nc_log("hakuX-lr", "options: render scale %dx, overscan %s, screen %s, HDTV modes%s%s%s, language %d (%s), video region %s, "
+            "rumble %s, network %s, resampler %s, audio processing %s, frame pacing %s, communicator %s%s%s, "
+            "accuracy %s (combiners %s, signed blending %s, post-blend dithering %s), render scale in 720p %dx",
+-           scale, crop ? "cropped" : "shown", format, p480 ? " 480p" : "",
++           scale, crop == NC_LR_CROP_AUTO ? "auto" : crop == NC_LR_CROP_ON ? "cropped" : "shown", format, p480 ? " 480p" : "",
+            p720 ? " 720p" : "", p480 || p720 ? "" : " off", language,
+            g_defs[OPT_LANGUAGE].values[g_applied[OPT_LANGUAGE]].value, region, rumble ? "on" : "off",
+            strcmp(network, "disabled") ? "on" : "off", resampler,
+@@ -564,7 +620,7 @@ void nc_lr_options_run(void)
+     const int crop = value_of(OPT_CROP);
+     if (crop != g_applied[OPT_CROP]) {
+         g_applied[OPT_CROP] = crop;
+-        nc_lr_video_set_crop(strcmp(g_defs[OPT_CROP].values[crop].value, "disabled") != 0);
++        nc_lr_video_set_crop(crop_of(crop));
+     }
+     const int rumble = value_of(OPT_RUMBLE);
+     if (rumble != g_applied[OPT_RUMBLE]) {
+diff --git a/native/libretro/video.c b/native/libretro/video.c
+index 5682458b56..71f9f42107 100644
+--- a/native/libretro/video.c
++++ b/native/libretro/video.c
+@@ -11,6 +11,9 @@
+  * Crop Overscan removes 3/80 of each edge from standard-definition frames.
+  * This gives whole-pixel crops at 640x480 and 720x480 at every render scale
+  * and hides borders such as Burnout 3's 16 black lines at the top and bottom.
++ * Auto shows the whole frame, but for the 10x11 pixel modes: 480 lines of which
++ * a TV showed 448, the others left black by the titles that use them (Burnout 3).
++ * The 448 take the frame's place, 3 % off their proportions.
+  */
+ #include "native/libretro/libretro_int.h"
+ #include "native/dev/dev.h"
+@@ -36,7 +39,7 @@ static struct {
+     bool widescreen;         /* the console is set to widescreen (atomic: a booting XBE's
+                               * patch can set it on the core's thread, Screen Format's Auto) */
+     bool told_wide;          /* ... as the geometry last told RetroArch had it */
+-    bool full;               /* the overscan shown, not cropped */
++    NcLrCrop crop;
+ } g_v;
+ 
+ /* Match present.c's automatic aspect: SD frames use 4:3 or the console's
+@@ -46,11 +49,15 @@ static float aspect_of(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh)
+ {
+     const float fa = (float)w / (float)h;
+     const float a = fa >= 1.6f ? fa : __atomic_load_n(&g_v.widescreen, __ATOMIC_ACQUIRE) ? 16.0f / 9.0f : 4.0f / 3.0f;
++    if (ow == w) {
++        return a;       /* lines alone cut (Auto): the rest in their place */
++    }
+     return a * ((float)ow / (float)w) * ((float)h / (float)oh);
+ }
+ 
+ void nc_lr_video_reset(void)
+ {
++    nc_dev_nv2a_av_mode_forget();
+     free(g_v.buf);
+     memset(&g_v, 0, sizeof(g_v));   /* the options set widescreen and the crop again at load */
+ }
+@@ -74,16 +81,19 @@ void nc_lr_video_geometry(struct retro_game_geometry *g)
+     g->aspect_ratio = g_v.have ? aspect_of(g_v.fw, g_v.fh, g_v.w, g_v.h) : aspect_of(640, 480, 640, 480);
+ }
+ 
+-void nc_lr_video_set_crop(bool on)
++void nc_lr_video_set_crop(NcLrCrop crop)
+ {
+-    g_v.full = !on;
++    g_v.crop = crop;
+ }
+ 
+ void nc_lr_overscan(uint32_t w, uint32_t h, uint32_t *cx, uint32_t *cy)
+ {
+-    const bool sd = !g_v.full && (float)w / (float)h < 1.6f;
+-    *cx = sd ? w * 3 / 80 : 0;
+-    *cy = sd ? h * 3 / 80 : 0;
++    const bool sd = (float)w / (float)h < 1.6f;
++    *cx = sd && g_v.crop == NC_LR_CROP_ON ? w * 3 / 80 : 0;
++    *cy = !sd                                                          ? 0
++          : g_v.crop == NC_LR_CROP_ON                                  ? h * 3 / 80
++          : g_v.crop == NC_LR_CROP_AUTO && nc_dev_nv2a_tall_pixels() ? h / 30
++                                                                       : 0;
+ }
+ 
+ void nc_lr_video_size(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh)
+diff --git a/tests/native/libretro/check.py b/tests/native/libretro/check.py
+index fcba35b0f2..e719b9afff 100644
+--- a/tests/native/libretro/check.py
++++ b/tests/native/libretro/check.py
+@@ -225,7 +225,7 @@ def main():
+                                        'extensions iso|chd, need_fullpath 1, block_extract 1',
+                                        'av: 59.940060 fps, 48000 Hz', 'serialize size: 0', 'unloaded without a game',
+                                        'option: hakux_render_scale (Render Scale), default 2',
+-                                       'option: hakux_crop_overscan (Crop Overscan), default enabled',
++                                       'option: hakux_crop_overscan (Crop Overscan), default auto',
+                                        'option: hakux_screen_format (Screen Format), default auto',
+                                        'option: hakux_video_480p (480p), default enabled',
+                                        'option: hakux_video_720p (720p), default disabled',
+@@ -307,7 +307,7 @@ def main():
+         disc(root / 'settings.iso', SETTINGS, imports=(24,))
+         env = dict(os.environ, HARNESS_LANGUAGE='4')
+         run([args.harness, args.core, root / 'settings.iso', 600, root / 'saves'], 0,
+-            ('options: render scale 2x, overscan cropped, screen auto, HDTV modes 480p, language 3 (auto), '
++            ('options: render scale 2x, overscan auto, screen auto, HDTV modes 480p, language 3 (auto), '
+              'video region auto',
+              'aspect 1.333',
+              'ex: video flags 00080000, AV pack 0, AV region 00400100, language 3', 'guest executed HLT'), env)
+@@ -315,7 +315,7 @@ def main():
+                                   'hakux_video_720p=enabled;'
+                                   'hakux_video_region=ntsc-j')
+         run([args.harness, args.core, root / 'settings.iso', 600, root / 'saves'], 0,
+-            ('options: render scale 1x, overscan cropped, screen widescreen, HDTV modes 480p 720p, language 4 (french), '
++            ('options: render scale 1x, overscan auto, screen widescreen, HDTV modes 480p 720p, language 4 (french), '
+              'video region ntsc-j, '
+              'rumble off',
+              'aspect 1.778', 'ex: video flags 000b0000, AV pack 0, AV region 00400200, language 4',

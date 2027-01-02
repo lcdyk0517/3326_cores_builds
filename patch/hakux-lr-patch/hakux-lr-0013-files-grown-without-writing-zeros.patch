@@ -1,0 +1,290 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Grow Xbox virtual HDD files without zero-filling on disk
+
+Use ftruncate/sparse allocation in kernel io.c when extending files
+instead of writing zero blocks to the SD card.
+
+---
+ native/kernel/io.c |  161 +++++++++++++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 146 insertions(+), 15 deletions(-)
+
+diff --git a/native/kernel/io.c b/native/kernel/io.c
+index fab8958273..d36db62565 100644
+--- a/native/kernel/io.c
++++ b/native/kernel/io.c
+@@ -71,7 +71,11 @@
+ #define FILE_ATTRIBUTE_DIRECTORY 0x10u
+ #define FILE_ATTRIBUTE_NORMAL    0x80u
+ 
+-#define DISC_TIME 0x01C0739BEB8F8000ull /* 2001-01-01 */
++/* 2001-01-01, an even second: a title stamps what it unpacks from the disc with
++ * the disc's time and compares the two at its next start. Fable compares
++ * milliseconds, and with a time no file system here gives back it unpacked its
++ * 480 MB at every start. */
++#define DISC_TIME 0x01C0739BEAA23D00ull
+ 
+ enum FileKind { F_DISC, F_HOST, F_VOLUME, F_LINK };
+ struct DirEntry;
+@@ -170,6 +174,22 @@ static NcFile g_files[MAX_FILES];
+ static struct FsCache {
+     uint64_t lo, hi;
+ } g_fs_cache[MAX_FILES];
++/* A file SetEndOfFile made larger while its host file is still as short as what
++ * is written of it: its size for the guest, by the handle that grew it (0: not
++ * so). exFAT fills what a file grows by with zeros there and then (Fable's 423
++ * MB of graphics held the guest's CPU for 24 s), and the title writes its own
++ * data over them. What a read, a write past the host's end, a close or a
++ * savestate needs of the rest is filled in then (grow_now). Not in states. */
++#define GROW_LATER_MIN (1u << 20)
++static struct Grown {
++    uint64_t size;
++    dev_t dev;          /* the host file: a path may name another by now (set_aside) */
++    ino_t ino;
++} g_grown[MAX_FILES];
++static unsigned g_ngrown;
++static void grown_drop(unsigned i);
++static void grow_now(const struct stat *file, uint64_t to);
++static void grow_fd(int fd, uint64_t to);
+ typedef struct NcLink {
+     char name[64];
+     char target[256];
+@@ -344,8 +364,12 @@ bool nc_io_host_file(const char *xbox_path, char *out, size_t n)
+     }
+     const int part = device_of(path, &rel);
+     struct stat st;
+-    return part >= 1 && part <= 5 && *rel && host_path(part, rel, out, n) == 1 && stat(out, &st) == 0 &&
+-           S_ISREG(st.st_mode);
++    if (part < 1 || part > 5 || !*rel || host_path(part, rel, out, n) != 1 || stat(out, &st) != 0 ||
++        !S_ISREG(st.st_mode)) {
++        return false;
++    }
++    grow_now(&st, UINT64_MAX);
++    return true;
+ }
+ 
+ void nc_io_set_launch_dir(const char *dir)
+@@ -611,6 +635,12 @@ void nc_io_close(NcKernel *k, uint32_t object)
+     uint32_t i = nc_vm_rd32(k->vm, object + FO_INDEX);
+     if (i < MAX_FILES && g_files[i].used) {
+         NcFile *nf = &g_files[i];
++        if (g_grown[i].size) {
++            if (!nf->del || file_other(nf, nf->host, false)) {
++                grow_fd(nf->fd, UINT64_MAX);
++            }
++            grown_drop(i);
++        }
+         if (nf->fd >= 0 && nf->wrote) {
+             close_later(nf);
+         } else {
+@@ -1056,6 +1086,101 @@ static void regrow(NcFile *nf, uint64_t from, uint64_t to)
+     close(old);
+ }
+ 
++static void grown_drop(unsigned i)
++{
++    g_ngrown -= g_grown[i].size != 0;
++    g_grown[i].size = 0;
++}
++
++static bool grown_is(unsigned i, const struct stat *file)
++{
++    return g_grown[i].size && g_grown[i].ino == file->st_ino && g_grown[i].dev == file->st_dev;
++}
++
++/* The size the guest sees of a host file. */
++static uint64_t guest_size(const struct stat *file)
++{
++    uint64_t size = (uint64_t)file->st_size;
++    for (unsigned i = 0; g_ngrown && i < MAX_FILES; i++) {
++        if (grown_is(i, file) && g_grown[i].size > size) {
++            size = g_grown[i].size;
++        }
++    }
++    return size;
++}
++
++/* The host file gets the bytes below to that it grew by and doesn't have. */
++static void grow_now(const struct stat *file, uint64_t to)
++{
++    for (unsigned i = 0; g_ngrown && i < MAX_FILES; i++) {
++        struct stat st;
++        NcFile *nf = &g_files[i];
++        if (!grown_is(i, file) || fstat(nf->fd, &st) != 0) {
++            continue;
++        }
++        const uint64_t has = (uint64_t)st.st_size, end = to < g_grown[i].size ? to : g_grown[i].size;
++        if (has < end) {
++            if (ftruncate(nf->fd, (off_t)end) != 0) {
++                nc_log("hakuX-lr-native-io", "grow %s to %llu: %s", nf->path, (unsigned long long)end, strerror(errno));
++            } else {
++                regrow(nf, has, end);
++            }
++        }
++        if (end == g_grown[i].size || has >= g_grown[i].size) {
++            grown_drop(i);
++        }
++    }
++}
++
++/* grow_now of an open file, of a path's file */
++static void grow_fd(int fd, uint64_t to)
++{
++    struct stat st;
++    if (g_ngrown && fstat(fd, &st) == 0 && to > (uint64_t)st.st_size) {
++        grow_now(&st, to);
++    }
++}
++
++static void grow_path(const char *host)
++{
++    struct stat st;
++    if (g_ngrown && stat(host, &st) == 0) {
++        grow_now(&st, UINT64_MAX);
++    }
++}
++
++/* SetEndOfFile. */
++static bool set_size(NcFile *nf, uint64_t v)
++{
++    struct stat st;
++    if (fstat(nf->fd, &st) != 0) {
++        return false;
++    }
++    for (unsigned i = 0; g_ngrown && i < MAX_FILES; i++) {
++        if (grown_is(i, &st)) {
++            if (&g_files[i] != nf) {
++                grow_now(&st, v);       /* what that handle grew it by, or its old bytes */
++                fstat(nf->fd, &st);
++            }
++            grown_drop(i);
++        }
++    }
++    const uint64_t has = (uint64_t)st.st_size;
++    struct statvfs fs;
++    if (v >= has + GROW_LATER_MIN && fstatvfs(nf->fd, &fs) == 0 && (uint64_t)fs.f_bavail * fs.f_frsize > v - has) {
++        g_grown[nf - g_files] = (struct Grown){v, st.st_dev, st.st_ino};
++        g_ngrown++;
++        return true;
++    }
++    if (ftruncate(nf->fd, (off_t)v) != 0) {
++        return false;
++    }
++    if (v > has) {
++        regrow(nf, has, v);
++    }
++    return true;
++}
++
+ /* name relative to a RootDirectory (ObjectAttributes, a rename's): \?? for
+  * XAPI's DOS paths ("D:\x"), else an open directory's path. False when the
+  * handle isn't a file's. */
+@@ -1218,7 +1343,8 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
+             } else if (disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF ||
+                        disposition == FILE_SUPERSEDE) {
+                 /* Empty now; the old bytes wait in a side file (NcFile.old_path). */
+-                old_size = (uint64_t)st.st_size;
++                grow_now(&st, UINT64_MAX);
++                old_size = guest_size(&st);
+                 if (!set_aside(host, old_path, sizeof(old_path))) {
+                     old_path[0] = '\0';
+                 }
+@@ -1317,7 +1443,7 @@ static uint64_t file_size(const NcFile *nf)
+         return nf->disc.size;
+     }
+     struct stat st;
+-    return nf->fd >= 0 && fstat(nf->fd, &st) == 0 ? (uint64_t)st.st_size : 0;
++    return nf->fd >= 0 && fstat(nf->fd, &st) == 0 ? guest_size(&st) : 0;
+ }
+ 
+ /* NtReadFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, Buffer, Length, ByteOffset) */
+@@ -1570,6 +1696,9 @@ static uint64_t read_runs(NcKernel *k, const uint32_t *a, IoRun *run, unsigned n
+         /* console timing: a synchronous read the cache doesn't hold waits for the drive */
+         const bool drive = g_devtime && !async && can_block(k) && !fs_cache_holds(nf, off, n);
+         const bool later = async || drive || (n >= SYNC_LATER_MIN && can_block(k));
++        if (nf->kind == F_HOST) {
++            grow_fd(nf->fd, off + n);
++        }
+         const uint32_t dev_us = async ? device_us(nf, n) : drive ? device_us(nf, fs_cache_fill(nf, off, n)) : 0;
+         if ((nf->kind == F_DISC || (nf->kind == F_HOST && nf->fd >= 0)) && later &&
+             disc_read_later(k, nf, a, run, nrun, off, n, !async, dev_us)) {
+@@ -1799,6 +1928,7 @@ static uint64_t write_from(NcKernel *k, const uint32_t *a, NcFile *nf, uint8_t *
+             off = o;
+         }
+     }
++    grow_fd(nf->fd, off);
+     if (nf->old_path[0]) {
+         const uint64_t size = file_size(nf);
+         if (off > size) {
+@@ -1836,7 +1966,7 @@ static void file_facts(const NcFile *nf, uint64_t times[4], uint64_t *size, uint
+             times[0] = host_time(st.st_ctime);
+             times[1] = host_time(st.st_atime);
+             times[2] = times[3] = host_time(st.st_mtime);
+-            *size = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
++            *size = S_ISDIR(st.st_mode) ? 0 : guest_size(&st);
+             *attrs = S_ISDIR(st.st_mode) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+             return;
+         }
+@@ -2014,15 +2144,10 @@ static uint64_t NtSetInformationFile(NcKernel *k, NcFrame *f, const uint32_t *a)
+         break;
+     case 20: { /* FileEndOfFileInformation */
+         memcpy(&v, in, 8);
+-        const uint64_t was = file_size(nf);
+-        if (nf->kind != F_HOST || nf->fd < 0 || !handle_can_write(nf, "end of file of") ||
+-            ftruncate(nf->fd, (off_t)v) != 0) {
++        if (nf->kind != F_HOST || nf->fd < 0 || !handle_can_write(nf, "end of file of") || !set_size(nf, v)) {
+             st = STATUS_ACCESS_DENIED;
+         } else {
+             nf->wrote = true;
+-            if (v > was) {
+-                regrow(nf, was, v);
+-            }
+         }
+         break;
+     }
+@@ -2058,7 +2183,7 @@ static uint64_t NtSetInformationFile(NcKernel *k, NcFrame *f, const uint32_t *a)
+             st = exists < 0 && nf->kind == F_HOST ? STATUS_OBJECT_PATH_NOT_FOUND : STATUS_ACCESS_DENIED;
+         } else if (exists && !in[0]) {
+             st = STATUS_OBJECT_NAME_COLLISION;
+-        } else if (rename(nf->host, host) != 0) {
++        } else if (grow_path(nf->host), grow_path(host), rename(nf->host, host) != 0) {
+             st = STATUS_ACCESS_DENIED;
+         } else {
+             /* Update every open's path so sharing and pending deletion still apply
+@@ -2114,7 +2239,7 @@ static uint64_t g_usage_bytes, g_usage_cluster;
+ static int usage_add(const char *path, const struct stat *st, int type, struct FTW *ftw)
+ {
+     if (type == FTW_F) {
+-        g_usage_bytes += ((uint64_t)st->st_size + g_usage_cluster - 1) / g_usage_cluster * g_usage_cluster;
++        g_usage_bytes += (guest_size(st) + g_usage_cluster - 1) / g_usage_cluster * g_usage_cluster;
+     }
+     return 0;
+ }
+@@ -2350,7 +2475,7 @@ static unsigned list_dir(NcKernel *k, const NcFile *nf, DirEntry *out, unsigned
+         DirEntry *e = &out[n++];
+         snprintf(e->name, sizeof(e->name), "%s", de->d_name);
+         e->dir = stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+-        e->size = e->dir ? 0 : (uint64_t)st.st_size;
++        e->size = e->dir ? 0 : guest_size(&st);
+     }
+     if (d) {
+         closedir(d);
+@@ -3328,6 +3453,11 @@ const char *nc_io_state_drain(NcKernel *k, uint64_t timeout_ns)
+     __atomic_store_n(&g_reader.hurry, false, __ATOMIC_RELEASE);
+     nc_irq_post_work();
+     nc_io_poll(k);
++    for (unsigned i = 0; g_ngrown && i < MAX_FILES; i++) {
++        if (g_grown[i].size) {
++            grow_fd(g_files[i].fd, UINT64_MAX);         /* the state copies the cache drives' files */
++        }
++    }
+     return NULL;
+ }
+ 
+@@ -3409,6 +3539,7 @@ static void file_drop(NcFile *nf)
+             close(nf->fd);
+         }
+         free(nf->listing);
++        grown_drop((unsigned)(nf - g_files));
+         memset(nf, 0, sizeof(*nf));     /* only those used: the rest stay untouched */
+     }
+ }

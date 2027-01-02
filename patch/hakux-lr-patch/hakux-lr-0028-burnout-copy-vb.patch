@@ -1,0 +1,26 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Detect contended vertex buffers proactively to avoid first-write stalls
+
+Track write-faulted guest vertex buffer pages in barrier.c and copy
+contended dynamic vertex buffers up front to eliminate GPU sync stalls
+in Burnout 3.
+
+---
+ hw/xbox/hle/mem/barrier.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/hw/xbox/hle/mem/barrier.c b/hw/xbox/hle/mem/barrier.c
+index 81db0ab2a3..992c2ad733 100644
+--- a/hw/xbox/hle/mem/barrier.c
++++ b/hw/xbox/hle/mem/barrier.c
+@@ -1135,6 +1135,10 @@ void hle_mem_first_write(uint64_t ram_addr, unsigned size)
+     g_st.traps++;
+     uint64_t v = hle_pageuse_get(&g_pu, pa, size);
+     g_st.armed += v != 0;
++    if (v != 0 && g_contended) {
++        __atomic_fetch_or(&g_contended[(pa >> 12) >> 5], 1u << ((pa >> 12) & 31),
++                          __ATOMIC_RELAXED);
++    }
+     if (g_completed && v > g_completed()) {
+         int64_t t0 = hle_now_ns();
+         g_st.waits++;
