@@ -1,0 +1,621 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Fuse float compares with the jump that follows them
+
+FCOM, FNSTSW AX, TEST AH or SAHF and a Jcc, or COMISS or FCOMI and a Jcc, become
+an FCMP and a conditional branch. AX and the flags, which the code after hardly
+ever reads, are made on the ways out that do. The condition codes go into the
+frame's status word with one store, and a CMP's carry isn't turned round for a
+way out that doesn't read it.
+
+By the model of the A35's pipeline: 11 % fewer cycles in Halo's code, 2 to 4 %
+in that of Fable, Burnout 3 and Jet Set Radio Future. a64diff has a group for it
+(fjump).
+
+---
+ native/cpu/a64/translate.cpp    | 250 ++++++++++++++++++++++++++++++++++++++--
+ native/cpu/a64/translate.h      |  12 ++
+ native/cpu/a64/translate_fp.cpp |  57 ++++++---
+ tests/native/cpu/a64diff.cpp    |  82 ++++++++++++-
+ 4 files changed, 373 insertions(+), 28 deletions(-)
+
+diff --git a/native/cpu/a64/translate.cpp b/native/cpu/a64/translate.cpp
+index c94b86c866..e5ca84e3f6 100644
+--- a/native/cpu/a64/translate.cpp
++++ b/native/cpu/a64/translate.cpp
+@@ -433,6 +433,16 @@ void Translator::exit_prep(bool block_end)
+     }
+ }
+ 
++void Translator::exit_way(uint32_t live)
++{
++    if (x87.used || x87.mmx) {
++        x87_writeback();
++    }
++    if (live & FL_CF) {
++        flags_normal();
++    }
++}
++
+ void Translator::exit_to(uint32_t target)
+ {
+     exits.push_back({a.p, target, false});
+@@ -772,8 +782,12 @@ uint32_t Translator::block_live_out(int tail, uint32_t tail_eip)
+                      last.in.operand_width == 32;
+     switch (last.in.meta.category) {
+     case ZYDIS_CATEGORY_COND_BR:
+-        return rel ? flags_read_from(next + (uint32_t)o0.imm.value.s, 2, budget) | flags_read_from(next, 2, budget)
+-                   : FL_ALL;
++        if (!rel) {
++            return FL_ALL;
++        }
++        live_taken = flags_read_from(next + (uint32_t)o0.imm.value.s, 2, budget);
++        live_fall = flags_read_from(next, 2, budget);
++        return live_taken | live_fall;
+     case ZYDIS_CATEGORY_UNCOND_BR:
+     case ZYDIS_CATEGORY_CALL:
+         return rel ? flags_read_from(next + (uint32_t)o0.imm.value.s, 2, budget) : FL_ALL;
+@@ -787,6 +801,84 @@ uint32_t Translator::block_live_out(int tail, uint32_t tail_eip)
+     }
+ }
+ 
++/* Whether the guest code from at on writes AX before it reads any of it, as
++ * far as it can be seen (flags_read_from's way: the pages it decodes are the
++ * block's too). */
++bool Translator::ax_unread_from(uint32_t at, int depth, unsigned &budget)
++{
++    for (;;) {
++        if (!budget || (rt.cfg->hook_query && rt.cfg->hook_query(rt.cfg->opaque, at)) ||
++            !guest_readable(at, ZYDIS_MAX_INSTRUCTION_LENGTH)) {
++            return false;
++        }
++        budget--;
++        Insn ins;
++        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(rt.dec, rt.cfg->membase + at, ZYDIS_MAX_INSTRUCTION_LENGTH, &ins.in,
++                                                 ins.ops))) {
++            return false;
++        }
++        for (uint32_t p : {at >> 12, (at + ins.in.length - 1) >> 12}) {
++            if (page_checked(cpu, p)) {
++                return false;
++            }
++            if (std::find(b->extra_pages.begin(), b->extra_pages.end(), p) == b->extra_pages.end()) {
++                b->extra_pages.push_back(p);
++            }
++        }
++        if (ins.in.mnemonic == ZYDIS_MNEMONIC_PUSHAD || ins.in.mnemonic == ZYDIS_MNEMONIC_PUSHA) {
++            return false;
++        }
++        auto is_ax = [](ZydisRegister r) {
++            return r != ZYDIS_REGISTER_NONE &&
++                   ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32, r) == ZYDIS_REGISTER_EAX;
++        };
++        bool rd = false, wr = false;
++        for (unsigned i = 0; i < ins.in.operand_count; i++) {
++            const ZydisDecodedOperand &o = ins.ops[i];
++            if (o.type == ZYDIS_OPERAND_TYPE_MEMORY) {
++                rd |= is_ax(o.mem.base) || is_ax(o.mem.index);
++            } else if (o.type == ZYDIS_OPERAND_TYPE_REGISTER && is_ax(o.reg.value)) {
++                rd |= (o.actions & ZYDIS_OPERAND_ACTION_MASK_READ) != 0;
++                wr |= (o.actions & ZYDIS_OPERAND_ACTION_WRITE) != 0 &&
++                      (o.reg.value == ZYDIS_REGISTER_EAX || o.reg.value == ZYDIS_REGISTER_AX);
++            }
++        }
++        if ((ins.in.mnemonic == ZYDIS_MNEMONIC_XOR || ins.in.mnemonic == ZYDIS_MNEMONIC_SUB) &&
++            ins.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && ins.ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
++            ins.ops[0].reg.value == ins.ops[1].reg.value) {
++            rd = false;     /* XOR EAX, EAX */
++        }
++        if (rd) {
++            return false;
++        }
++        const uint32_t next = at + ins.in.length;
++        const ZydisDecodedOperand &o0 = ins.ops[0];
++        const bool rel = o0.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ins.in.meta.branch_type != ZYDIS_BRANCH_TYPE_FAR &&
++                         ins.in.operand_width == 32;
++        switch (ins.in.meta.category) {
++        case ZYDIS_CATEGORY_COND_BR:
++            return rel && depth > 0 && ax_unread_from(next + (uint32_t)o0.imm.value.s, depth - 1, budget) &&
++                   ax_unread_from(next, depth - 1, budget);
++        case ZYDIS_CATEGORY_UNCOND_BR:
++        case ZYDIS_CATEGORY_CALL:
++            if (!rel) {
++                return false;
++            }
++            at = next + (uint32_t)o0.imm.value.s;
++            continue;
++        default:
++            break;
++        }
++        if (ends_block(ins.in)) {
++            return false;
++        }
++        if (wr) {
++            return true;
++        }
++        at = next;
++    }
++}
++
+ /* the flags the block reads before it writes them (liveness() run with what follows reading none) */
+ uint32_t Translator::block_live_in()
+ {
+@@ -1705,8 +1797,147 @@ Translator::Result Translator::string_op(ZydisMnemonic m)
+ 
+ /* ------------------------------------------------------- control flow */
+ 
++bool Translator::fuse_compare(bool comi)
++{
++    fuse = FUSE_NONE;
++    size_t k = cur + 1;
++    Fuse kind = FUSE_COMI;
++    auto reg = [this](size_t i, unsigned op) { return insns[i].ops[op].type == ZYDIS_OPERAND_TYPE_REGISTER; };
++    if (!comi) {
++        if (k + 2 >= insns.size() || insns[k].in.mnemonic != ZYDIS_MNEMONIC_FNSTSW || !reg(k, 0) ||
++            (live() & FL_NZCV)) {
++            return false;
++        }
++        const Insn &t = insns[k + 1];
++        if (t.in.mnemonic == ZYDIS_MNEMONIC_SAHF) {
++            kind = FUSE_SAHF;
++        } else if (t.in.mnemonic == ZYDIS_MNEMONIC_TEST && reg(k + 1, 0) && t.ops[0].reg.value == ZYDIS_REGISTER_AH &&
++                   t.ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && !(t.ops[1].imm.value.u & 0xB8)) {
++            kind = FUSE_TEST;       /* (the condition codes alone: not TOP, not B) */
++            fuse_imm = (uint8_t)t.ops[1].imm.value.u;
++        } else {
++            return false;
++        }
++        k += 2;
++    } else {
++        /* moves between registers may come before the jump */
++        for (unsigned n = 0; n < 4 && k < insns.size(); n++, k++) {
++            const ZydisMnemonic m = insns[k].in.mnemonic;
++            if (m == ZYDIS_MNEMONIC_FSTP ? insns[k].ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY
++                                         : !((m == ZYDIS_MNEMONIC_MOVSS || m == ZYDIS_MNEMONIC_MOVAPS) && reg(k, 0) && reg(k, 1))) {
++                break;
++            }
++        }
++    }
++    if (k + 1 != insns.size()) {
++        return false;       /* the jump is the block's end */
++    }
++    switch (insns[k].in.mnemonic) {
++    case ZYDIS_MNEMONIC_JB: case ZYDIS_MNEMONIC_JNB: case ZYDIS_MNEMONIC_JZ: case ZYDIS_MNEMONIC_JNZ:
++    case ZYDIS_MNEMONIC_JBE: case ZYDIS_MNEMONIC_JNBE: case ZYDIS_MNEMONIC_JP: case ZYDIS_MNEMONIC_JNP:
++        break;
++    default:
++        return false;
++    }
++    if (insns[k].in.operand_width != 32) {
++        return false;
++    }
++    fuse = kind;
++    return true;
++}
++
++/* The Jcc after a comparison (fuse_compare), NZCV as FCMP left it: less N,
++ * equal Z and C, greater C, unordered C and V. */
++Translator::Result Translator::jcc_fused(unsigned cc)
++{
++    const uint32_t fall = next_eip(), target = fall + (uint32_t)I().ops[0].imm.value.s;
++    /* the outcomes (1 less, 2 equal, 4 greater, 8 unordered) that jump */
++    static const uint8_t ah[4] = {0x01, 0x40, 0x00, 0x45};     /* C0, C3, C2; CF, ZF, PF as SAHF and COMISS have them */
++    unsigned take = 0;
++    for (unsigned i = 0; i < 4; i++) {
++        bool cf, zf, pf;
++        if (fuse == FUSE_TEST) {
++            const unsigned v = ah[i] & fuse_imm;
++            cf = false;
++            zf = v == 0;
++            pf = !(__builtin_popcount(v) & 1);
++        } else {
++            cf = ah[i] & 1;
++            zf = (ah[i] >> 6) & 1;
++            pf = (ah[i] >> 2) & 1;
++        }
++        const bool c = (cc >> 1) == 1 ? cf : (cc >> 1) == 2 ? zf : (cc >> 1) == 3 ? cf || zf : pf;
++        take |= (unsigned)(c != (bool)(cc & 1)) << i;
++    }
++    /* AL is none: 5 (less or greater) is the other way round, 10 two jumps */
++    static const Cond conds[16] = {AL, MI, EQ, LS, GT, AL, GE, VC, VS, LT, AL, LE, HI, NE, PL, AL};
++    const Fuse kind = fuse;
++    const uint8_t imm = fuse_imm;
++    fuse = FUSE_NONE;
++    auto way = [&](bool taken) {
++        const uint32_t to = taken ? target : fall, live = taken ? live_taken : live_fall;
++        unsigned budget = 32;
++        const bool ax = kind != FUSE_COMI && (own_check || !ax_unread_from(to, 2, budget));
++        inv = false;
++        if (kind == FUSE_COMI) {
++            if (live & (FL_PF | FL_AF)) {
++                a.cset(T1, VC);
++                store_pfaf(T1, T1);
++            }
++            if (live & FL_NZCV) {
++                axflag();
++                inv = true;
++            }
++        } else if (kind == FUSE_SAHF) {
++            if (ax || live) {
++                fsw_to_ax();
++            }
++            if (live) {
++                lahf_sahf(false);
++            }
++        } else {
++            if (live) {
++                a.movz(T5, imm);
++                a.logic_r(false, 0, false, T5, T5, T2);     /* (T2: the comparison's C0, C2 and C3) */
++                a.lsl_i(T6, T5, 24);
++                a.tst(T6, T6);
++                store_pfaf(T5, T5);
++            }
++            if (ax) {
++                fsw_to_ax();
++            }
++        }
++        exit_way(live);
++        exit_to(to);
++    };
++    const X87State save_x87 = x87;
++    const bool swap = take == 5 || take == 0;
++    const unsigned jump = swap ? take ^ 15 : take;      /* these branch, to taken (swap: to the way past the jump) */
++    uint32_t *s0 = a.p, *s1 = nullptr;
++    if (jump == 15) {
++        a.b(a.p);
++    } else if (jump == 10) {
++        a.bcond(EQ, a.p);
++        s1 = a.p;
++        a.bcond(VS, a.p);
++    } else {
++        a.bcond(conds[jump], a.p);
++    }
++    way(swap);
++    Asm::patch(s0, a.p);
++    if (s1) {
++        Asm::patch(s1, a.p);
++    }
++    x87 = save_x87;
++    way(!swap);
++    return END;
++}
++
+ Translator::Result Translator::jcc(unsigned cc)
+ {
++    if (fuse != FUSE_NONE) {
++        return jcc_fused(cc);
++    }
+     const uint32_t target = next_eip() + (uint32_t)I().ops[0].imm.value.s;
+     const uint32_t fall = next_eip();
+     uint32_t *site;
+@@ -1720,11 +1951,11 @@ Translator::Result Translator::jcc(unsigned cc)
+     const bool save_inv = inv;
+     const X87State save_x87 = x87;
+     /* nothing to do on the way out: the B.cond is the taken way's exit */
+-    const bool direct = (cc & 0xE) != 0xA && !x87.used && !x87.mmx && !(inv && (live_out & FL_CF));
++    const bool direct = (cc & 0xE) != 0xA && !x87.used && !x87.mmx && !(inv && (live_taken & FL_CF));
+     if (direct) {
+         exits.push_back({site, target, true});
+     }
+-    exit_prep(true);
++    exit_way(live_fall);
+     exit_to(fall);
+     if (direct) {
+         return END;
+@@ -1732,7 +1963,7 @@ Translator::Result Translator::jcc(unsigned cc)
+     Asm::patch(site, a.p);
+     inv = save_inv;
+     x87 = save_x87;
+-    exit_prep(true);
++    exit_way(live_taken);
+     exit_to(target);
+     return END;
+ }
+@@ -2566,7 +2797,7 @@ Translator::Result Translator::insn_int()
+     case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_ADC: case ZYDIS_MNEMONIC_SBB:
+     case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR: case ZYDIS_MNEMONIC_CMP:
+     case ZYDIS_MNEMONIC_TEST:
+-        return alu(in.mnemonic);
++        return fuse == FUSE_TEST ? CONTINUE : alu(in.mnemonic);
+     case ZYDIS_MNEMONIC_INC: return incdec(false);
+     case ZYDIS_MNEMONIC_DEC: return incdec(true);
+     case ZYDIS_MNEMONIC_NEG:
+@@ -2684,7 +2915,8 @@ Translator::Result Translator::insn_int()
+         a.str(T1, RS, F_EFLAGS);
+         return CONTINUE;
+     case ZYDIS_MNEMONIC_LAHF: return lahf_sahf(true);
+-    case ZYDIS_MNEMONIC_SAHF: return lahf_sahf(false);
++    case ZYDIS_MNEMONIC_SAHF:
++        return fuse == FUSE_SAHF ? CONTINUE : lahf_sahf(false);
+     default:
+         return FALLBACK;
+     }
+@@ -2702,6 +2934,7 @@ bool Translator::run()
+         }
+     }
+     live_out = 0;
++    live_taken = live_fall = FL_ALL;
+     liveness();
+     self_in = insns.empty() ? FL_ALL : block_live_in();
+     live_out = own_check ? FL_ALL : block_live_out(dec.tail == TAIL_NONE ? 0 : dec.tail == TAIL_EXIT ? 1 : 2, dec.tail_eip);
+@@ -2717,6 +2950,7 @@ bool Translator::run()
+         inv = false;
+         x87 = X87State();
+         x87_copy = -1;
++        fuse = FUSE_NONE;
+         x87_block = false;
+         fcw_pc = 0;
+         fcw_rc = 0;
+@@ -2851,7 +3085,7 @@ bool Translator::run()
+         }
+         if (fallback) {
+             insns.resize(stop);
+-            live_out = FL_ALL;
++            live_out = live_taken = live_fall = FL_ALL;
+             liveness();
+             a.p = start;
+             continue;
+diff --git a/native/cpu/a64/translate.h b/native/cpu/a64/translate.h
+index b5804fd277..f84311932a 100644
+--- a/native/cpu/a64/translate.h
++++ b/native/cpu/a64/translate.h
+@@ -75,7 +75,16 @@ public:
+     unsigned fcw_rc = 0;        /* and its rounding (x86's RC) */
+     bool rc_on = false;         /* FPCR has that rounding now (rc_mode, translate_fp.cpp) */
+     uint32_t live_out = FL_ALL; /* the flags read after the block */
++    uint32_t live_taken = FL_ALL, live_fall = FL_ALL;   /* those of each way of its conditional jump */
+     uint32_t self_in = FL_ALL;  /* the flags the block reads before it writes them */
++    /* A float comparison the block's last instruction, a Jcc, takes straight
++     * from FCMP's flags: COMISS or FCOMI before it, or FCOM, FNSTSW AX and
++     * TEST AH, imm or SAHF. What they leave behind (AX, the flags) is made on
++     * the ways out where it is read. */
++    enum Fuse { FUSE_NONE, FUSE_COMI, FUSE_TEST, FUSE_SAHF } fuse = FUSE_NONE;
++    uint8_t fuse_imm = 0;       /* TEST AH's */
++    bool fuse_compare(bool comi);   /* at the comparison: whether it is one (fuse set) */
++    void fsw_to_ax();           /* FNSTSW AX (translate_fp.cpp) */
+ 
+     struct PendingExit {
+         uint32_t *site;
+@@ -124,6 +133,7 @@ public:
+ 
+     /* exits */
+     void exit_prep(bool block_end = false); /* the state a block boundary wants (its end: live_out's) */
++    void exit_way(uint32_t live);   /* the same at one way out, with the flags read there */
+     void exit_to(uint32_t target);  /* a chained jump */
+     void exit_dispatch_w0();        /* to the guest address in w0 */
+     void exit_sysop(uint32_t at, unsigned op, unsigned size);
+@@ -155,6 +165,8 @@ private:
+     uint32_t flags_read_from(uint32_t at, int depth, unsigned &budget);
+     uint32_t block_live_out(int tail, uint32_t tail_eip);
+     uint32_t block_live_in();
++    bool ax_unread_from(uint32_t at, int depth, unsigned &budget);
++    Result jcc_fused(unsigned cc);
+     Result alu(ZydisMnemonic m);
+     Result incdec(bool dec);
+     Result shift(ZydisMnemonic m);
+diff --git a/native/cpu/a64/translate_fp.cpp b/native/cpu/a64/translate_fp.cpp
+index 417fadc859..e599257188 100644
+--- a/native/cpu/a64/translate_fp.cpp
++++ b/native/cpu/a64/translate_fp.cpp
+@@ -301,19 +301,34 @@ static void x87_round_rc(Translator &t, unsigned src, unsigned bits = 0)
+     });
+ }
+ 
+-/* FCOM's condition codes (C0 C2 C3 from fcmp's NZCV; C1 cleared) */
++/* FCOM's condition codes: C0 C2 C3 from fcmp's NZCV, C1 cleared. The frame's
++ * status word has nothing else in its upper half (TOP is apart, B never set).
++ * T2: that half, 0x01 less, 0x40 equal, 0 greater, 0x45 unordered; T2 and T3
++ * made ready before the comparison (x87_fsw_ready). */
++static void x87_fsw_ready(Translator &t)
++{
++    t.a.movz(T2, 0x40);
++    t.a.movz(T3, 0x45);
++}
++
+ static void x87_fsw_from_cmp(Translator &t)
+ {
+-    t.a.cset(T1, LT);
+-    t.a.cset(T2, EQ);
+-    t.a.cset(T3, VS);
+-    t.a.orr(T2, T2, T3);
+-    t.a.ldrh(T4, RS, F_FSW);
+-    t.a.logici(false, 0, T4, T4, ~(uint32_t)NC_FSW_CC & 0xFFFF);
+-    t.a.orr(T4, T4, T1, false, LSL, 8);
+-    t.a.orr(T4, T4, T3, false, LSL, 10);
+-    t.a.orr(T4, T4, T2, false, LSL, 14);
+-    t.a.strh(T4, RS, F_FSW);
++    t.a.csel(T2, T2, ZR, EQ);
++    t.a.csel(T2, T3, T2, VS);
++    t.a.csinc(T2, T2, T2, PL);      /* N: less */
++    t.a.strb(T2, RS, F_FSW + 1);
++}
++
++void Translator::fsw_to_ax()
++{
++    x87_top_reg();
++    a.ldrh(T1, RS, F_FSW);
++    fpsr_flags(a, T3, T4);  /* the exception flags raised since the last transition (jit.h) */
++    a.orr(T1, T1, T3);
++    a.addsub_imm(false, false, false, T2, RTOP, (unsigned)(x87.delta & 7));
++    a.logici(false, 0, T2, T2, 7);
++    a.orr(T1, T1, T2, false, LSL, 11);
++    a.bfi(greg(NC_EAX), T1, 0, 16);
+ }
+ 
+ /* FADD, FSUB(R), FMUL, FDIV(R) ST0, ST(i): no memory access, ST0 written */
+@@ -577,6 +592,8 @@ static Translator::Result x87_insn(Translator &t)
+         if (keep) {
+             t.save_flags(T6);
+         }
++        t.fuse_compare(false);
++        x87_fsw_ready(t);
+         /* FCOM, FICOM and FTST: invalid for a quiet NaN too (FUCOM: a signalling one) */
+         const bool sig = mn != ZYDIS_MNEMONIC_FUCOM && mn != ZYDIS_MNEMONIC_FUCOMP && mn != ZYDIS_MNEMONIC_FUCOMPP;
+         if (zero) {
+@@ -606,12 +623,14 @@ static Translator::Result x87_insn(Translator &t)
+         } else {
+             a.fcmp(1, r0, ri);
+         }
+-        if (t.live() & (FL_PF | FL_AF)) {
+-            a.cset(T1, VC);
+-            t.store_pfaf(T1, T1);
++        if (!t.fuse_compare(true)) {
++            if (t.live() & (FL_PF | FL_AF)) {
++                a.cset(T1, VC);
++                t.store_pfaf(T1, T1);
++            }
++            t.axflag(); /* ZF: equal or unordered; C: !CF */
++            t.inv = true;
+         }
+-        t.axflag(); /* ZF: equal or unordered; C: !CF */
+-        t.inv = true;
+         if (mn == ZYDIS_MNEMONIC_FCOMIP || mn == ZYDIS_MNEMONIC_FUCOMIP) {
+             t.x87_pop();
+         }
+@@ -635,6 +654,9 @@ static Translator::Result x87_insn(Translator &t)
+         return Translator::CONTINUE;
+     }
+     case ZYDIS_MNEMONIC_FNSTSW: {
++        if (t.fuse != Translator::FUSE_NONE) {
++            return Translator::CONTINUE;    /* the block's jump sees to it */
++        }
+         t.x87_top_reg();
+         a.ldrh(T1, RS, F_FSW);
+         fpsr_flags(a, T3, T4);  /* the exception flags raised since the last transition (jit.h) */
+@@ -993,6 +1015,9 @@ static Translator::Result sse_insn(Translator &t)
+         } else {
+             a.fcmp(0, xr(o0.reg.value), (unsigned)s);
+         }
++        if (t.fuse_compare(true)) {
++            return Translator::CONTINUE;
++        }
+         if (t.live() & (FL_PF | FL_AF)) {
+             a.cset(T1, VC);
+             t.store_pfaf(T1, T1);
+diff --git a/tests/native/cpu/a64diff.cpp b/tests/native/cpu/a64diff.cpp
+index 48d6c46ba7..fb836f6dcc 100644
+--- a/tests/native/cpu/a64diff.cpp
++++ b/tests/native/cpu/a64diff.cpp
+@@ -36,7 +36,7 @@
+  *           A64DIFF_SHOW=n: the first n failed cases shown (40)
+  *           A64DIFF_TRIM=k: -c's case cut to its first k instructions
+  *   a64diff -b [-p cpu]   kernels timed on both (ns an iteration), on one CPU
+- *   groups: alu shift muldiv misc x87 x87t sse mmx string flow fault
++ *   groups: alu shift muldiv misc x87 x87t sse mmx string flow fault fjump
+  *
+  * Exit code: the number of failed cases (at most 255).
+  */
+@@ -621,6 +621,77 @@ static void g_flow(Code &c)
+     }
+ }
+ 
++/* a float comparison and the jump on it: FCOM, FNSTSW AX, TEST AH or SAHF, or
++ * COMISS / FCOMI, then code that reads what they leave (AX, the flags) or
++ * writes it, on one way or both */
++static void g_fjump(Code &c)
++{
++    static bool sse;    /* one of the two a case: they share the exception flags (cpu/a64/jit.h) */
++    if (c.bytes.empty()) {
++        sse = rn(3) == 0;
++    }
++    if (rn(3) == 0 && !sse) {
++        g_x87(c);
++    }
++    const unsigned si = rn((unsigned)g_depth);
++    uint8_t cc = (uint8_t)(0x70 + (rn(4) ? (const uint8_t[]){2, 3, 4, 5, 6, 7, 10, 11}[rn(8)] : rn(16)));
++    if (!sse && rn(4)) {
++        const bool pop = g_depth > 1 && rn(2);
++        if (rn(2)) {
++            emit_raw(c, {(uint8_t)(rn(2) ? 0xD8 : 0xDC), (uint8_t)(pop ? 0x5B : 0x53), (uint8_t)(rn(16) * 8)}); /* [ebx+n] */
++        } else {
++            emit(c, pop ? ZYDIS_MNEMONIC_FUCOMP : ZYDIS_MNEMONIC_FUCOM, {st(0), st(si)});
++        }
++        g_depth -= pop;
++        emit(c, ZYDIS_MNEMONIC_FNSTSW, {R(ZYDIS_REGISTER_AX)});
++        if (rn(3)) {
++            static const uint8_t imm[] = {0x01, 0x05, 0x40, 0x41, 0x44, 0x45, 0x04, 0x47};
++            emit_raw(c, {0xF6, 0xC4, rn(8) ? imm[rn(8)] : (uint8_t)rn(256)});     /* test ah, imm */
++        } else {
++            emit_raw(c, {0x9E});    /* sahf */
++        }
++    } else {
++        const unsigned x = rn(8), y = rn(3) ? rn(8) : x;
++        if (sse) {
++            emit(c, rn(2) ? ZYDIS_MNEMONIC_COMISS : ZYDIS_MNEMONIC_UCOMISS, {xmm(x), xmm(y)});
++            if (rn(3) == 0) {
++                emit(c, ZYDIS_MNEMONIC_MOVAPS, {xmm(rn(8)), xmm(rn(8))});
++            }
++        } else {
++            emit(c, rn(2) ? ZYDIS_MNEMONIC_FCOMI : ZYDIS_MNEMONIC_FUCOMI, {st(0), st(si)});
++            if (g_depth > 1 && rn(2)) {
++                emit(c, ZYDIS_MNEMONIC_FSTP, {st(si)});
++                g_depth--;
++            }
++        }
++    }
++    Code inner;
++    auto use = [&](Code &d) {
++        switch (rn(6)) {
++        case 0: emit(d, ZYDIS_MNEMONIC_MOV, {R(ZYDIS_REGISTER_EAX), R(r32())}); break;
++        case 1: emit(d, ZYDIS_MNEMONIC_MOV, {R(ZYDIS_REGISTER_AX), I(rn(0x7FFF))}); break;
++        case 2: emit(d, ZYDIS_MNEMONIC_MOV, {R(ZYDIS_REGISTER_EDX), R(ZYDIS_REGISTER_EAX)}); break;
++        case 3: emit_raw(d, {0x9F}); break;     /* lahf */
++        case 4: emit_raw(d, {0x31, 0xC0}); break;   /* xor eax, eax */
++        default: g_alu(d); break;
++        }
++    };
++    use(inner);
++    if (rn(2)) {
++        use(inner);
++    }
++    if (!inner.ok || inner.bytes.size() > 120) {
++        c.ok = false;
++        return;
++    }
++    emit_raw(c, {cc, (uint8_t)inner.bytes.size()});
++    c.bytes.insert(c.bytes.end(), inner.bytes.begin(), inner.bytes.end());
++    c.text.insert(c.text.end(), inner.text.begin(), inner.text.end());
++    if (rn(3)) {
++        use(c);
++    }
++}
++
+ /* some of another group's code, then an access to the hole (a guest page
+  * fault: the frame there is compared), then more */
+ static uint32_t g_fault_off;  /* the faulting instruction's offset in the case */
+@@ -654,7 +725,7 @@ struct Group {
+ };
+ static const Group k_groups[] = {{"alu", g_alu}, {"shift", g_shift}, {"muldiv", g_muldiv},
+                                  {"misc", g_misc}, {"x87", g_x87}, {"x87t", g_x87t}, {"sse", g_sse}, {"mmx", g_mmx},
+-                                 {"string", g_string}, {"flow", g_flow}, {"fault", g_fault}};
++                                 {"string", g_string}, {"flow", g_flow}, {"fault", g_fault}, {"fjump", g_fjump}};
+ 
+ /* ----------------------------------------------------------- the states */
+ 
+@@ -1447,7 +1518,7 @@ int main(int argc, char **argv)
+             const bool skip_mmx = !strcmp(g->name, "fault") && g_fault_which == 5;
+             g_specials = !strcmp(g->name, "x87t");
+             g_sse_case = !strcmp(g->name, "sse");
+-            random_frame(&skip, !strcmp(g->name, "x87") || !strcmp(g->name, "x87t") || (!strcmp(g->name, "fault") && !skip_mmx),
++            random_frame(&skip, !strcmp(g->name, "x87") || !strcmp(g->name, "x87t") || !strcmp(g->name, "fjump") || (!strcmp(g->name, "fault") && !skip_mmx),
+                          !strcmp(g->name, "mmx") || skip_mmx);
+             random_memory();
+             continue;
+@@ -1481,7 +1552,7 @@ int main(int argc, char **argv)
+         const bool fault_mmx = !strcmp(g->name, "fault") && g_fault_which == 5;
+         g_specials = !strcmp(g->name, "x87t");
+         g_sse_case = !strcmp(g->name, "sse");
+-        random_frame(&f0, !strcmp(g->name, "x87") || !strcmp(g->name, "x87t") || (!strcmp(g->name, "fault") && !fault_mmx),
++        random_frame(&f0, !strcmp(g->name, "x87") || !strcmp(g->name, "x87t") || !strcmp(g->name, "fjump") || (!strcmp(g->name, "fault") && !fault_mmx),
+                      !strcmp(g->name, "mmx") || fault_mmx);
+         f0.rip = CODE;
+         random_memory();
+@@ -1537,6 +1608,9 @@ int main(int argc, char **argv)
+             disasm(code);
+             continue;
+         }
++        if (!strcmp(g->name, "fjump") && (fb.fsw & 2)) {
++            continue;   /* DE, which ARM hasn't, in AX */
++        }
+         snap(g_mem_b);
+         done++;
+         std::string why;

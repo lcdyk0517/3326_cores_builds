@@ -1,0 +1,62 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Let the game read the voice queue's room from a plain page
+
+The room in the sound chip's voice queue is always the same here, and
+DirectSound asks for it before every few writes.
+
+---
+ native/core/vm.c     | 11 +++++++++++
+ native/core/vm.h     |  3 +++
+ native/dev/apu/apu.c |  3 +++
+ 3 files changed, 17 insertions(+)
+
+diff --git a/native/core/vm.c b/native/core/vm.c
+index 722a61cc50..7813755efb 100644
+--- a/native/core/vm.c
++++ b/native/core/vm.c
+@@ -1299,6 +1299,17 @@ bool nc_vm_guest_ro_has(const NcVm *vm, uint32_t va)
+     return guest_ro(va);
+ }
+ 
++bool nc_vm_device_page(NcVm *vm, uint32_t va, uint32_t off, uint32_t value)
++{
++    void *const want = nc_vm_host(vm, va);
++    if ((uint64_t)va + NC_PAGE > (1ull << 32) ||
++        mmap(want, NC_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != want) {
++        return false;
++    }
++    memcpy((uint8_t *)want + off, &value, sizeof(value));
++    return !mprotect(want, NC_PAGE, PROT_READ);
++}
++
+ /* A page an address still maps, handed out again: its owner and the new one
+  * both write it (the new one zeroes it, mostly). Logged, the first 16, with
+  * the caller as an offset in this library (llvm-addr2line). That address
+diff --git a/native/core/vm.h b/native/core/vm.h
+index ff2966ae80..4801552c72 100644
+--- a/native/core/vm.h
++++ b/native/core/vm.h
+@@ -197,6 +197,9 @@ extern NcVmDma nc_vm_dma;
+ 
+ /* Back guest VA [va, va+len) with nothing again (accesses fault). */
+ bool nc_vm_unmap(NcVm *vm, uint32_t va, uint32_t len);
++/* A device's page whose registers always read the same, 0 but for the word at
++ * off: the guest's reads need no fault, its writes still make one. */
++bool nc_vm_device_page(NcVm *vm, uint32_t va, uint32_t off, uint32_t value);
+ 
+ /* The title's own protection of its pages (below the contiguous window):
+  * ro, a store to one of [va, va+len)'s mapped pages faults to the title, as
+diff --git a/native/dev/apu/apu.c b/native/dev/apu/apu.c
+index eba43ea5ec..f35a9985ed 100644
+--- a/native/dev/apu/apu.c
++++ b/native/dev/apu/apu.c
+@@ -858,6 +858,9 @@ void nc_dev_apu_init(NcVm *vm)
+ 
+     const NcMmioDev dev = {"mcpx-apu", 0xFE800000u, 0x80000, apu_mmio_read, apu_mmio_write, d};
+     nc_mmio_register(&dev);
++    /* The VP's methods read 0, the room in its queue always the same
++     * (mcpx_apu_vp_read): DirectSound asks before every few writes. */
++    nc_vm_device_page(vm, 0xFE820000u, NV1BA0_PIO_FREE, 0x80);
+     mcpx_apu_reset(d);
+ 
+     apu_thread_start(&d->apu_thread, "apu.frame", mcpx_apu_frame_thread, d, true);

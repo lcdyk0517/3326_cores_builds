@@ -1,0 +1,419 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Do the XDK movie player's colour conversion with NEON
+
+It replaces the game's own translated loop. A movie plays at its rate with
+little of the CPU.
+
+---
+ native/CMakeLists.txt    |   1 +
+ native/core/core.c       |   4 +-
+ native/kernel/kernel.c   |   2 +-
+ native/kernel/kernel.h   |   6 ++
+ native/kernel/xmv.c      | 139 +++++++++++++++++++++++++++++++++++++++++++++++
+ native/kernel/xmv_yuv.h  |  93 +++++++++++++++++++++++++++++++
+ tests/hle/CMakeLists.txt |   3 +
+ tests/hle/test_xmv_yuv.c |  81 +++++++++++++++++++++++++++
+ 8 files changed, 327 insertions(+), 2 deletions(-)
+
+diff --git a/native/CMakeLists.txt b/native/CMakeLists.txt
+index 66a7a76c25..32ba01ae0a 100644
+--- a/native/CMakeLists.txt
++++ b/native/CMakeLists.txt
+@@ -255,6 +255,7 @@ add_library(xbased_native STATIC
+   kernel/seh.c
+   kernel/fixups.c
+   kernel/x86mmio.c
++  kernel/xmv.c
+   kernel/timer.c
+   kernel/intr.c
+   kernel/apc.c
+diff --git a/native/core/core.c b/native/core/core.c
+index 0eb78cd79b..412a7608f8 100644
+--- a/native/core/core.c
++++ b/native/core/core.c
+@@ -518,7 +518,9 @@ void nc_core_run(NcCore *c)
+  * title's first look for its controllers (dev/ohci.c). */
+ static bool core_hook_query(void *opaque, uint32_t eip)
+ {
+-    return nc_x86mmio_is_site(eip) || eip == nc_usb_asks_at || nc_hle_hook_query(opaque, eip);
++    const NcKernel *k = opaque;
++    return nc_x86mmio_is_site(eip) || eip == nc_usb_asks_at || nc_xmv_is_site(k->vm, eip) ||
++           nc_hle_hook_query(opaque, eip);
+ }
+ 
+ /* Code a title writes over: translated code has to go when its guest bytes
+diff --git a/native/kernel/kernel.c b/native/kernel/kernel.c
+index ce566f653b..f637c76533 100644
+--- a/native/kernel/kernel.c
++++ b/native/kernel/kernel.c
+@@ -2168,7 +2168,7 @@ static bool sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
+         nc_frame_bypass_hook(f);
+         break;
+     case NC_SYSOP_HOOK:
+-        if (nc_x86mmio_hook(k, f, eip)) {
++        if (nc_x86mmio_hook(k, f, eip) || nc_xmv_hook(k, f, eip)) {
+             break;
+         }
+         if (eip == nc_usb_asks_at) {
+diff --git a/native/kernel/kernel.h b/native/kernel/kernel.h
+index 6b02e3c987..8ae7882319 100644
+--- a/native/kernel/kernel.h
++++ b/native/kernel/kernel.h
+@@ -1022,6 +1022,12 @@ void nc_x86mmio_flush(NcKernel *k);
+ bool nc_x86mmio_is_site(uint32_t eip);
+ bool nc_x86mmio_hook(NcKernel *k, NcFrame *f, uint32_t eip);
+ 
++/* xmv.c: the XDK movie player's colour conversion, done natively. is_site
++ * answers the JIT's hook query, hook does the picture and returns for it
++ * (false: not one of its addresses). */
++bool nc_xmv_is_site(const NcVm *vm, uint32_t eip);
++bool nc_xmv_hook(NcKernel *k, NcFrame *f, uint32_t eip);
++
+ /* The CPU's system-op callback (opaque = NcKernel). */
+ bool nc_kernel_sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size);
+ 
+diff --git a/native/kernel/xmv.c b/native/kernel/xmv.c
+new file mode 100644
+index 0000000000..4f7cbb3995
+--- /dev/null
++++ b/native/kernel/xmv.c
+@@ -0,0 +1,139 @@
++/*
++ * xbased native core — the XDK movie player's colour conversion, native.
++ *
++ * XMV, the movie player every XDK links into a title, ends each picture with a
++ * conversion from YUV 4:2:0 to the texture's XRGB: MMX and SSE by the pixel,
++ * the parts of the P6 that translate worst. On a Cortex-A35 it was half of the
++ * guest's time in a title's menu that plays a movie. Its entry becomes a hooked
++ * address (NcCpuConfig.hook_query), recognised by the routine's own bytes, and
++ * the picture is converted here (xmv_yuv.h: the same bytes) with the title's
++ * return done for it. NC_XMV=0 leaves the title's code to it (an A/B switch).
++ */
++#include "native/kernel/kernel.h"
++#include "native/kernel/xmv_yuv.h"
++
++#include <stdlib.h>
++
++/* The two variants: the picture's loop (ret 0x24), called with the converter
++ * of a 16x16 block right before it, whose returns to four places of its own
++ * are the only addresses in it. */
++#define XMV_OUTER 0x1DCu
++static const struct {
++    uint16_t inner;     /* the block converter's bytes */
++    uint8_t alpha;
++    uint64_t hash;      /* FNV-1a of both, the four addresses from the start */
++} k_xmv[2] = {
++    { 0x1EB, 0x00, 0x6F6AB469DB622D62ull },    /* D3DFMT_LIN_X8R8G8B8 */
++    { 0x1FF, 0xFF, 0x3D9784A856BC5AFFull },    /* D3DFMT_LIN_A8R8G8B8 */
++};
++static const uint16_t k_addr[4] = { 0x4A, 0x62, 0x9F, 0xB6 };
++
++static bool mapped(const NcVm *vm, uint32_t va, uint64_t len)
++{
++    if (!len || va + len > 0x100000000ull) {
++        return false;
++    }
++    for (uint64_t a = va & ~(uint32_t)(NC_PAGE - 1); a < va + len; a += NC_PAGE) {
++        if (nc_vm_phys(vm, (uint32_t)a) == UINT32_MAX) {
++            return false;
++        }
++    }
++    return true;
++}
++
++/* The variant whose loop starts at eip, -1 none. */
++static int variant_at(const NcVm *vm, uint32_t eip)
++{
++    static const uint8_t k_start[12] = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x68, 0x04, 0x00, 0x00, 0x8B, 0x45, 0x0C };
++    if (*(const uint8_t *)nc_vm_host(vm, eip) != k_start[0] || !mapped(vm, eip, XMV_OUTER) ||
++        memcmp(nc_vm_host(vm, eip), k_start, sizeof(k_start))) {
++        return -1;
++    }
++    for (int i = 0; i < 2; i++) {
++        const uint32_t n = k_xmv[i].inner, start = eip - n;
++        if (eip < n || !mapped(vm, start, n)) {
++            continue;
++        }
++        uint8_t code[0x1FF + XMV_OUTER];
++        memcpy(code, nc_vm_host(vm, start), n + XMV_OUTER);
++        for (unsigned a = 0; a < 4; a++) {
++            nc_wr32(code + k_addr[a], nc_rd32(code + k_addr[a]) - start);
++        }
++        uint64_t h = 0xCBF29CE484222325ull;
++        for (uint32_t b = 0; b < n + XMV_OUTER; b++) {
++            h = (h ^ code[b]) * 0x100000001B3ull;
++        }
++        if (h == k_xmv[i].hash) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++static bool xmv_on(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char *e = getenv("NC_XMV");
++        on = !e || strcmp(e, "0") != 0;
++    }
++    return on;
++}
++
++bool nc_xmv_is_site(const NcVm *vm, uint32_t eip)
++{
++    if (!xmv_on()) {
++        return false;
++    }
++    const int i = variant_at(vm, eip);
++    if (i < 0) {
++        return false;
++    }
++    nc_log("xbased-native", "xmv: the movie player's conversion at %08x is native", eip);
++    return true;
++}
++
++bool nc_xmv_hook(NcKernel *k, NcFrame *f, uint32_t eip)
++{
++    NcVm *vm = k->vm;
++    const int i = xmv_on() ? variant_at(vm, eip) : -1;
++    if (i < 0) {
++        return false;
++    }
++    /* (blocks across, down, Y, U, V, width, height, texture, its pitch) */
++    const uint32_t esp = nc_frame_gpr(f, NC_ESP);
++    uint32_t a[10];
++    if (!mapped(vm, esp, sizeof(a))) {
++        nc_frame_bypass_hook(f);
++        return true;
++    }
++    memcpy(a, nc_vm_host(vm, esp), sizeof(a));
++    const uint32_t across = a[1], down = a[2], width = a[6], height = a[7], pitch = a[9];
++    uint32_t y = a[3], u = a[4], v = a[5], dst = a[8];
++    /* only the last block of a row or column may be cut, as the loop has it;
++     * anything else is the title's code's to do */
++    if (!across || !down || across > 256 || down > 256 || width > across * 16 || width + 16 <= across * 16 ||
++        height > down * 16 || height + 16 <= down * 16 || pitch < width * 4 || pitch > 0x10000 ||
++        !mapped(vm, y, (uint64_t)across * down * 256) || !mapped(vm, u, (uint64_t)across * down * 64) ||
++        !mapped(vm, v, (uint64_t)across * down * 64) ||
++        !mapped(vm, dst, (uint64_t)pitch * (height - 1) + width * 4)) {
++        nc_frame_bypass_hook(f);
++        return true;
++    }
++    for (uint32_t row = 0; row < height; row += 2) {
++        const uint32_t rows = height - row < 2 ? 1 : 2;
++        if (row % 16 == 0) {    /* its pages opened for writing by the block row, not fault by fault */
++            const uint32_t n = height - row < 16 ? height - row : 16;
++            nc_vm_will_write(dst, pitch * (n - 1) + width * 4);
++        }
++        xmv_two_rows(nc_vm_host(vm, dst), pitch, nc_vm_host(vm, y), across * 16, nc_vm_host(vm, u),
++                     nc_vm_host(vm, v), width, rows, k_xmv[i].alpha);
++        dst += pitch * 2;
++        y += across * 32;
++        u += across * 8;
++        v += across * 8;
++    }
++    nc_frame_set_gpr(f, NC_ESP, esp + sizeof(a));
++    nc_frame_set_eip(f, a[0]);
++    return true;
++}
+diff --git a/native/kernel/xmv_yuv.h b/native/kernel/xmv_yuv.h
+new file mode 100644
+index 0000000000..2e7bfed59d
+--- /dev/null
++++ b/native/kernel/xmv_yuv.h
+@@ -0,0 +1,93 @@
++/*
++ * xbased native core — the XDK movie player's YUV 4:2:0 to XRGB conversion.
++ *
++ * The title's code (kernel/xmv.c finds it) works in single floats, four pixels
++ * at a time through MMX: per pixel
++ *     B = (Y * 38139 + U * 66126)             >> 15
++ *     G = (Y * 38139 - V * 26640 - U * 12812) >> 15
++ *     R = (Y * 38139 + V * 52298)             >> 15
++ * with Y less 16 and U, V less 128, each clamped to a byte. Every factor is a
++ * whole number and every sum that is not clamped fits a float's 24 bits, so
++ * 32-bit integers give the same bytes.
++ */
++#ifndef NATIVE_KERNEL_XMV_YUV_H
++#define NATIVE_KERNEL_XMV_YUV_H
++
++#include <stdint.h>
++#include <string.h>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
++
++enum { XMV_Y = 38139, XMV_BU = 66126, XMV_GV = -26640, XMV_GU = -12812, XMV_RV = 52298 };
++
++static inline uint8_t xmv_byte(int32_t v)
++{
++    v >>= 15;
++    return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
++}
++
++/* Two rows of width pixels at dst and dst + pitch, from the rows y and
++ * y + y_pitch and the row of u and v they share; rows 1: the first alone. */
++static inline void xmv_two_rows(uint8_t *dst, uint32_t pitch, const uint8_t *y, uint32_t y_pitch, const uint8_t *u,
++                                const uint8_t *v, unsigned width, unsigned rows, uint8_t alpha)
++{
++    unsigned x = 0;
++#if defined(__aarch64__)
++    for (; x + 16 <= width; x += 16) {
++        /* the chroma's part of each sum and Y's -16, for 16 pixels */
++        const int16x8_t u16 = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(u + x / 2), vdup_n_u8(128)));
++        const int16x8_t v16 = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(v + x / 2), vdup_n_u8(128)));
++        const int32x4_t black = vdupq_n_s32(-16 * XMV_Y);
++        int32x4_t c[3][4];
++        for (unsigned h = 0; h < 2; h++) {
++            const int16x4_t u4 = h ? vget_high_s16(u16) : vget_low_s16(u16);
++            const int16x4_t v4 = h ? vget_high_s16(v16) : vget_low_s16(v16);
++            /* U and V are at most 128: twice them times half the factor */
++            const int32x4_t b = vmlal_n_s16(vaddq_s32(black, vshll_n_s16(u4, 15)), vshl_n_s16(u4, 1),
++                                            (XMV_BU - 32768) / 2);
++            const int32x4_t g = vmlal_n_s16(vmlal_n_s16(black, v4, XMV_GV), u4, XMV_GU);
++            const int32x4_t r = vmlal_n_s16(black, vshl_n_s16(v4, 1), XMV_RV / 2);
++            c[0][2 * h] = vzip1q_s32(b, b);
++            c[0][2 * h + 1] = vzip2q_s32(b, b);
++            c[1][2 * h] = vzip1q_s32(g, g);
++            c[1][2 * h + 1] = vzip2q_s32(g, g);
++            c[2][2 * h] = vzip1q_s32(r, r);
++            c[2][2 * h + 1] = vzip2q_s32(r, r);
++        }
++        for (unsigned row = 0; row < rows; row++) {
++            const uint8x16_t y8 = vld1q_u8(y + row * y_pitch + x);
++            const uint16x8_t lo = vmovl_u8(vget_low_u8(y8)), hi = vmovl_u8(vget_high_u8(y8));
++            const int32x4_t y32[4] = {
++                vreinterpretq_s32_u32(vmull_n_u16(vget_low_u16(lo), XMV_Y)),
++                vreinterpretq_s32_u32(vmull_n_u16(vget_high_u16(lo), XMV_Y)),
++                vreinterpretq_s32_u32(vmull_n_u16(vget_low_u16(hi), XMV_Y)),
++                vreinterpretq_s32_u32(vmull_n_u16(vget_high_u16(hi), XMV_Y)),
++            };
++            uint8x16x4_t px;
++            for (unsigned k = 0; k < 3; k++) {
++                const int16x8_t a = vcombine_s16(vshrn_n_s32(vaddq_s32(y32[0], c[k][0]), 15),
++                                                 vshrn_n_s32(vaddq_s32(y32[1], c[k][1]), 15));
++                const int16x8_t b = vcombine_s16(vshrn_n_s32(vaddq_s32(y32[2], c[k][2]), 15),
++                                                 vshrn_n_s32(vaddq_s32(y32[3], c[k][3]), 15));
++                px.val[k] = vcombine_u8(vqmovun_s16(a), vqmovun_s16(b));
++            }
++            px.val[3] = vdupq_n_u8(alpha);
++            vst4q_u8(dst + row * pitch + x * 4, px);
++        }
++    }
++#endif
++    for (; x < width; x++) {
++        const int32_t cu = u[x / 2] - 128, cv = v[x / 2] - 128;
++        for (unsigned row = 0; row < rows; row++) {
++            const int32_t l = (y[row * y_pitch + x] - 16) * XMV_Y;
++            uint8_t *p = dst + row * pitch + x * 4;
++            p[0] = xmv_byte(l + cu * XMV_BU);
++            p[1] = xmv_byte(l + cv * XMV_GV + cu * XMV_GU);
++            p[2] = xmv_byte(l + cv * XMV_RV);
++            p[3] = alpha;
++        }
++    }
++}
++
++#endif
+diff --git a/tests/hle/CMakeLists.txt b/tests/hle/CMakeLists.txt
+index 57e4515b86..c9546986b6 100644
+--- a/tests/hle/CMakeLists.txt
++++ b/tests/hle/CMakeLists.txt
+@@ -83,6 +83,9 @@ hle_test(test_uber)
+ hle_test(test_apu_hrtf)
+ hle_test(test_cheats)
+ hle_test(test_vkcompat)
++# The movie player's colour conversion against the title's arithmetic
++hle_test(test_xmv_yuv)
++target_link_libraries(test_xmv_yuv m)
+ # vk/compat_map.h: the Khronos headers alone (SDL3's copy)
+ target_include_directories(test_vkcompat PRIVATE ${NC_DEPS}/SDL3/src/video/khronos)
+ target_compile_definitions(test_vkcompat PRIVATE VK_NO_PROTOTYPES)
+diff --git a/tests/hle/test_xmv_yuv.c b/tests/hle/test_xmv_yuv.c
+new file mode 100644
+index 0000000000..570604f567
+--- /dev/null
++++ b/tests/hle/test_xmv_yuv.c
+@@ -0,0 +1,81 @@
++/* The movie player's colour conversion (native/kernel/xmv_yuv.h) against the
++ * arithmetic of the title's code, single floats rounded to nearest: every Y, U
++ * and V, then the widths and the odd last row a picture can end with. */
++#include "hle_test.h"
++
++#include <math.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "native/kernel/xmv_yuv.h"
++
++static uint8_t title_byte(float s)
++{
++    const int32_t v = (int32_t)lrintf(s) >> 15;
++    return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
++}
++
++static void title_pixel(uint8_t *p, int y, int u, int v, uint8_t alpha)
++{
++    const float l = (float)((y - 16) * (0x4000 + 0x54FB)), cu = (float)(u - 128), cv = (float)(v - 128);
++    const float b = cu * 66126.0f, r = cv * 52298.0f, gv = cv * -26640.0f, gu = cu * -12812.0f;
++    const float g = l + gv;
++    p[0] = title_byte(b + l);
++    p[1] = title_byte(g + gu);
++    p[2] = title_byte(r + l);
++    p[3] = alpha;
++}
++
++static void test_every_colour(void)
++{
++    uint8_t y[256], u[64], v[64], want[1024], got[1024];
++    unsigned wrong = 0;
++    for (int k = 0; k < 256; k++) {
++        y[k] = (uint8_t)k;
++    }
++    for (int cu = 0; cu < 256; cu++) {
++        for (int cv = 0; cv < 256; cv++) {
++            memset(u, cu, sizeof(u));
++            memset(v, cv, sizeof(v));
++            for (int k = 0; k < 256; k++) {
++                title_pixel(want + k * 4, k, cu, cv, 0xFF);
++            }
++            xmv_two_rows(got, 512, y, 128, u, v, 128, 2, 0xFF);
++            wrong += memcmp(want, got, sizeof(got)) != 0;
++        }
++    }
++    HT_CHECK(wrong == 0);
++}
++
++static void test_edges(void)
++{
++    uint8_t y[2 * 64], u[32], v[32];
++    for (int k = 0; k < 128; k++) {
++        y[k] = (uint8_t)(k * 37 + 11);
++    }
++    for (int k = 0; k < 32; k++) {
++        u[k] = (uint8_t)(k * 59 + 3);
++        v[k] = (uint8_t)(k * 83 + 7);
++    }
++    for (unsigned width = 1; width <= 64; width++) {
++        for (unsigned rows = 1; rows <= 2; rows++) {
++            uint8_t want[2 * 300], got[2 * 300];
++            memset(want, 0xA5, sizeof(want));
++            memset(got, 0xA5, sizeof(got));
++            for (unsigned r = 0; r < rows; r++) {
++                for (unsigned x = 0; x < width; x++) {
++                    title_pixel(want + r * 300 + x * 4, y[r * 64 + x], u[x / 2], v[x / 2], 0);
++                }
++            }
++            xmv_two_rows(got, 300, y, 64, u, v, width, rows, 0);
++            HT_CHECK(!memcmp(want, got, sizeof(got)));
++        }
++    }
++}
++
++int main(void)
++{
++    HT_RUN(test_every_colour);
++    HT_RUN(test_edges);
++    HT_DONE();
++}

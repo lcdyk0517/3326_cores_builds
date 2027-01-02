@@ -1,0 +1,426 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Give the window's presenter a queue of its own
+
+Its passes sat between two frames on the game's queue: a tile-based GPU held
+back the next frame's vertices until they were done, which was when the last
+frame's pixels were.
+
+---
+ hw/xbox/hle/vk/back.c      | 22 ++++++++++++---
+ hw/xbox/hle/vk/back_int.h  |  5 ++++
+ hw/xbox/hle/vk/display.c   | 37 ++++++++++++++++++++++---
+ hw/xbox/hle/vk/swapchain.c | 69 +++++++++++++++++++++++++++-------------------
+ hw/xbox/hle/vk/vkdev.c     | 42 +++++++++++++++++++++++++---
+ hw/xbox/hle/vk/vkdev.h     | 10 +++++--
+ 6 files changed, 141 insertions(+), 44 deletions(-)
+
+diff --git a/hw/xbox/hle/vk/back.c b/hw/xbox/hle/vk/back.c
+index 11982b7ae2..d13ebf6fb7 100644
+--- a/hw/xbox/hle/vk/back.c
++++ b/hw/xbox/hle/vk/back.c
+@@ -951,7 +951,8 @@ static inline void pend_age_check(void)
+     }
+ }
+ 
+-static void submit(uint64_t value)
++/* (slot: the display slot it writes, or -1) */
++static void submit_slot(uint64_t value, int slot)
+ {
+     if (g_pend.n && value >= g_pend.value) {
+         g_pend.n = 0;                   /* this submit signals past them */
+@@ -972,6 +973,14 @@ static void submit(uint64_t value)
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+         .commandBufferInfoCount = has_cb ? 1 : 0, .pCommandBufferInfos = &cbi,
+         .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &sig };
++    VkSemaphoreSubmitInfo reads = {
++        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
++        .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT };
++    reads.value = hle_disp_write_after(slot, &reads.semaphore);
++    if (reads.value) {
++        si.waitSemaphoreInfoCount = 1;
++        si.pWaitSemaphoreInfos = &reads;
++    }
+     int64_t ts = hle_prof_begin();
+     uint32_t pa = hle_hitch_enter(HLE_ACT_SUBMIT);
+     hle_vk_queue_lock();
+@@ -996,6 +1005,11 @@ static void submit(uint64_t value)
+     g_back.st.submits++;
+ }
+ 
++static void submit(uint64_t value)
++{
++    submit_slot(value, -1);
++}
++
+ /* Ends and submits the open recording without a timeline value (values stay
+  * owned by the front end), then waits for the queue. Used before destroying
+  * images the recording may reference (DEVICE_RESET/DESTROY). */
+@@ -2198,7 +2212,7 @@ static void cmd_swap_present(const HleCmdSwap *c)
+             hle_img_barrier(cb, dst, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+         }
+-        submit(c->value);
++        submit_slot(c->value, slot);
+         if (slot >= 0) {
+             hle_disp_end_write(slot);
+         }
+@@ -2217,7 +2231,7 @@ static void cmd_swap_present(const HleCmdSwap *c)
+         if (!g_gamma.identity && !g_gamma.off && !hle_disp_gamma_consumer() &&
+             hle_gamma_pass(cb, g_back.cur, g_gamma.rgb, src, sw, sh, dst, dw, dh)) {
+             overlay_blit(cb, src, sw, sh, dst, dw, dh);
+-            submit(c->value);           /* through the ramp instead of the blit */
++            submit_slot(c->value, slot);           /* through the ramp instead of the blit */
+             hle_disp_end_write(slot);
+             g_back.st.swaps++;
+             return;
+@@ -2242,7 +2256,7 @@ static void cmd_swap_present(const HleCmdSwap *c)
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+         overlay_blit(cb, src, sw, sh, dst, dw, dh);
+     }
+-    submit(c->value);
++    submit_slot(c->value, slot);
+     if (slot >= 0) {
+         hle_disp_end_write(slot);
+     }
+diff --git a/hw/xbox/hle/vk/back_int.h b/hw/xbox/hle/vk/back_int.h
+index 5ba7994316..9ae70ee9fa 100644
+--- a/hw/xbox/hle/vk/back_int.h
++++ b/hw/xbox/hle/vk/back_int.h
+@@ -321,6 +321,11 @@ typedef struct HleDispFrame {
+     bool movie;                 /* a movie's (HleCmdSwap) */
+ } HleDispFrame;
+ bool hle_disp_acquire(HleDispFrame *f);
++/* The presenter's submit that reads the slot it holds: tl reaches value once
++ * done. hle_disp_write_after: the render thread's submit that writes slot
++ * waits for this first (0: nothing to wait for, one queue orders them). */
++void hle_disp_reads(VkSemaphore tl, uint64_t value);
++uint64_t hle_disp_write_after(int slot, VkSemaphore *tl);
+ /* The slots' generation (made again at a resize): inside use_begin/end. */
+ uint32_t hle_disp_gen(void);
+ void hle_disp_use_begin(void);
+diff --git a/hw/xbox/hle/vk/display.c b/hw/xbox/hle/vk/display.c
+index 17a2be9440..b3f8f6c1a1 100644
+--- a/hw/xbox/hle/vk/display.c
++++ b/hw/xbox/hle/vk/display.c
+@@ -19,6 +19,7 @@ typedef struct HleDispSlot {
+     VkDeviceMemory mem;
+     int state;
+     bool held;
++    uint64_t read;              /* the presenter's last submit that may read it (hle_disp_reads) */
+     bool written;               /* its copy submitted (hle_disp_end_write) */
+     uint32_t swap_id;
+     uint32_t pa;                /* the guest memory it is a frame of (HleCmdSwap) */
+@@ -38,6 +39,8 @@ static struct {
+     uint32_t w, h, gen;
+     HleDispSlot s[HLE_DISP_SLOTS];
+     HleDispStats st;
++    VkSemaphore read_tl;        /* the presenter's timeline, */
++    uint64_t read_value;        /* ... its last submit on it */
+     bool present_late;          /* hle_disp_present_late */
+     uint32_t want;              /* ... the latest swap presented before it was written */
+     uint64_t want_due;          /* ... and when it is due */
+@@ -232,6 +235,7 @@ void hle_disp_blank(void)
+     for (int i = 0; i < HLE_DISP_SLOTS; i++) {
+         HleDispSlot *s = &g_disp.s[i];
+         s->state = SLOT_FREE;
++        s->read = s->held ? g_disp.read_value : s->read;
+         s->held = false;
+         s->written = false;
+         s->swap_id = 0;
+@@ -348,11 +352,12 @@ int hle_disp_begin_write(uint32_t swap_id, uint64_t value, uint32_t pa, bool mov
+      * runs of them under load). */
+     int64_t t0 = g_get_monotonic_time();
+     for (;;) {
+-        /* a free slot: one the presenter let go of is written after its
+-         * reads (the one queue orders them: the blit's barrier) */
+-        for (int i = 0; i < HLE_DISP_SLOTS && pick < 0; i++) {
++        /* a free slot, the one let go of longest ago: it is written after the
++         * presenter's reads (the blit's barrier on one queue, else
++         * hle_disp_write_after) */
++        for (int i = 0; i < HLE_DISP_SLOTS; i++) {
+             const HleDispSlot *s = &g_disp.s[i];
+-            if (s->img && s->state == SLOT_FREE && !s->held) {
++            if (s->img && s->state == SLOT_FREE && !s->held && (pick < 0 || s->read < g_disp.s[pick].read)) {
+                 pick = i;
+             }
+         }
+@@ -512,10 +517,34 @@ void hle_disp_release(int slot)
+ {
+     hle_mutex_lock(&g_disp.lock);
+     g_disp.s[slot].held = false;
++    g_disp.s[slot].read = g_disp.read_value;
+     hle_cond_broadcast(&g_disp.cond);
+     hle_mutex_unlock(&g_disp.lock);
+ }
+ 
++void hle_disp_reads(VkSemaphore tl, uint64_t value)
++{
++    if (!hle_atomic_load_acquire(&g_disp.inited)) {
++        return;
++    }
++    hle_mutex_lock(&g_disp.lock);
++    g_disp.read_tl = tl;
++    g_disp.read_value = value;
++    hle_mutex_unlock(&g_disp.lock);
++}
++
++uint64_t hle_disp_write_after(int slot, VkSemaphore *tl)
++{
++    if (slot < 0 || g_hvk.present == g_hvk.queue) {
++        return 0;
++    }
++    hle_mutex_lock(&g_disp.lock);
++    const uint64_t v = g_disp.s[slot].read;
++    *tl = g_disp.read_tl;
++    hle_mutex_unlock(&g_disp.lock);
++    return v;
++}
++
+ void hle_disp_early_after(int64_t ns)
+ {
+     HLE_RUN_STATIC(bool, s_on, false)
+diff --git a/hw/xbox/hle/vk/swapchain.c b/hw/xbox/hle/vk/swapchain.c
+index fb99bee02e..4ceb7922cc 100644
+--- a/hw/xbox/hle/vk/swapchain.c
++++ b/hw/xbox/hle/vk/swapchain.c
+@@ -25,11 +25,12 @@
+  * (GPL-3.0-or-later); FSR 1 is AMD's ffx_fsr1.h (MIT,
+  * licenses/amd-fsr1.license.txt).
+  *
+- * The passes go by the render thread's queue (hle_vk_queue_lock): queue order
+- * puts our reads of a frame after its writes, and the render thread's next
+- * write of the slot after our reads (its barriers). The presents have one of
+- * their own where there is another (own_queue, present_queue), each behind its
+- * pass by its semaphore. The device table is the
++ * The queue is ours where the device has a second one (g_hvk.present), else the
++ * render thread's: a driver may hold a present (own_queue), and a tile-based
++ * GPU the next frame's vertices behind our passes. Our reads of a frame wait
++ * for its submit's value (frame_waits), and the render thread's next write of
++ * the slot for our last submit that read it (hle_disp_reads); on one queue its
++ * order does both. The device table is the
+  * presenter's own: the render thread's wraps its commands for
+  * strip batching (batch.c). The surface follows the window: a new window
+  * gets a new surface and swapchain, none drops them.
+@@ -1013,7 +1014,7 @@ static VkQueue present_queue(void)
+     return g_ps.compute ? g_hvk.compute : g_hvk.present;
+ }
+ 
+-/* One of their own (vkdev.c), this thread's alone */
++/* The passes and presents go by a queue of their own (vkdev.c) */
+ static bool own_queue(void)
+ {
+     return present_queue() != g_hvk.queue;
+@@ -1033,13 +1034,9 @@ static void idle(void)
+         r = wait_passes(g_ps.submitted, 2000000000ull);
+     } while (r == VK_TIMEOUT && !hle_vk_lost());
+     hle_vk_check(r, "vkWaitSemaphores (present)");
+-    if (own_queue()) {
+-        r = T.vkQueueWaitIdle(present_queue());     /* (this thread's alone) */
+-    } else {
+-        hle_vk_queue_lock();
+-        r = T.vkQueueWaitIdle(g_hvk.queue);
+-        hle_vk_queue_unlock();
+-    }
++    hle_vk_present_lock();
++    r = T.vkQueueWaitIdle(present_queue());
++    hle_vk_present_unlock();
+     hle_vk_check(r, "vkQueueWaitIdle (present)");
+ }
+ 
+@@ -2720,6 +2717,15 @@ static bool img_target(PsImg *t, uint32_t w, uint32_t h, VkFormat fmt, const cha
+     return true;
+ }
+ 
++/* The stages the frame's image is read in, and whether a submit of ours has to
++ * wait for the render thread's that wrote it: on a queue of its own */
++#define FRAME_READ_STAGES (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | \
++                           VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT)
++static bool frame_waits(void)
++{
++    return g_hvk.present != g_hvk.queue && g_ps.have && g_ps.f.value && hle_tl_sem();
++}
++
+ static void barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageLayout to,
+                     VkPipelineStageFlags2 src, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst,
+                     VkAccessFlags2 dst_access)
+@@ -3506,9 +3512,14 @@ uint32_t hle_ov_tex_from_screen(uint32_t *w, uint32_t *h)
+                                                   .commandBuffer = cb };
+                 VkSubmitInfo2 si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1,
+                                      .pCommandBufferInfos = &cbi };
+-                hle_vk_queue_lock();
+-                VkResult vr = T.vkQueueSubmit2(g_hvk.queue, 1, &si, fence);
+-                hle_vk_queue_unlock();
++                VkSemaphoreSubmitInfo wait = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
++                                               .semaphore = hle_tl_sem(), .value = g_ps.f.value,
++                                               .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT };
++                si.waitSemaphoreInfoCount = frame_waits() ? 1 : 0;
++                si.pWaitSemaphoreInfos = &wait;
++                hle_vk_present_lock();
++                VkResult vr = T.vkQueueSubmit2(g_hvk.present, 1, &si, fence);
++                hle_vk_present_unlock();
+                 ok = vr == VK_SUCCESS;
+                 if (ok) {
+                     vr = T.vkWaitForFences(g_hvk.dev, 1, &fence, VK_TRUE, 2000000000ull);
+@@ -4018,9 +4029,7 @@ static VkResult hand_over(uint32_t idx, uint64_t id)
+         g_for = 0;
+     }
+ #endif
+-    if (!own_queue()) {
+-        hle_vk_queue_lock();
+-    }
++    hle_vk_present_lock();
+     const int64_t t0 = hle_now_ns();
+     const VkResult r = T.vkQueuePresentKHR(present_queue(), &pi);
+     const int64_t took = hle_now_ns() - t0;
+@@ -4032,9 +4041,7 @@ static VkResult hand_over(uint32_t idx, uint64_t id)
+         hold_seen(took);
+     }
+ #endif
+-    if (!own_queue()) {
+-        hle_vk_queue_unlock();
+-    }
++    hle_vk_present_unlock();
+     g_out = id;
+ #ifdef PRESENT_WAIT
+ #ifdef __linux__
+@@ -4437,27 +4444,31 @@ void hle_present_end(const HleFitIn *want, const HleFit *fit, bool fxaa, int ups
+      * presenter. The wait is ours there, unlocked. */
+     const bool cpu_wait = hle_quirk(HLE_QUIRK_PRESENT_CPU_WAIT);
+     const uint64_t value = g_ps.submitted + 1;
+-    VkSemaphoreSubmitInfo wait = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = f->acquired,
+-                                   .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT };
++    VkSemaphoreSubmitInfo wait[2] = {
++        { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = f->acquired,
++          .stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT },
++        { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = hle_tl_sem(), .value = g_ps.f.value,
++          .stageMask = FRAME_READ_STAGES } };
+     VkSemaphoreSubmitInfo sig[2] = {
+         { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_ps.tl, .value = value,
+           .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT },
+         { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = g_ps.drawn[g_ps.idx],
+           .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT } };
+     VkCommandBufferSubmitInfo cbi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb };
+-    VkSubmitInfo2 si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = 1,
+-                         .pWaitSemaphoreInfos = &wait, .commandBufferInfoCount = 1,
++    VkSubmitInfo2 si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = frame_waits() ? 2 : 1,
++                         .pWaitSemaphoreInfos = wait, .commandBufferInfoCount = 1,
+                          .pCommandBufferInfos = &cbi, .signalSemaphoreInfoCount = cpu_wait ? 1 : 2,
+                          .pSignalSemaphoreInfos = sig };
+-    hle_vk_queue_lock();
++    hle_vk_present_lock();
+     const int64_t ts0 = hle_now_ns();
+     g_ahead[value % AHEAD_KEPT] = hle_tl_submitted();
+-    VkResult r = T.vkQueueSubmit2(g_hvk.queue, 1, &si, VK_NULL_HANDLE);
++    VkResult r = T.vkQueueSubmit2(g_hvk.present, 1, &si, VK_NULL_HANDLE);
+     g_submit_ns += hle_now_ns() - ts0;
+-    hle_vk_queue_unlock();
++    hle_vk_present_unlock();
+     if (r == VK_SUCCESS) {
+         g_ps.submitted = value;
+         f->value = value;
++        hle_disp_reads(g_ps.tl, value);
+         if (shot) {
+             shot_start(value, g_ps.shot_rect.extent.width, g_ps.shot_rect.extent.height);
+         }
+diff --git a/hw/xbox/hle/vk/vkdev.c b/hw/xbox/hle/vk/vkdev.c
+index 2f3496604f..7ef54a9401 100644
+--- a/hw/xbox/hle/vk/vkdev.c
++++ b/hw/xbox/hle/vk/vkdev.c
+@@ -95,6 +95,27 @@ void hle_vk_queue_unlock(void)
+     hle_mutex_unlock(&g_queue_lock);
+ }
+ 
++/* (vkdev.h) */
++static HleMutex g_present_lock;
++
++void hle_vk_present_lock(void)
++{
++    if (g_hvk.present == g_hvk.queue) {
++        hle_vk_queue_lock();
++    } else {
++        hle_mutex_lock(&g_present_lock);
++    }
++}
++
++void hle_vk_present_unlock(void)
++{
++    if (g_hvk.present == g_hvk.queue) {
++        hle_vk_queue_unlock();
++    } else {
++        hle_mutex_unlock(&g_present_lock);
++    }
++}
++
+ VkResult hle_vk_idle(uint64_t ns, const char *what)
+ {
+     static VkSemaphore s_sem;           /* (a timeline's; both the lock's) */
+@@ -107,14 +128,25 @@ VkResult hle_vk_idle(uint64_t ns, const char *what)
+         VkSemaphoreCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &ti };
+         r = g_hvk.t.vkCreateSemaphore(g_hvk.dev, &ci, NULL, &s_sem);
+     }
+-    /* a mark behind all of it */
+-    const uint64_t v = s_at + 1;
++    /* a mark behind all of it: behind the game's queue, then the presenter's */
++    const bool two = g_hvk.present != g_hvk.queue;
++    const uint64_t v = s_at + (two ? 2 : 1);
+     if (r == VK_SUCCESS) {
+-        VkSemaphoreSubmitInfo sig = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = s_sem, .value = v,
++        VkSemaphoreSubmitInfo sig = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = s_sem, .value = s_at + 1,
+                                       .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT };
+         VkSubmitInfo2 si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .signalSemaphoreInfoCount = 1,
+                              .pSignalSemaphoreInfos = &sig };
+         r = g_hvk.t.vkQueueSubmit2(g_hvk.queue, 1, &si, VK_NULL_HANDLE);
++        if (r == VK_SUCCESS && two) {
++            const VkSemaphoreSubmitInfo first = sig;
++            s_at++;
++            sig.value = v;
++            si.waitSemaphoreInfoCount = 1;
++            si.pWaitSemaphoreInfos = &first;
++            hle_vk_present_lock();
++            r = g_hvk.t.vkQueueSubmit2(g_hvk.present, 1, &si, VK_NULL_HANDLE);
++            hle_vk_present_unlock();
++        }
+     }
+     s_at = r == VK_SUCCESS ? v : s_at;
+     hle_vk_queue_unlock();
+@@ -1196,7 +1228,9 @@ static int vk_init_one(void)
+      * Mode" there. A GeForce GTX 1660 SUPER's took 6 to 11 ms each at 60 Hz,
+      * up to 677 ms of a second. On the one queue the render thread waited for
+      * that to send the game's next work, and games that had run at 60 fps went
+-     * at 23 to 58 (#938). */
++     * at 23 to 58 (#938). And the presenter's passes sat between two frames on
++     * the one: a tile-based GPU (Mali) held back the next frame's vertices
++     * until they were done, which was when the last frame's pixels were. */
+ #ifdef PRESENT_WAIT
+     const bool apart = c->swapchain && !nc_devenv("XBASED_ONE_QUEUE");
+ #else
+diff --git a/hw/xbox/hle/vk/vkdev.h b/hw/xbox/hle/vk/vkdev.h
+index 8be345786f..7cd2ce7c31 100644
+--- a/hw/xbox/hle/vk/vkdev.h
++++ b/hw/xbox/hle/vk/vkdev.h
+@@ -178,7 +178,7 @@ typedef struct HleVk {
+     VkPhysicalDevice phys;
+     VkDevice dev;
+     VkQueue queue;
+-    VkQueue present;            /* the window's presents': one of its own (vkdev.c own_present), else queue */
++    VkQueue present;            /* the window's presenter's: one of its own (vkdev.c own_present), else queue */
+     VkQueue compute;            /* ... or this one, of family cfam, where the window takes them from it
+                                    (HLE_QUIRK_PRESENT_COMPUTE; else NULL: swapchain.c present_queue) */
+     uint32_t qfam, cfam;
+@@ -214,10 +214,14 @@ const char *hle_vk_result_text(VkResult r);
+ void hle_vk_set_ready(void);
+ /* g_hvk.queue's external synchronization: the render thread, the window's
+  * presenter and a capture submit to it. Not held over a wait for a pass of
+- * the presenter's (hle_vk_idle). g_hvk.present, where it is another, and
+- * g_hvk.compute are the presenter's alone and need none. */
++ * the presenter's (hle_vk_idle). */
+ void hle_vk_queue_lock(void);
+ void hle_vk_queue_unlock(void);
++/* g_hvk.present's: the presenter's, a capture's and hle_vk_idle's submits and
++ * the presents (the same lock where it is the same queue). Taken after the
++ * other one, never before it. */
++void hle_vk_present_lock(void);
++void hle_vk_present_unlock(void);
+ /* Waits for all that went to the queue before the call, the presenter's
+  * passes too: up to ns (VK_TIMEOUT then), 0 for as long as it takes. An error
+  * is logged as what's (hle_vk_check).

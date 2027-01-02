@@ -1,0 +1,78 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Test the translations with some of them dropped between two runs
+
+a64diff -d puts each case across two pages and runs it again with the second
+page's blocks dropped.
+
+---
+ tests/native/cpu/a64diff.cpp | 22 ++++++++++++++++++----
+ 1 file changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/tests/native/cpu/a64diff.cpp b/tests/native/cpu/a64diff.cpp
+index 202a64f7d0..40f452362d 100644
+--- a/tests/native/cpu/a64diff.cpp
++++ b/tests/native/cpu/a64diff.cpp
+@@ -93,7 +93,8 @@ void nc_log(const char *tag, const char *fmt, ...)
+ }
+ 
+ /* the guest's areas (guest address = host address) */
+-#define CODE   0x10400000u
++static uint32_t g_code = 0x10400000u;
++#define CODE   g_code
+ #define DATA   0x10500000u
+ #define STACK  0x10600000u
+ #define AREA   0x10000u
+@@ -1343,7 +1344,7 @@ int main(int argc, char **argv)
+     g_fsw_flags = getenv("A64DIFF_FSWFL") != nullptr;
+     unsigned cases = 2000;
+     int only = -1;
+-    bool do_bench = false, view = false, check = false;
++    bool do_bench = false, view = false, check = false, drop = false;
+     size_t code_limit = 0;
+     std::vector<const Group *> groups;
+     for (int i = 1; i < argc; i++) {
+@@ -1358,6 +1359,8 @@ int main(int argc, char **argv)
+             check = true;
+         } else if (!strcmp(argv[i], "-r")) {
+             g_restart = true;
++        } else if (!strcmp(argv[i], "-d")) {
++            drop = true;    /* each case across two pages, run again with the second one's blocks dropped */
+         } else if (!strcmp(argv[i], "-n") && i + 1 < argc) {
+             cases = (unsigned)atoi(argv[++i]);
+         } else if (!strcmp(argv[i], "-p") && i + 1 < argc) {
+@@ -1531,6 +1534,9 @@ int main(int argc, char **argv)
+         if (!code.ok) {
+             continue;
+         }
++        if (drop) {
++            g_code = 0x10400FFFu - rn((unsigned)code.bytes.size() + 1);
++        }
+         if (only >= 0 && (int)n != only) {
+             /* the same random numbers as a full run */
+             NcFrame skip;
+@@ -1561,8 +1567,8 @@ int main(int argc, char **argv)
+         g_hlt_at = CODE + (uint32_t)code.bytes.size();
+         code.bytes.push_back(0xF4); /* HLT */
+         if (!check) {
+-            nc_cpu_invalidate(cpu, CODE, AREA);
+-            nc_interp_invalidate(ip, CODE, AREA);
++            nc_cpu_invalidate(cpu, CODE & ~0xFFFu, AREA);
++            nc_interp_invalidate(ip, CODE & ~0xFFFu, AREA);
+         }
+         memcpy(HOST(CODE), code.bytes.data(), code.bytes.size());
+         __builtin___clear_cache((char *)HOST(CODE), (char *)HOST(CODE + code.bytes.size()));
+@@ -1597,6 +1603,14 @@ int main(int argc, char **argv)
+             g_closed = false;
+             close_areas(false);
+         }
++        if (drop) {
++            nc_cpu_invalidate(cpu, (CODE & ~0xFFFu) + 0x1000, 0x1000);
++            memcpy(HOST(DATA), mem0.data(), AREA);
++            memcpy(HOST(STACK), mem0.data() + AREA, AREA);
++            g_faulted = false;
++            nc_frame_save(&f0, &ctx);
++            nc_cpu_run(cpu, &ctx);
++        }
+         NcFrame fa = *nc_cpu_frame(cpu);
+         if (fault_case) {
+             if (!g_faulted) {

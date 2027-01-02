@@ -1,0 +1,44 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Keep large cache drive pieces on disk on small-memory machines
+
+With 2 GiB of RAM or less, 64 KiB pieces of the cache drive go straight to the
+file behind it instead of into memory. The folder tree and files up to 32 KiB
+stay in memory, and the kernel can drop clean file pages instead of swapping.
+
+On a 1 GB RK3326, over 13 scenes of four games: least free RAM 52 -> 244 MB,
+peak swap 681 -> 33 MB, Fable 2 to 5 % faster, the others unchanged.
+
+---
+ native/core/memfs.c | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/native/core/memfs.c b/native/core/memfs.c
+index 00e95184b9..2bb14d658d 100644
+--- a/native/core/memfs.c
++++ b/native/core/memfs.c
+@@ -108,11 +108,23 @@ static struct {
+     uint64_t pieces;            /* taken */
+ } g_slabs = {PTHREAD_MUTEX_INITIALIZER};
+ 
+-/* A slab more leaves the computer an eighth of its memory free */
++/* A slab more leaves the computer an eighth of its memory free; on a
++ * small-memory machine (<= 2 GiB) large pieces go straight to the disk file
++ * so the kernel's page cache can drop them instead of swapping slabs. */
+ static bool memory_spare(void)
+ {
+-    uint64_t total;
++    static int small;           /* 0: unchecked, 1: <= 2 GiB, -1: more */
++    if (small > 0) {
++        return false;
++    }
++    uint64_t total = 0;
+     const uint64_t avail = nc_host_memory(&total);
++    if (!small && total) {
++        small = total <= (2ull << 30) ? 1 : -1;
++        if (small > 0) {
++            return false;
++        }
++    }
+     return !avail || avail > total / 8 + SLAB;
+ }
+ 

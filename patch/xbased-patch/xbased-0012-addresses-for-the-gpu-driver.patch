@@ -1,0 +1,177 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Leave unused guest addresses to the GPU's driver
+
+A Mali-G31's memory has the same address for the CPU and the GPU, whose
+addresses end at 32 or 33 bits. The guest's 4 GiB and the 4 above were all
+reserved; 1.4 GB of them are free now.
+
+---
+ native/core/vm.c | 99 ++++++++++++++++++++++++++++++++++++++++++++++++++------
+ 1 file changed, 89 insertions(+), 10 deletions(-)
+
+diff --git a/native/core/vm.c b/native/core/vm.c
+index 7813755efb..e98e06d364 100644
+--- a/native/core/vm.c
++++ b/native/core/vm.c
+@@ -724,13 +724,6 @@ static void guest_protect(NcVm *vm, uint32_t va, size_t len, int prot)
+ 
+ const char *nc_vm_why;
+ 
+-void nc_vm_reserve_early(void)
+-{
+-#ifdef _WIN32
+-    nc_vmos_reserve_early();
+-#endif
+-}
+-
+ #ifndef _WIN32
+ #ifndef MAP_FIXED_NOREPLACE
+ #define MAP_FIXED_NOREPLACE 0x100000
+@@ -747,6 +740,62 @@ static size_t g_resv_len;
+  * macOS: the run's own (a shared memory object is sized once only). */
+ static int g_ram_fd = -1;
+ 
++#if defined(__linux__) && defined(__aarch64__) && !defined(__ANDROID__)
++/* With guest address 0 at host address 0, the guest addresses nothing is ever
++ * mapped at, left to the GPU's driver: a Mali-G31's memory has the same
++ * address for the CPU and the GPU, whose addresses end soon after 4 GiB. The
++ * rest stay reserved: user space, RAM's window (the hidden memory's end at
++ * 0x90000000), the page tables' self-map, 128 MiB of the system range, the
++ * GPU's window and the devices. */
++#define NC_VM_HOLES 1
++static const struct {
++    uint64_t lo, hi;
++} k_holes[] = {
++    {0x90000000u, 0xC0000000u},
++    {0xC0800000u, 0xD0000000u},
++    {0xD8000000u, 0xF0000000u},
++};
++static bool g_holes;
++#endif
++
++/* Whether guest [va, va + len) reaches an address left to the GPU's driver */
++static bool in_hole(uint32_t va, uint32_t len)
++{
++#ifdef NC_VM_HOLES
++    for (unsigned i = 0; g_holes && i < sizeof(k_holes) / sizeof(k_holes[0]); i++) {
++        if (va < k_holes[i].hi && (uint64_t)va + len > k_holes[i].lo) {
++            return true;
++        }
++    }
++#endif
++    return false;
++}
++
++/* The reservation whole again without access, but for the holes */
++static bool reserve_again(void)
++{
++    uint64_t at = (uintptr_t)g_resv;
++    const uint64_t end = at + g_resv_len;
++    unsigned i = 0;
++    while (at < end) {
++        uint64_t to = end, next = end;
++#ifdef NC_VM_HOLES
++        if (g_holes && i < sizeof(k_holes) / sizeof(k_holes[0])) {
++            to = k_holes[i].lo;
++            next = k_holes[i].hi;
++        }
++#endif
++        i++;    /* (the last piece ends the loop) */
++        (void)i;
++        void *const want = (void *)(uintptr_t)at;
++        if (mmap(want, to - at, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) != want) {
++            return false;
++        }
++        at = next;
++    }
++    return true;
++}
++
+ static bool reserve_guest(NcVm *vm)
+ {
+ #if defined(__aarch64__)
+@@ -782,6 +831,12 @@ static bool reserve_guest(NcVm *vm)
+     } else {
+         vm->reservation = r;
+         vm->base = NULL;
++#ifdef NC_VM_HOLES
++        for (unsigned i = 0; i < sizeof(k_holes) / sizeof(k_holes[0]); i++) {
++            munmap((void *)(uintptr_t)k_holes[i].lo, k_holes[i].hi - k_holes[i].lo);
++        }
++        g_holes = true;
++#else
+         void *const above = (void *)(1ull << 32);
+         void *g = mmap(above, 1ull << 32, PROT_NONE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+@@ -791,6 +846,7 @@ static bool reserve_guest(NcVm *vm)
+             }
+             nc_log("xbased-native", "vm: the 4 GiB above the guest's aren't free to keep empty");
+         }
++#endif
+     }
+ #else
+     /* The guest's 4 GiB at host address 0 (the translator runs guest code
+@@ -833,6 +889,21 @@ static bool reserve_guest(NcVm *vm)
+ }
+ #endif
+ 
++void nc_vm_reserve_early(void)
++{
++#ifdef _WIN32
++    nc_vmos_reserve_early();
++#elif defined(NC_VM_HOLES)
++    /* before the GPU's driver, which would take some of the low 4 GiB
++     * outside the holes, and the guest's memory would go elsewhere */
++    NcVm vm;
++    memset(&vm, 0, sizeof(vm));
++    if (!g_resv) {
++        reserve_guest(&vm);
++    }
++#endif
++}
++
+ bool nc_vm_init(NcVm *vm, uint32_t ram_size)
+ {
+     memset(vm, 0, sizeof(*vm));
+@@ -938,6 +1009,12 @@ static bool map_at(NcVm *vm, uint32_t va, uint32_t pa, uint32_t at, uint32_t len
+         nc_log("xbased-native", "vm: bad map va=%08x pa=%08x len=%x", va, pa, len);
+         return false;
+     }
++#ifndef _WIN32
++    if (in_hole(va, len)) {
++        nc_log("xbased-native", "vm: map va=%08x len=%x: not the guest's", va, len);
++        return false;
++    }
++#endif
+ #ifdef _WIN32
+     if (!nc_vmos_map(vm, va, at, len)) {
+         return false;
+@@ -1195,6 +1272,9 @@ bool nc_vm_unmap(NcVm *vm, uint32_t va, uint32_t len)
+         return false;
+     }
+ #else
++    if (in_hole(va, len)) {
++        return false;                   /* nothing was mapped there */
++    }
+     void *want = vm->base + va;
+ #ifdef NC_VM_GROUPS
+     if (!grp_on() && mmap(want, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1,
+@@ -1302,7 +1382,7 @@ bool nc_vm_guest_ro_has(const NcVm *vm, uint32_t va)
+ bool nc_vm_device_page(NcVm *vm, uint32_t va, uint32_t off, uint32_t value)
+ {
+     void *const want = nc_vm_host(vm, va);
+-    if ((uint64_t)va + NC_PAGE > (1ull << 32) ||
++    if ((uint64_t)va + NC_PAGE > (1ull << 32) || in_hole(va, NC_PAGE) ||
+         mmap(want, NC_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != want) {
+         return false;
+     }
+@@ -2742,8 +2822,7 @@ void nc_vm_end(NcVm *vm)
+         munmap(vm->own, (size_t)vm->own_len * g_nc_grp);
+     }
+ #endif
+-    if (g_resv && mmap(g_resv, g_resv_len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) !=
+-                      (void *)g_resv) {
++    if (g_resv && !reserve_again()) {
+         nc_log("xbased-native", "vm: the guest's address space couldn't be emptied: %s", strerror(errno));
+     }
+     if (g_ram_fd >= 0) {

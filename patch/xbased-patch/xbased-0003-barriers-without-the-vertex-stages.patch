@@ -1,0 +1,103 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Name only the stages that use an image in its barriers
+
+With all stages named, a tile-based GPU finishes the pixels of one render pass
+before it starts on the vertices of the next.
+
+---
+ hw/xbox/hle/vk/back.c | 13 ++++++++++---
+ hw/xbox/hle/vk/surf.c | 48 ++++++++++++++++++++++++++++++++++++++++++++----
+ 2 files changed, 54 insertions(+), 7 deletions(-)
+
+diff --git a/hw/xbox/hle/vk/back.c b/hw/xbox/hle/vk/back.c
+index 5847725167..30a001b256 100644
+--- a/hw/xbox/hle/vk/back.c
++++ b/hw/xbox/hle/vk/back.c
+@@ -666,12 +666,19 @@ static VkCommandBuffer cb_get(void)
+         {   /* Earlier submissions' writes before this one's commands: a frame
+              * split by a kick resumes its pass here and loads the attachments
+              * the last submission stored. Submission order orders execution,
+-             * not memory. */
++             * not memory. The vertex stages are left out: they read what the
++             * CPU wrote, and including them would make this frame's vertex
++             * work wait for the last one's pixels. */
++            const VkPipelineStageFlags2 st =
++                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
++                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
++                VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
++                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+             VkMemoryBarrier2 mb = {
+                 .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+-                .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++                .srcStageMask = st,
+                 .srcAccessMask = hle_any_write(),
+-                .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++                .dstStageMask = st,
+                 .dstAccessMask = hle_any_read() | hle_any_write() };
+             VkDependencyInfo di = {
+                 .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+diff --git a/hw/xbox/hle/vk/surf.c b/hw/xbox/hle/vk/surf.c
+index d3014dbfb2..7ca618030d 100644
+--- a/hw/xbox/hle/vk/surf.c
++++ b/hw/xbox/hle/vk/surf.c
+@@ -764,16 +764,56 @@ static bool reads_itself(VkImageLayout l)
+            l == VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR;
+ }
+ 
++/* What uses an image in a layout: never the vertex stages, which read only
++ * buffers. A barrier that names them too (ALL_COMMANDS) makes a tile-based
++ * GPU finish the pixels of all earlier passes before the next pass's vertex
++ * work starts, and the two never overlap. */
++static VkPipelineStageFlags2 layout_stages(VkImageLayout l, VkAccessFlags2 *wr, VkAccessFlags2 *rd)
++{
++    const VkPipelineStageFlags2 zs = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
++                                     VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
++    switch (l) {
++    case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
++        *wr = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
++        *rd = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
++        return VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
++    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
++        *wr = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
++        *rd = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
++        return zs;
++    case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
++        *wr = 0;
++        *rd = VK_ACCESS_2_SHADER_READ_BIT;
++        return VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
++    case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
++        *wr = 0;
++        *rd = VK_ACCESS_2_TRANSFER_READ_BIT;
++        return VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++    case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
++        *wr = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++        *rd = 0;
++        return VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++    default:                            /* UNDEFINED, GENERAL, local read: any of them */
++        *wr = VK_ACCESS_2_MEMORY_WRITE_BIT;
++        *rd = VK_ACCESS_2_MEMORY_READ_BIT;
++        return VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | zs |
++               VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++    }
++}
++
+ static void barrier_range(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect,
+                           VkImageLayout from, VkImageLayout to, uint32_t level,
+                           uint32_t nlevels, uint32_t layer, uint32_t nlayers)
+ {
++    VkAccessFlags2 swr, srd, dwr, drd;
++    VkPipelineStageFlags2 src = layout_stages(from, &swr, &srd);
++    VkPipelineStageFlags2 dst = layout_stages(to, &dwr, &drd);
+     VkImageMemoryBarrier2 b = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+-        .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+-        .srcAccessMask = hle_any_write(),
+-        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+-        .dstAccessMask = hle_any_read() | hle_any_write(),
++        .srcStageMask = src,
++        .srcAccessMask = swr,
++        .dstStageMask = dst,
++        .dstAccessMask = dwr | drd,
+         .oldLayout = from, .newLayout = to,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,

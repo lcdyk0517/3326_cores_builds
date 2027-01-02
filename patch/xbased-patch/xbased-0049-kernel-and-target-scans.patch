@@ -1,0 +1,240 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Shorten the scans of kernel threads and texture targets
+
+Look only at the threads that exist instead of all 128 places, and read the time
+only when it is needed. Look up guest memory once per run of packets in
+fl_count(), and let a small filter tell which textures can't be render targets
+at all. Halo is 3 % faster on an RK3326.
+
+---
+ hw/xbox/hle/pb/pbdraw.c | 48 ++++++++++++++++++++++++++++++++++------------
+ hw/xbox/hle/pb/pbmode.c |  5 ++++-
+ native/kernel/ke.c      | 51 ++++++++++++++++++++++++++++++++-----------------
+ native/kernel/ps.c      |  5 +++--
+ 4 files changed, 76 insertions(+), 33 deletions(-)
+
+diff --git a/hw/xbox/hle/pb/pbdraw.c b/hw/xbox/hle/pb/pbdraw.c
+index 35332eaf58..c97220c069 100644
+--- a/hw/xbox/hle/pb/pbdraw.c
++++ b/hw/xbox/hle/pb/pbdraw.c
+@@ -335,6 +335,7 @@ static struct {
+     PbObj objs[MAX_ALL_OBJS];
+     unsigned nobjs;
+     uint16_t obj_ht[OBJ_HT];            /* id -> objs[] index + 1 (0 empty) */
++    uint64_t obj_pa_bloom[4];           /* 256-bit Bloom filter of objs[].d.pa */
+     bool obj_ht_dirty;
+     uint32_t made;                      /* the object last made (evict_slot) */
+     uint64_t binds;                     /* targets bound (PbObj.bound's clock) */
+@@ -1301,9 +1302,13 @@ static uint32_t object_view(uint32_t pa, uint32_t xfmt, uint32_t alt, uint32_t p
+ 
+ static const HleSurfDesc *object_desc(uint32_t id);
+ 
++static inline uint32_t obj_pa_h1(uint32_t pa) { return ((pa >> 6) * 2654435761u) >> 24; }
++static inline uint32_t obj_pa_h2(uint32_t pa) { return ((pa >> 6) * 2246822519u) >> 24; }
++
+ static void obj_ht_rebuild(void)
+ {
+     memset(g_pd.obj_ht, 0, sizeof(g_pd.obj_ht));
++    memset(g_pd.obj_pa_bloom, 0, sizeof(g_pd.obj_pa_bloom));
+     for (unsigned i = 0; i < g_pd.nobjs; i++) {
+         const uint32_t id = g_pd.objs[i].id;
+         if (!id) {
+@@ -1314,10 +1319,27 @@ static void obj_ht_rebuild(void)
+             h = (h + 1) & (OBJ_HT - 1);
+         }
+         g_pd.obj_ht[h] = (uint16_t)(i + 1);
++        const uint32_t pa = g_pd.objs[i].d.pa;
++        const uint32_t h1 = obj_pa_h1(pa), h2 = obj_pa_h2(pa);
++        g_pd.obj_pa_bloom[h1 >> 6] |= 1ull << (h1 & 63);
++        g_pd.obj_pa_bloom[h2 >> 6] |= 1ull << (h2 & 63);
+     }
+     g_pd.obj_ht_dirty = false;
+ }
+ 
++static inline bool obj_pa_maybe(uint32_t pa)
++{
++    if (!g_pd.nobjs) {
++        return false;
++    }
++    if (__builtin_expect(g_pd.obj_ht_dirty, 0)) {
++        obj_ht_rebuild();
++    }
++    const uint32_t h1 = obj_pa_h1(pa), h2 = obj_pa_h2(pa);
++    return ((g_pd.obj_pa_bloom[h1 >> 6] >> (h1 & 63)) & 1) &&
++           ((g_pd.obj_pa_bloom[h2 >> 6] >> (h2 & 63)) & 1);
++}
++
+ static PbObj *obj_of(uint32_t id)
+ {
+     if (!id || !g_pd.nobjs) {
+@@ -5908,19 +5930,21 @@ static uint32_t texture(unsigned s, bool *unset, bool *lin, bool *zcol)
+     const uint32_t sw = fi && !(fi->flags & HLE_FI_LIN) ? 1u << ((fmt >> 20) & 0xF) : 0;
+     const uint32_t sh = sw ? 1u << ((fmt >> 24) & 0xF) : 0;
+     bool passed = false;                    /* a target whose memory the texture reads instead (rows_of_mem) */
+-    for (unsigned i = 0; !dxt && i < g_pd.nobjs; i++) {
+-        PbObj *o = &g_pd.objs[i];
+-        const HleFmtInfo *oi = o->d.pa == pa && !o->owner &&
+-                               !(o->d.parent && (sw > o->d.w || sh > o->d.h)) ? hle_fmt_info(o->d.xfmt) : NULL;
+-        if (!oi || !!(oi->flags & HLE_FI_DEPTH) != want_depth || (best && o->bound <= best->bound) ||
+-            (!want_depth && tex_mem_newer(o, lin_pitch, lin_h))) {
+-            continue;
+-        }
+-        if (!want_depth && (!lin_rows || o->d.pitch != lin_pitch) && rows_of_mem(o)) {
+-            passed = true;
+-            continue;
++    if (!dxt && obj_pa_maybe(pa)) {
++        for (unsigned i = 0; i < g_pd.nobjs; i++) {
++            PbObj *o = &g_pd.objs[i];
++            const HleFmtInfo *oi = o->d.pa == pa && !o->owner &&
++                                   !(o->d.parent && (sw > o->d.w || sh > o->d.h)) ? hle_fmt_info(o->d.xfmt) : NULL;
++            if (!oi || !!(oi->flags & HLE_FI_DEPTH) != want_depth || (best && o->bound <= best->bound) ||
++                (!want_depth && tex_mem_newer(o, lin_pitch, lin_h))) {
++                continue;
++            }
++            if (!want_depth && (!lin_rows || o->d.pitch != lin_pitch) && rows_of_mem(o)) {
++                passed = true;
++                continue;
++            }
++            best = o;
+         }
+-        best = o;
+     }
+     /* A linear texture: the target its rows are (rows_at: its pitch, at
+      * least its size, the one written last), unless that one's memory is
+diff --git a/hw/xbox/hle/pb/pbmode.c b/hw/xbox/hle/pb/pbmode.c
+index 6471e56af8..4242b8218d 100644
+--- a/hw/xbox/hle/pb/pbmode.c
++++ b/hw/xbox/hle/pb/pbmode.c
+@@ -2115,8 +2115,11 @@ bool hle_pb_frame_coming(int64_t ns)
+ static bool fl_count(uint32_t base, uint32_t limit, uint32_t *at, uint32_t put, uint32_t *ends)
+ {
+     uint32_t pos = *at;
++    const uint8_t *const ram = limit < 0xFFFFFFFCu ? hle_pa_ptr(base, limit + 4) : NULL;
+     for (unsigned guard = 0; pos != put; guard++) {
+-        const uint32_t *wp = guard < 262144 && pos <= limit ? (const uint32_t *)hle_pa_ptr(base + pos, 4) : NULL;
++        const uint32_t *wp = guard < 262144 && pos <= limit
++            ? (ram ? (const uint32_t *)(ram + pos) : (const uint32_t *)hle_pa_ptr(base + pos, 4))
++            : NULL;
+         if (!wp) {
+             return false;
+         }
+diff --git a/native/kernel/ke.c b/native/kernel/ke.c
+index f6d61a1547..4427a4d1d9 100644
+--- a/native/kernel/ke.c
++++ b/native/kernel/ke.c
+@@ -623,9 +623,10 @@ static uint64_t g_frame_hold_end;       /* ... the last one's (the kernel's time
+ 
+ static uint64_t check_waits(NcKernel *k, int inc, bool timeouts)
+ {
+-    const uint64_t now = nc_ke_now_ns();
++    uint64_t now = 0;
+     uint64_t earliest = 0;
+-    for (unsigned i = 0; i < NC_MAX_THREADS; i++) {
++    const unsigned hi = k->threads_hi;
++    for (unsigned i = 0; i < hi; i++) {
+         NcThread *t = &k->threads[i];
+         if (t->state != NC_T_WAITING || t->suspend) {
+             continue;
+@@ -647,14 +648,19 @@ static uint64_t check_waits(NcKernel *k, int inc, bool timeouts)
+              * thread was between two instructions, its registers stay */
+             if (__atomic_load_n(&g_frame_flips, __ATOMIC_ACQUIRE) != t->wait.flip_seq) {
+                 t->state = NC_T_READY;
+-            } else if (now >= t->wait.deadline_ns) {
+-                if (t == g_flip_hold_thread) {
+-                    t->state = NC_T_READY;
+-                } else if (now < g_frame_hold_end && hle_pb_frame_coming(FRAME_HOLD_MAX_NS)) {
+-                    t->wait.deadline_ns = now + FRAME_HOLD_LOOK_NS;
+-                } else {
+-                    t->state = NC_T_READY;
+-                    __atomic_add_fetch(&g_frame_timeouts, 1, __ATOMIC_RELEASE);
++            } else {
++                if (!now) {
++                    now = nc_ke_now_ns();
++                }
++                if (now >= t->wait.deadline_ns) {
++                    if (t == g_flip_hold_thread) {
++                        t->state = NC_T_READY;
++                    } else if (now < g_frame_hold_end && hle_pb_frame_coming(FRAME_HOLD_MAX_NS)) {
++                        t->wait.deadline_ns = now + FRAME_HOLD_LOOK_NS;
++                    } else {
++                        t->state = NC_T_READY;
++                        __atomic_add_fetch(&g_frame_timeouts, 1, __ATOMIC_RELEASE);
++                    }
+                 }
+             }
+             if (t->state == NC_T_WAITING && (!earliest || t->wait.deadline_ns < earliest)) {
+@@ -663,11 +669,18 @@ static uint64_t check_waits(NcKernel *k, int inc, bool timeouts)
+             if (t->state == NC_T_READY && t == g_flip_hold_thread) {
+                 g_flip_hold_thread = NULL;
+             }
+-        } else if (timeouts && t->wait.deadline_ns && now >= t->wait.deadline_ns) {
+-            /* A delay ends successfully; a wait times out. */
+-            nc_context_set_gpr(&t->ctx, NC_EAX, t->wait.count ? NC_STATUS_TIMEOUT : NC_STATUS_SUCCESS);
+-            t->state = NC_T_READY;
+-            nc_ps_boost_spend(k, t, NC_WAIT_COST_NS);
++        } else if (timeouts && t->wait.deadline_ns) {
++            if (!now) {
++                now = nc_ke_now_ns();
++            }
++            if (now >= t->wait.deadline_ns) {
++                /* A delay ends successfully; a wait times out. */
++                nc_context_set_gpr(&t->ctx, NC_EAX, t->wait.count ? NC_STATUS_TIMEOUT : NC_STATUS_SUCCESS);
++                t->state = NC_T_READY;
++                nc_ps_boost_spend(k, t, NC_WAIT_COST_NS);
++            } else if (!earliest || t->wait.deadline_ns < earliest) {
++                earliest = t->wait.deadline_ns;
++            }
+         } else if (t->wait.deadline_ns && (!earliest || t->wait.deadline_ns < earliest)) {
+             earliest = t->wait.deadline_ns;
+         }
+@@ -773,7 +786,8 @@ bool nc_ke_flip_hold(NcKernel *k, uint32_t seq, uint64_t max_ns)
+ static void signaled(NcKernel *k, int inc)
+ {
+     check_waits(k, inc, false);         /* (more may be signaled yet: the timeouts later) */
+-    for (unsigned i = 0; i < NC_MAX_THREADS; i++) {
++    const unsigned hi = k->threads_hi;
++    for (unsigned i = 0; i < hi; i++) {
+         if (k->threads[i].state == NC_T_READY && k->current &&
+             nc_thread_prio(&k->threads[i]) > nc_thread_prio(k->current)) {
+             k->resched = true;
+@@ -1727,13 +1741,14 @@ static uint64_t KeDelayExecutionThread(NcKernel *k, NcFrame *f, const uint32_t *
+          * D3D waiting on a busy GPU) waits for the next interrupt on the
+          * host, 20 us at a time. Sleeping from the first call made every
+          * short GPU wait 100 us or more. */
+-        const uint64_t now = nc_ke_now_ns();
++        uint64_t now = nc_ke_now_ns();
+         const bool spinning = !k->resched && g_delay.last == cur && now - g_delay.last_ns < 20000;
+         if (!spinning) {
+             g_delay.spin_since = now;
+         } else if (now - g_delay.spin_since > 1000000) {
+             nc_irq_idle_wait(0, 20000);
+             nc_ke_update_time(k);
++            now = nc_ke_now_ns();
+         } else {
+ #if defined(__aarch64__)
+             /* Polling: a pause of a few ISBs (a fraction of a microsecond)
+@@ -1745,7 +1760,7 @@ static uint64_t KeDelayExecutionThread(NcKernel *k, NcFrame *f, const uint32_t *
+ #endif
+         }
+         g_delay.last = cur;
+-        g_delay.last_ns = nc_ke_now_ns();
++        g_delay.last_ns = now;
+     }
+     return st;
+ }
+diff --git a/native/kernel/ps.c b/native/kernel/ps.c
+index 640eaa2051..d3eb30b0aa 100644
+--- a/native/kernel/ps.c
++++ b/native/kernel/ps.c
+@@ -613,8 +613,9 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
+         if (k->resume_first && k->resume_first->state == NC_T_READY && !k->in_isr) {
+             next = k->resume_first;
+         } else {
+-            for (unsigned n = 0; n < NC_MAX_THREADS; n++) {
+-                NcThread *t = &k->threads[(start + n) % NC_MAX_THREADS];
++            const unsigned hi = k->threads_hi;
++            for (unsigned n = 0; n < hi; n++) {
++                NcThread *t = &k->threads[(start + n) % hi];
+                 if (t->state != NC_T_READY || t->suspend || t == k->yield_from) {
+                     continue;
+                 }

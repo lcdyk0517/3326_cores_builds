@@ -1,0 +1,331 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Keep the seldom run parts of translated code away from the rest
+
+The code that runs often lies close together then. A slow processor waits about
+a third of its time for code that its small instruction cache hasn't.
+
+---
+ native/cpu/a64/jit.cpp       | 137 +++++++++++++++++++++++++++++++++++++++----
+ native/cpu/a64/jit.h         |   6 ++
+ native/cpu/a64/keep.cpp      |   7 ++-
+ native/cpu/a64/translate.cpp |   3 +-
+ 4 files changed, 140 insertions(+), 13 deletions(-)
+
+diff --git a/native/cpu/a64/jit.cpp b/native/cpu/a64/jit.cpp
+index 017848250e..6696dc6fca 100644
+--- a/native/cpu/a64/jit.cpp
++++ b/native/cpu/a64/jit.cpp
+@@ -95,6 +95,9 @@ struct NcCpu {
+     size_t region_len = 0;
+     L1Entry *l1 = nullptr;
+     uint32_t *stub_base = nullptr, *code_begin = nullptr, *code_p = nullptr, *code_end = nullptr;
++    /* The code in parts a B.cond reaches across: blocks from its start on,
++     * their seldom run code (Block::cold) from its end down to `floor` */
++    uint32_t *part = nullptr, *part_end = nullptr, *floor = nullptr;
+     Stubs st {};
+     uint32_t *s_resume = nullptr;
+     uint8_t *shadow_map = nullptr;
+@@ -135,7 +138,7 @@ namespace a64jit {
+ 
+ Runtime runtime_of(NcCpu *cpu)
+ {
+-    return {&cpu->st, &cpu->cfg, cpu->fs_base, cpu->js, cpu->code_p, cpu->code_end, &cpu->dec, cpu->afp, cpu->flagm, cpu->flagm2, cpu->frint, cpu->order, cpu->diag, cpu->max_insns};
++    return {&cpu->st, &cpu->cfg, cpu->fs_base, cpu->js, cpu->code_p, cpu->floor, &cpu->dec, cpu->afp, cpu->flagm, cpu->flagm2, cpu->frint, cpu->order, cpu->diag, cpu->max_insns};
+ }
+ 
+ void runtime_commit(NcCpu *cpu, uint32_t *code_p)
+@@ -341,6 +344,108 @@ static void chain(const Exit &e, const void *code)
+     }
+ }
+ 
++constexpr size_t PART = (1u << 20) / 4;
++
++/* the part of the code buffer at p begun */
++static void part_begin(NcCpu *cpu, uint32_t *p)
++{
++    cpu->part = cpu->code_p = p;
++    cpu->part_end = cpu->floor = p + std::min(PART, (size_t)(cpu->code_end - p));
++}
++
++/* The next part, when this one hasn't room for a block any more. */
++static void part_room(NcCpu *cpu)
++{
++    if ((size_t)(cpu->floor - cpu->code_p) < CODE_ROOM && (size_t)(cpu->code_end - cpu->part_end) >= CODE_ROOM) {
++        part_begin(cpu, cpu->part_end);
++    }
++}
++
++/* A block's seldom run code away from the rest, which lies close to the next
++ * block's then: a slow processor waits a third of its time for code its small
++ * cache hasn't. */
++static void put_cold(NcCpu *cpu, Block *b)
++{
++    b->cold = b->cold_end = cpu->floor;
++    const size_t hot = b->cold_at, all = (size_t)(b->code_end - b->code);
++    if (!hot || hot >= all) {
++        b->cold_at = 0;
++        return;
++    }
++    const size_t n = all - hot;
++    uint32_t *const from = b->code + hot, *const to = cpu->floor - n;
++    const ptrdiff_t by = to - from;
++    /* a branch's offset in instructions: false, none of these */
++    auto offset = [](uint32_t w, int32_t &d) {
++        if ((w & 0x7C000000u) == 0x14000000u) {
++            d = (int32_t)(w << 6) >> 6;
++        } else if ((w & 0xFE000000u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u) {
++            d = (int32_t)(w << 8) >> 13;
++        } else if ((w & 0x7E000000u) == 0x36000000u) {
++            d = (int32_t)(w << 13) >> 18;
++        } else {
++            return false;
++        }
++        return true;
++    };
++    for (size_t i = 0; i < all; i++) {
++        const uint32_t w = b->code[i];
++        int32_t d;
++        const bool br = offset(w, d);
++        const bool leaves = br && ((ptrdiff_t)i + d >= (ptrdiff_t)hot && (ptrdiff_t)i + d < (ptrdiff_t)all) != (i >= hot);
++        /* (a TBZ across reaches 32 KiB only; an ADR's or ADRP's address is from where it is) */
++        if ((leaves && (w & 0x7E000000u) == 0x36000000u) || (i >= hot && (w & 0x1F000000u) == 0x10000000u)) {
++            b->cold_at = 0;
++            return;
++        }
++    }
++    memmove(to, from, 4 * n);
++    for (size_t i = 0; i < all; i++) {
++        uint32_t *const p = i < hot ? b->code + i : to + (i - hot);
++        int32_t d;
++        if (!offset(*p, d)) {
++            continue;
++        }
++        const ptrdiff_t at = (ptrdiff_t)i + d;
++        const bool cold = at >= (ptrdiff_t)hot && at < (ptrdiff_t)all;
++        if (cold != (i >= hot)) {
++            Asm::patch(p, b->code + at + (cold ? by : 0));
++        }
++    }
++    auto moved = [&](uint32_t *&p) {
++        if (p >= from && p < b->code_end) {
++            p += by;
++        }
++    };
++    moved(b->pc_fail);
++    for (Exit &e : b->exits) {
++        moved(e.site);
++        moved(e.stub);
++        moved(e.tramp);
++    }
++    b->code_end = from;
++    b->cold = cpu->floor = to;
++    b->cold_end = to + n;
++    cpu->code_p = (uint32_t *)(((uintptr_t)from + 15) & ~(uintptr_t)15);
++}
++
++/* A place in the block (Block::cold_at) and its address */
++static uint32_t place_of(const Block *b, uintptr_t pc)
++{
++    return pc >= (uintptr_t)b->cold && pc < (uintptr_t)b->cold_end ? 4 * b->cold_at + (uint32_t)(pc - (uintptr_t)b->cold)
++                                                                   : (uint32_t)(pc - (uintptr_t)b->code);
++}
++
++static const uint32_t *insn_of(const Block *b, size_t i)
++{
++    return b->cold_at && i >= b->cold_at ? b->cold + (i - b->cold_at) : b->code + i;
++}
++
++static size_t insns_of(const Block *b)
++{
++    return (size_t)(b->code_end - b->code) + (size_t)(b->cold_end - b->cold);
++}
++
+ static void free_all_blocks(NcCpu *cpu)
+ {
+     for (Block *b : cpu->by_host) {
+@@ -362,7 +467,7 @@ static void flush_all(NcCpu *cpu)
+     JitWritable w;
+     free_all_blocks(cpu);
+     l1_clear(cpu);
+-    cpu->code_p = cpu->code_begin;
++    part_begin(cpu, cpu->code_begin);
+     cpu->js->shadow_reset = 1; /* the return predictions point into what went */
+     cpu->flushes++;
+     nc_log("xbased-native", "cpu: translation buffer flushed (%llu so far)", (unsigned long long)cpu->flushes);
+@@ -456,6 +561,7 @@ static Block *translate(NcCpu *cpu, uint32_t eip, bool bypass, bool variant = fa
+     JitWritable w;
+     const uint64_t t0 = nc_cpu_host_cycles();
+     g_ok_page = UINT64_MAX;
++    part_room(cpu);
+     Block *b = cpu->keep ? keep_find(cpu->keep, cpu, eip, bypass) : nullptr;
+     const bool kept = b;
+     b = b ? b : translate_block(cpu, eip, bypass);
+@@ -482,7 +588,9 @@ static Block *translate(NcCpu *cpu, uint32_t eip, bool bypass, bool variant = fa
+         fputc('\n', stderr);
+     }
+ #endif
++    put_cold(cpu, b);
+     __builtin___clear_cache((char *)b->code, (char *)b->code_end);
++    __builtin___clear_cache((char *)b->cold, (char *)b->cold_end);
+     cpu->by_host.push_back(b);
+     if (b->probe) {
+         cpu->probes++;
+@@ -995,9 +1103,19 @@ static bool build_stubs(NcCpu *cpu)
+ 
+ static Block *block_at_host(NcCpu *cpu, uintptr_t pc)
+ {
+-    if (pc < (uintptr_t)cpu->code_begin || pc >= (uintptr_t)cpu->code_p) {
++    if (pc < (uintptr_t)cpu->code_begin || pc >= (uintptr_t)cpu->part_end) {
+         return nullptr;
+     }
++    /* the blocks of its part: their code upwards, what was put away downwards */
++    const uintptr_t part = (uintptr_t)(cpu->code_begin + (pc - (uintptr_t)cpu->code_begin) / 4 / PART * PART);
++    auto from = std::lower_bound(cpu->by_host.begin(), cpu->by_host.end(), part,
++                                 [](const Block *b, uintptr_t v) { return (uintptr_t)b->code < v; });
++    auto to = std::lower_bound(from, cpu->by_host.end(), part + 4 * PART,
++                               [](const Block *b, uintptr_t v) { return (uintptr_t)b->code < v; });
++    if (from != to && pc >= (uintptr_t)(*(to - 1))->cold) {
++        auto it = std::lower_bound(from, to, pc, [](const Block *b, uintptr_t v) { return (uintptr_t)b->cold > v; });
++        return it != to && pc < (uintptr_t)(*it)->cold_end ? *it : nullptr;
++    }
+     auto it = std::upper_bound(cpu->by_host.begin(), cpu->by_host.end(), pc,
+                                [](uintptr_t v, const Block *b) { return v < (uintptr_t)b->code; });
+     if (it == cpu->by_host.begin()) {
+@@ -1009,7 +1127,7 @@ static Block *block_at_host(NcCpu *cpu, uintptr_t pc)
+ 
+ static const InsnMap *insn_at(const Block *b, uintptr_t pc)
+ {
+-    const uint32_t off = (uint32_t)(pc - (uintptr_t)b->code);
++    const uint32_t off = place_of(b, pc);
+     const InsnMap *best = nullptr;
+     for (const InsnMap &m : b->map) {
+         if (m.host_off <= off) {
+@@ -1418,6 +1536,7 @@ extern "C" NcCpu *nc_cpu_create(const NcCpuConfig *cfg, uint32_t fs_base)
+     cpu->code_begin = cpu->code_p = (uint32_t *)(cpu->region + L1_BYTES + STUB_BYTES);
+ #endif
+     cpu->code_end = (uint32_t *)(cpu->region + cpu->region_len);
++    part_begin(cpu, cpu->code_begin);
+ 
+     void *jsm = nullptr;
+     if (posix_memalign(&jsm, 64, sizeof(JitState))) {
+@@ -1717,7 +1836,7 @@ extern "C" uint32_t nc_cpu_guest_eip_at(NcCpu *cpu, uintptr_t host_pc)
+     Block *b = block_at_host(cpu, host_pc);
+     if (b && !b->was.empty()) {
+         /* an access, which may be away from its instruction's others */
+-        const uint32_t off = (uint32_t)(host_pc - (uintptr_t)b->code);
++        const uint32_t off = place_of(b, host_pc);
+         for (const FaultPoint &p : b->faults) {
+             if (p.host_off == off) {
+                 return p.eip;
+@@ -1747,7 +1866,7 @@ static const FaultPoint *fault_point(NcCpu *cpu, uintptr_t pc, Block **block)
+     if (!b) {
+         return nullptr;
+     }
+-    const uint32_t off = (uint32_t)(pc - (uintptr_t)b->code);
++    const uint32_t off = place_of(b, pc);
+     auto fp = std::lower_bound(b->faults.begin(), b->faults.end(), off,
+                                [](const FaultPoint &p, uint32_t v) { return p.host_off < v; });
+     *block = b;
+@@ -1791,7 +1910,7 @@ static uint64_t finish_late(NcCpu *cpu, const Block *b, uint32_t at, const NcA64
+     for (size_t i = at + 1; i < b->was.size() && i < at + ORDER_MOST; i++) {
+         const int was = (int)i - b->was[i];
+         if (was < own) {
+-            late[n++] = {was, b->code[i]};
++            late[n++] = {was, *insn_of(b, i)};
+         }
+     }
+     if (!n) {
+@@ -1911,8 +2030,6 @@ extern "C" void nc_cpu_set_code_limit(NcCpu *cpu, size_t bytes)
+ {
+     if (bytes >= (128u << 10) && bytes <= CODE_BYTES) {
+         cpu->code_end = cpu->code_begin + bytes / 4;
+-        if (cpu->code_p > cpu->code_end) {
+-            flush_all(cpu);
+-        }
++        flush_all(cpu);
+     }
+ }
+diff --git a/native/cpu/a64/jit.h b/native/cpu/a64/jit.h
+index f50d48a1c4..29722ac617 100644
+--- a/native/cpu/a64/jit.h
++++ b/native/cpu/a64/jit.h
+@@ -190,6 +190,11 @@ struct Exit {
+ struct Block {
+     uint32_t eip = 0, end = 0;
+     uint32_t *code = nullptr, *code_end = nullptr;
++    /* What of it is seldom run (stubs, special cases), from this instruction
++     * on, 0 none: made behind the rest, then put away from it (jit.cpp
++     * put_cold). Places in the block (map, faults, was) stay as if it wasn't. */
++    uint32_t cold_at = 0;
++    uint32_t *cold = nullptr, *cold_end = nullptr;
+     uint32_t *entry = nullptr;      /* where it's run from: code, or the look at its guest code first (self_check) */
+     bool bypass = false, dead = false, probe = false;
+     bool checked = false;   /* made with its accesses through grp_own (grp_checked) */
+@@ -243,6 +248,7 @@ bool grp_checked(NcCpu *cpu, uint32_t eip);
+ bool page_checked(NcCpu *cpu, uint32_t p);
+ 
+ /* What translate.cpp needs from the runtime (jit.cpp). */
++constexpr size_t CODE_ROOM = 64 * 1024 / 4;     /* instructions there has to be room for, for one more block */
+ struct Runtime {
+     const Stubs *stubs;
+     const NcCpuConfig *cfg;
+diff --git a/native/cpu/a64/keep.cpp b/native/cpu/a64/keep.cpp
+index c22273e08c..adf22d316d 100644
+--- a/native/cpu/a64/keep.cpp
++++ b/native/cpu/a64/keep.cpp
+@@ -414,6 +414,8 @@ static Block *use(NcCpu *cpu, const Runtime &rt, const Rec *r)
+     b->code = b->entry = code;
+     b->code_end = code + r->words;
+     memcpy(code, body, 4u * r->words);
++    b->cold_at = in.u();
++    in.bad |= b->cold_at > r->words;
+     auto place = [&]() -> uint32_t * {
+         const uint32_t w = in.u();
+         in.bad |= w > r->words;
+@@ -497,7 +499,7 @@ Block *keep_find(Keep *k, NcCpu *cpu, uint32_t eip, bool bypass)
+         return nullptr;
+     }
+     const Runtime rt = runtime_of(cpu);
+-    if ((size_t)(rt.code_end - rt.code_p) < 64 * 1024 / 4 + 0x10000) {
++    if ((size_t)(rt.code_end - rt.code_p) < CODE_ROOM) {
+         return nullptr;     /* (translate_block's way with a full buffer) */
+     }
+     for (; it != k->at.end() && it->first == eip; ++it) {
+@@ -519,7 +521,7 @@ void keep_add(Keep *k, NcCpu *cpu, const Block *b)
+ {
+     const Seen &s = g_seen;
+     const size_t words = (size_t)(b->code_end - b->code);
+-    if (!k->running || !s.usable || b->probe || b->checked || b->entry != b->code || words > 0xFFFF ||
++    if (!k->running || !s.usable || b->probe || b->checked || b->entry != b->code || words >= CODE_ROOM ||
+         k->each[b->eip] >= g_keep_each) {
+         return;
+     }
+@@ -559,6 +561,7 @@ void keep_add(Keep *k, NcCpu *cpu, const Block *b)
+     }
+     auto place = [&](const uint32_t *p) { o.u(p ? (uint32_t)(p - b->code) + 1 : 0); };
+     o.u(b->end - b->eip);
++    o.u(b->cold_at);
+     place(b->polled);
+     place(b->body);
+     place(b->pc_fail);
+diff --git a/native/cpu/a64/translate.cpp b/native/cpu/a64/translate.cpp
+index e114f569e6..9aa3b9464f 100644
+--- a/native/cpu/a64/translate.cpp
++++ b/native/cpu/a64/translate.cpp
+@@ -3211,6 +3211,7 @@ bool Translator::run()
+             }
+         }
+         /* cold paths and stubs after the code */
++        b->cold_at = own_check ? 0 : (uint32_t)(a.p - start);
+         if (poll) {
+             Asm::patch(poll, a.p);
+             a.movi(0, b->eip);
+@@ -3339,7 +3340,7 @@ bool Translator::self_check()
+ Block *translate_block(NcCpu *cpu, uint32_t eip, bool bypass)
+ {
+     Runtime rt = runtime_of(cpu);
+-    if ((size_t)(rt.code_end - rt.code_p) < 64 * 1024 / 4) {
++    if ((size_t)(rt.code_end - rt.code_p) < CODE_ROOM) {
+         return nullptr;
+     }
+     Block *b = new Block();

@@ -1,0 +1,52 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Fill a 4:3 screen in the games with 10x11 pixels
+
+Burnout 3 had black all round it on a handheld: a tenth of the width, and the
+16 lines at the top and the bottom that such games leave blank. Automatic fills
+the screen now, as it did for a 16:9 picture, 3% off the proportions. 4:3 keeps
+them exact.
+
+---
+ native/app/present.c | 9 ++++++---
+ tests/hle/test_fit.c | 7 +++++++
+ 2 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/native/app/present.c b/native/app/present.c
+index 816b7a8a65..5167e780fd 100644
+--- a/native/app/present.c
++++ b/native/app/present.c
+@@ -270,10 +270,13 @@ static HleFitIn fit_in(uint32_t fw, uint32_t fh, uint32_t ww, uint32_t wh)
+      * Grand Theft Auto San Andreas's round map an ellipse (#754). A 16:9
+      * title's fills the shape in Automatic all the same, in proportion: the
+      * black beside it was past the edges of a widescreen TV, and on a 16:9
+-     * screen Burnout 3 had bars all round. Not when the picture is
+-     * stretched, or set to 16:9 whatever the title draws. */
++     * screen Burnout 3 had bars all round. So does a 4:3 title's in
++     * Automatic: on a handheld's 4:3 screen the same bars took a tenth of
++     * it, where 16 blank lines at the top and the bottom make room for all
++     * but 3 % of the width; 4:3 keeps the exact pixels. Not when the picture
++     * is stretched, or set to 16:9 whatever the title draws. */
+     in.narrow = m && reg >= 0x0F && reg <= 0x12 && (g_aspect == NC_ASPECT_AUTO || g_aspect == NC_ASPECT_4_3);
+-    in.fill = in.narrow && wide;
++    in.fill = in.narrow && g_aspect == NC_ASPECT_AUTO;
+     return in;
+ }
+ 
+diff --git a/tests/hle/test_fit.c b/tests/hle/test_fit.c
+index b5b2cb137f..9aa0f1f445 100644
+--- a/tests/hle/test_fit.c
++++ b/tests/hle/test_fit.c
+@@ -104,6 +104,13 @@ static void test_fill(void)
+     check_seen(&f, 0, 0, 640, 480);
+     NEAR(wide_of(&in, f.sight), 1280, 0.1);
+     NEAR(tall_of(&in, f.sight), 1280 / (WIDE * 10 / 11), 0.1);
++    /* a 4:3 title's on a 4:3 screen: no bar either */
++    in = in_of(640, 480, TV);
++    in.narrow = in.fill = true;
++    hle_fit(&in, &f);
++    check_seen(&f, 0, 16, 640, 464);
++    NEAR(wide_of(&in, f.sight), 640, 0.1);
++    NEAR(tall_of(&in, f.sight), 480, 0.1);
+     /* wider than 16:9: the same picture as on a 16:9 one, bars beside it */
+     in = in_of(3440, 1440, WIDE);
+     in.narrow = in.fill = true;

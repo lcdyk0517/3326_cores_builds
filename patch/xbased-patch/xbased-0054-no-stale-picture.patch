@@ -1,0 +1,33 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Never show a buffer whose frame was left out to keep the speed
+
+The display start can come before the swap of a frame that was left out, as such
+a frame takes no time to decode. The buffer still held an older picture, which
+was presented, and the swap showed it once more.
+
+---
+ hw/xbox/hle/pb/pbdraw.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/hw/xbox/hle/pb/pbdraw.c b/hw/xbox/hle/pb/pbdraw.c
+index c97220c069..14141c0327 100644
+--- a/hw/xbox/hle/pb/pbdraw.c
++++ b/hw/xbox/hle/pb/pbdraw.c
+@@ -3531,7 +3531,16 @@ void hle_pbd_display(uint32_t pa, bool flip)
+      * each frame was presented twice. */
+     PbObj *o = obj_of(id);
+     coh_shown(o);
+-    if (!rt_cpu_sync(id) && id == g_pd.shown_id && o && o->written == g_pd.shown_written) {
++    const bool cpu = rt_cpu_sync(id);
++    if (!cpu && id == g_pd.shown_id && o && o->written == g_pd.shown_written) {
++        g_pd.display_repeats++;
++        return;
++    }
++    /* a frame left out (g_ks): the buffer still holds an older one, and the
++     * picture on screen stays. D3D writes the start before the decoder has
++     * such a frame's swap, as it takes no time to decode: the old picture
++     * was presented, and the swap then showed that one once more. */
++    if (!cpu && o && o->ks_left && g_pd.swaps + 1 - o->ks_cur <= KS_AGAIN) {
+         g_pd.display_repeats++;
+         return;
+     }

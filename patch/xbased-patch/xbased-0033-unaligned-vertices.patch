@@ -1,0 +1,275 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Read vertices that are not aligned to 4 bytes
+
+Fable's ground has 14 bytes a vertex. A Mali-G31 returns wrong values for floats
+at such addresses, and parts of the ground stood up to the sky. They are now
+read in 16-bit halves.
+
+---
+ hw/xbox/hle/shader/vsh.c | 28 +++++++++++++++++++++----
+ hw/xbox/hle/shader/vsh.h | 29 +++++++++++++++++++++++++-
+ hw/xbox/hle/vk/draw.c    | 53 ++++++++++++++++++++++++++++++++++++++++++++++--
+ tests/hle/test_vsh.c     | 35 ++++++++++++++++++++++++++++++++
+ 4 files changed, 138 insertions(+), 7 deletions(-)
+
+diff --git a/hw/xbox/hle/shader/vsh.c b/hw/xbox/hle/shader/vsh.c
+index 272bf2b852..5a87c54820 100644
+--- a/hw/xbox/hle/shader/vsh.c
++++ b/hw/xbox/hle/shader/vsh.c
+@@ -197,8 +197,13 @@ static void head(Buf *bp, const HleVshKey *k)
+     put(&b, "layout(set = 1, binding = 0, std140) uniform VshConst { vec4 c[192]; "
+             "vec4 vcur[16]; };\n"
+             "invariant gl_Position;\n");
+-    for (unsigned i = 0; i < 16; i++) {
+-        if (k->in_mask & (1u << i)) {
++    for (unsigned i = 0, wide = 0; i < 16; i++) {
++        if (k->in_mask & (1u << i) && hle_vsh_halves(k, i)) {
++            put(&b, "layout(location = %u) in uvec4 v%u_in;\n", i, i);
++            if (hle_vsh_halves(k, i) > 2) {
++                put(&b, "layout(location = %u) in uvec4 v%u_in2;\n", hle_vsh_free_loc(k->in_mask, wide++), i);
++            }
++        } else if (k->in_mask & (1u << i)) {
+             put(&b, "layout(location = %u) in %s v%u_in;\n", i,
+                 (k->cmp_mask >> i) & 1 ? "uvec2" : (k->int_mask >> i) & 1 ? "ivec4" : "vec4", i);
+         }
+@@ -218,7 +223,22 @@ static void head(Buf *bp, const HleVshKey *k)
+     put(&b, "%s%s%s", hle_mulz_glsl(), g_hle_glsl_plaindot ? HLE_PLAINDOT_GLSL : HLE_NVDOT_GLSL, k_lib);
+     put(&b, "void main() {\n  vSnap = vec2(0.0);\n  vKey = vec3(0.0);\n");
+     for (unsigned i = 0; i < 16; i++) {
+-        if (k->in_mask & (1u << i) && (k->cmp_mask >> i) & 1) {
++        const unsigned half = k->in_mask & (1u << i) ? hle_vsh_halves(k, i) : 0;
++        if (half) {
++            static const char k_c[4][24] = { "in.x | v%u_in.y", "in.z | v%u_in.w", "in2.x | v%u_in2.y",
++                                             "in2.z | v%u_in2.w" };
++            put(&b, "  vec4 v%u = vec4(", i);
++            for (unsigned n = 0; n < 4; n++) {
++                if (n < half) {
++                    put(&b, "uintBitsToFloat(v%u_", i);
++                    put(&b, k_c[n], i);
++                    put(&b, " << 16u)");
++                } else {
++                    put(&b, n == 3 ? "1.0" : "0.0");
++                }
++                put(&b, n == 3 ? ");\n" : ", ");
++            }
++        } else if (k->in_mask & (1u << i) && (k->cmp_mask >> i) & 1) {
+             /* fetched as two 16-bit halves: the dword is often only 2-byte aligned */
+             put(&b, "  int v%up = int(v%u_in.x | (v%u_in.y << 16u));\n"
+                     "  vec4 v%u = vec4(vec3(bitfieldExtract(v%up, 0, 11), "
+@@ -237,7 +257,7 @@ static void head(Buf *bp, const HleVshKey *k)
+         }
+     }
+     for (unsigned i = 0; i < 16; i++) {
+-        if (k->in_mask & (1u << i) & (k->in_mask >> 16)) {
++        if (k->in_mask & (1u << i) & (k->in_mask >> 16) && !hle_vsh_halves(k, i)) {
+             /* a "3W" array's third component is w, z 0 (vsh.h in_mask) */
+             put(&b, "  v%u = vec4(v%u.xy, 0.0, v%u.z);\n", i, i, i);
+         }
+diff --git a/hw/xbox/hle/shader/vsh.h b/hw/xbox/hle/shader/vsh.h
+index 3d1365e1ee..37b8678869 100644
+--- a/hw/xbox/hle/shader/vsh.h
++++ b/hw/xbox/hle/shader/vsh.h
+@@ -5,7 +5,8 @@
+  * Interface (shared with vk/draw.c and the pixel generators):
+  * - inputs: layout(location = N) in vN_in for each bit of in_mask (vec4;
+  *   ivec4 for int_mask: S32K shorts; uvec2 for cmp_mask: the two 16-bit
+- *   halves of a packed 11:11:10 dword, unpacked here); unbound registers
++ *   halves of a packed 11:11:10 dword, unpacked here; uvec4 for floats that
++ *   aren't 4-byte aligned, by halves too: hle_vsh_halves); unbound registers
+  *   read their current values vcur[N] (SetVertexData*);
+  * - constants: set 1, binding 0, std140 { vec4 c[192]; vec4 vcur[16]; };
+  * - push constants: HleFfPush (vp = screen -> NDC mapping, zscale);
+@@ -56,6 +57,32 @@ typedef struct HleVshKey {
+                                    fourth read past them: w is 1 (in the padding too) */
+ } HleVshKey;
+ 
++/* Floats of a vertex whose address isn't a multiple of 4 (Fable's ground: 14
++ * bytes a vertex, its height at +4). The NV2A fetches them; Vulkan doesn't
++ * allow it, and a Mali-G31 returns some of them wrong (tiles of the ground
++ * stood up to the sky). They are fetched as 16-bit halves: components 0 and 1
++ * at the register's location, 2 and 3 at one no register uses.
++ * In the key: a register in both cmp_mask and w1_mask, which mean nothing
++ * together; its bits in int_mask and in_mask's upper half then count its components.
++ * Returns them, 0 when register i isn't fetched so. */
++static inline unsigned hle_vsh_halves(const HleVshKey *k, unsigned i)
++{
++    if (!((k->cmp_mask & k->w1_mask) >> i & 1)) {
++        return 0;
++    }
++    return 1 + (k->int_mask >> i & 1) + 2 * (k->in_mask >> (16 + i) & 1);
++}
++
++/* The nth location no register of in_mask uses, 16 when there is none. */
++static inline unsigned hle_vsh_free_loc(uint32_t in_mask, unsigned nth)
++{
++    unsigned l = 0;
++    while (l < 16 && ((in_mask >> l & 1) || nth--)) {
++        l++;
++    }
++    return l;
++}
++
+ /* What a program reads of the constant block: the constants it names (lo
+  * to hi; none when lo > hi), whether it reaches any through A0 (then any of
+  * them), and its input registers (bit per vN: one no array feeds reads
+diff --git a/hw/xbox/hle/vk/draw.c b/hw/xbox/hle/vk/draw.c
+index dac769eed2..340c9da61d 100644
+--- a/hw/xbox/hle/vk/draw.c
++++ b/hw/xbox/hle/vk/draw.c
+@@ -4401,6 +4401,14 @@ static uint32_t uber_layout(VkFormat f, uint32_t bind, uint32_t off)
+  * to spare for the locations it leaves (uber_vi) */
+ static bool uber_vi_ok(const HleCmdDraw *c, const VkVertexInputAttributeDescription2EXT *ad, uint32_t na)
+ {
++    for (uint32_t i = 0; i < na; i++) {     /* floats by halves (decl_build): a program of their own */
++        const uint32_t x = c->attr[ad[i].location];
++        if (!hle_vat_count(x & 0xFF) || (hle_vat_type(x & 0xFF) == HLE_VAT_F &&
++                                         (ad[i].format == VK_FORMAT_R16G16_UINT ||
++                                          ad[i].format == VK_FORMAT_R16G16B16A16_UINT))) {
++            return false;
++        }
++    }
+     if (g_ub.pull) {
+         if (c->nbind > (c->fog_carry_on ? HLE_UBER_PULL_BIND : HLE_UBER_PULL_MANY)) {
+             return false;
+@@ -7098,14 +7106,33 @@ static VkFormat vat_format(uint8_t fmt, unsigned *kind, bool *w1)
+ static struct {
+     bool valid;
+     uint32_t nbind, attr[HLE_DRAW_ATTRS];
++    uint64_t align;                     /* bind_align */
+     VkVertexInputAttributeDescription2EXT a[HLE_DRAW_ATTRS];
+     uint32_t na, in, ints, cmps, w1s;
+ } g_decl;
+ 
++/* Each binding's offset and stride within 4 bytes. */
++static uint64_t bind_align(const HleCmdDraw *c)
++{
++    HLE_BUILD_BUG_ON(HLE_DRAW_MAX_BIND > 16);
++    uint64_t v = 0;
++    for (uint32_t b = 0; b < c->nbind && b < HLE_DRAW_MAX_BIND; b++) {
++        v |= (uint64_t)((c->bind_off[b] & 3) | (c->bind_stride[b] & 3) << 2) << 4 * b;
++    }
++    return v;
++}
++
++/* cmps with w1s: the floats fetched by halves (hle_vsh_halves), n - 1 of them
++ * in ints and in's upper half, with their extra attributes. */
+ static void decl_build(const HleCmdDraw *c, VkVertexInputAttributeDescription2EXT *a,
+                        uint32_t *na, uint32_t *in, uint32_t *ints, uint32_t *cmps, uint32_t *w1s)
+ {
++    const uint64_t align = bind_align(c);
++    uint32_t wide = 0, locs = 0;        /* those with a second attribute; the locations taken */
+     *na = *in = *ints = *cmps = *w1s = 0;
++    for (uint32_t loc = 0; loc < HLE_DRAW_ATTRS; loc++) {
++        locs += hle_vat_count(c->attr[loc] & 0xFF) != 0;
++    }
+     for (uint32_t loc = 0; loc < HLE_DRAW_ATTRS; loc++) {
+         uint32_t x = c->attr[loc];
+         if (!hle_vat_count(x & 0xFF)) {
+@@ -7117,6 +7144,17 @@ static void decl_build(const HleCmdDraw *c, VkVertexInputAttributeDescription2EX
+         if (f == VK_FORMAT_UNDEFINED || ((x >> 8) & 0xFF) >= c->nbind) {
+             continue;                   /* the program reads the register default */
+         }
++        const unsigned al = align >> 4 * ((x >> 8) & 0xFF) & 15, n = hle_vat_count(x & 0xFF);
++        if (hle_vat_type(x & 0xFF) == HLE_VAT_F && n <= 4 && ((al >> 2) || ((al + (x >> 16)) & 3)) &&
++            (n <= 2 || locs < HLE_DRAW_ATTRS)) {
++            f = n == 1 ? VK_FORMAT_R16G16_UINT : VK_FORMAT_R16G16B16A16_UINT;
++            *cmps |= 1u << loc;
++            *w1s |= 1u << loc;
++            *ints |= ((n - 1) & 1) << loc;
++            *in |= ((n - 1) >> 1) << (16 + loc);
++            wide |= (n > 2 ? 1u : 0) << loc;
++            locs += n > 2;
++        }
+         a[(*na)++] = (VkVertexInputAttributeDescription2EXT){
+             .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
+             .location = loc, .binding = (x >> 8) & 0xFF, .format = f, .offset = x >> 16 };
+@@ -7125,15 +7163,26 @@ static void decl_build(const HleCmdDraw *c, VkVertexInputAttributeDescription2EX
+         *cmps |= (kind == 2 ? 1u : 0) << loc;
+         *w1s |= (w1 ? 1u : 0) << loc;
+     }
++    for (uint32_t loc = 0, nth = 0; wide >> loc; loc++) {
++        if (wide >> loc & 1) {          /* components 2 and 3 */
++            const uint32_t x = c->attr[loc];
++            a[(*na)++] = (VkVertexInputAttributeDescription2EXT){
++                .sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT,
++                .location = hle_vsh_free_loc(*in, nth++), .binding = (x >> 8) & 0xFF, .offset = (x >> 16) + 8,
++                .format = hle_vat_count(x & 0xFF) == 3 ? VK_FORMAT_R16G16_UINT : VK_FORMAT_R16G16B16A16_UINT };
++        }
++    }
+ }
+ 
+ static void decl_attrs(const HleCmdDraw *c, VkVertexInputAttributeDescription2EXT *a,
+                        uint32_t *na, uint32_t *in, uint32_t *ints, uint32_t *cmps, uint32_t *w1s)
+ {
+-    if (!g_decl.valid || g_decl.nbind != c->nbind ||
++    const uint64_t align = bind_align(c);
++    if (!g_decl.valid || g_decl.nbind != c->nbind || g_decl.align != align ||
+         memcmp(g_decl.attr, c->attr, sizeof(g_decl.attr))) {
+         g_decl.valid = true;
+         g_decl.nbind = c->nbind;
++        g_decl.align = align;
+         memcpy(g_decl.attr, c->attr, sizeof(g_decl.attr));
+         decl_build(c, g_decl.a, &g_decl.na, &g_decl.in, &g_decl.ints, &g_decl.cmps, &g_decl.w1s);
+     }
+@@ -8760,7 +8809,7 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id,
+     k.vsh = c->vsh;
+     k.vk.in_mask = in;
+     for (uint32_t loc = 0; loc < HLE_DRAW_ATTRS && loc < 16; loc++) {
+-        if ((in >> loc) & 1 && ((uint8_t)c->attr[loc] >> 4) == 7) {
++        if ((in >> loc) & 1 && ((uint8_t)c->attr[loc] >> 4) == 7 && !((cmps & w1s) >> loc & 1)) {
+             k.vk.in_mask |= 1u << (16 + loc);   /* "3W": (x, y, 0, w) (vsh.h) */
+         }
+     }
+diff --git a/tests/hle/test_vsh.c b/tests/hle/test_vsh.c
+index 201d56e04a..e76aeb4580 100644
+--- a/tests/hle/test_vsh.c
++++ b/tests/hle/test_vsh.c
+@@ -139,6 +139,40 @@ static void test_attr_kinds(void)
+     HT_CHECK(strstr(buf, "v0 = vec4(v0.xy, 0.0, v0.z);") == NULL);
+ }
+ 
++/* floats that aren't 4-byte aligned arrive as 16-bit halves, the third and
++ * fourth component at the first locations no register uses */
++static void test_halves(void)
++{
++    static const unsigned n[4] = { 2, 1, 3, 4 };    /* v0, v1, v3, v4 */
++    static const unsigned r[4] = { 0, 1, 3, 4 };
++    HleVshKey k = { .in_mask = 0x1B };
++    for (unsigned i = 0; i < 4; i++) {
++        k.cmp_mask |= 1u << r[i];
++        k.w1_mask |= 1u << r[i];
++        k.int_mask |= ((n[i] - 1) & 1) << r[i];
++        k.in_mask |= ((n[i] - 1) >> 1) << (16 + r[i]);
++    }
++    for (unsigned i = 0; i < 4; i++) {
++        HT_CHECK(hle_vsh_halves(&k, r[i]) == n[i]);
++    }
++    HT_CHECK(hle_vsh_halves(&k, 2) == 0);
++    HT_CHECK(hle_vsh_free_loc(k.in_mask, 0) == 2 && hle_vsh_free_loc(k.in_mask, 1) == 5);
++    HT_CHECK(hle_vsh_free_loc(0xFFFF, 0) == 16 && hle_vsh_free_loc(0x7FFF, 0) == 15);
++    HT_CHECK(hle_vsh_glsl(&k_prog[0][0], NSLOTS, &k, -1, buf, sizeof(buf)) > 0);
++    HT_CHECK(strstr(buf, "layout(location = 1) in uvec4 v1_in;") != NULL);
++    HT_CHECK(strstr(buf, "layout(location = 2) in uvec4 v3_in2;") != NULL);
++    HT_CHECK(strstr(buf, "layout(location = 5) in uvec4 v4_in2;") != NULL);
++    HT_CHECK(strstr(buf, "v1_in2") == NULL && strstr(buf, "v0_in2") == NULL);
++    HT_CHECK(strstr(buf, "vec4 v1 = vec4(uintBitsToFloat(v1_in.x | v1_in.y << 16u), 0.0, 0.0, 1.0);") != NULL);
++    HT_CHECK(strstr(buf, "vec4 v3 = vec4(uintBitsToFloat(v3_in.x | v3_in.y << 16u), "
++                         "uintBitsToFloat(v3_in.z | v3_in.w << 16u), "
++                         "uintBitsToFloat(v3_in2.x | v3_in2.y << 16u), 1.0);") != NULL);
++    HT_CHECK(strstr(buf, "uintBitsToFloat(v4_in2.z | v4_in2.w << 16u));") != NULL);
++    HT_CHECK(strstr(buf, "v3 = vec4(v3.xy, 0.0, v3.z);") == NULL);          /* not a 3W array */
++    HleVshKey a = { .in_mask = 0x80019, .int_mask = 0x08, .cmp_mask = 0x10, .w1_mask = 0x08 };   /* the kinds without */
++    HT_CHECK(!hle_vsh_halves(&a, 0) && !hle_vsh_halves(&a, 3) && !hle_vsh_halves(&a, 4));
++}
++
+ /* a program without a FINAL instruction is rejected */
+ static void test_no_final(void)
+ {
+@@ -264,6 +298,7 @@ int main(void)
+     HT_RUN(test_mulz_min);
+     HT_RUN(test_uses);
+     HT_RUN(test_attr_kinds);
++    HT_RUN(test_halves);
+     HT_RUN(test_no_final);
+     HT_RUN(test_stops_at_final);
+     HT_RUN(test_unwritten_fog);

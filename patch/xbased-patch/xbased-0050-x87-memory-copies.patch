@@ -1,0 +1,82 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Fuse x87 loads and stores that only copy memory
+
+FLD and FSTP of the same size become a plain load and store in the fast mode,
+and FLDZ or FLD1 with FSTP an integer store. A single FLDZ or FLD1 is one
+instruction.
+
+---
+ native/cpu/a64/translate_fp.cpp | 51 +++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 49 insertions(+), 2 deletions(-)
+
+diff --git a/native/cpu/a64/translate_fp.cpp b/native/cpu/a64/translate_fp.cpp
+index 4315b68a21..736bde306c 100644
+--- a/native/cpu/a64/translate_fp.cpp
++++ b/native/cpu/a64/translate_fp.cpp
+@@ -461,6 +461,24 @@ static Translator::Result x87_insn(Translator &t)
+     case ZYDIS_MNEMONIC_FLD:
+     case ZYDIS_MNEMONIC_FILD: {
+         if (x.m) {
++            /* FLD m32/m64; FSTP m32/m64: direct float/double copy without f32<->f64 round-trip.
++             * Under fast_fp, sNaN quietening is not required; both accesses fault at FLD's EIP. */
++            if (mn == ZYDIS_MNEMONIC_FLD && t.rt.cfg->fast_fp && (x.msize == 4 || x.msize == 8) &&
++                t.cur + 1 < t.insns.size() && t.insns[t.cur + 1].in.mnemonic == ZYDIS_MNEMONIC_FSTP) {
++                const XOps nx = x87_operands(t.insns[t.cur + 1]);
++                if (nx.m && nx.msize == x.msize) {
++                    MemRef ms, md;
++                    uint32_t *const saved_p = a.p;
++                    if (t.ea(*x.m, T0, ms) && t.ea(*nx.m, T1, md)) {
++                        const unsigned sz = x.msize == 4 ? 2 : 3;
++                        t.fmem(sz, true, V0, ms);
++                        t.fmem(sz, false, V0, md);
++                        t.cur++;
++                        return Translator::CONTINUE;
++                    }
++                    a.p = saved_p;
++                }
++            }
+             /* straight into the register it is pushed to */
+             t.x87_top_reg();
+             if (!x87_load_mem(t, *x.m, mn == ZYDIS_MNEMONIC_FILD, x.msize, VST + ((unsigned)(t.x87.delta - 1) & 7))) {
+@@ -485,10 +503,39 @@ static Translator::Result x87_insn(Translator &t)
+     }
+     case ZYDIS_MNEMONIC_FLDZ: case ZYDIS_MNEMONIC_FLD1: case ZYDIS_MNEMONIC_FLDPI: case ZYDIS_MNEMONIC_FLDL2E:
+     case ZYDIS_MNEMONIC_FLDL2T: case ZYDIS_MNEMONIC_FLDLG2: case ZYDIS_MNEMONIC_FLDLN2: {
++        if ((mn == ZYDIS_MNEMONIC_FLDZ || mn == ZYDIS_MNEMONIC_FLD1) &&
++            t.cur + 1 < t.insns.size() && t.insns[t.cur + 1].in.mnemonic == ZYDIS_MNEMONIC_FSTP) {
++            const XOps nx = x87_operands(t.insns[t.cur + 1]);
++            if (nx.m && (nx.msize == 4 || nx.msize == 8)) {
++                MemRef md;
++                if (t.ea(*nx.m, T0, md)) {
++                    const unsigned sz = nx.msize == 4 ? 2 : 3;
++                    if (mn == ZYDIS_MNEMONIC_FLDZ) {
++                        t.mem(sz, 0, ZR, md);
++                    } else if (sz == 2) {
++                        a.movi(T1, 0x3F800000u);
++                        t.mem(2, 0, T1, md);
++                    } else {
++                        a.movi(T1, 0x3FF0000000000000ull, true);
++                        t.mem(3, 0, T1, md);
++                    }
++                    t.cur++;
++                    return Translator::CONTINUE;
++                }
++            }
++        }
++        if (mn == ZYDIS_MNEMONIC_FLDZ) {
++            t.x87_push();
++            a.fmov_from_gp(1, t.st_w(0), ZR);
++            return Translator::CONTINUE;
++        }
++        if (mn == ZYDIS_MNEMONIC_FLD1) {
++            t.x87_push();
++            a.fmov_imm(1, t.st_w(0), 0x70);
++            return Translator::CONTINUE;
++        }
+         double c;
+         switch (mn) {
+-        case ZYDIS_MNEMONIC_FLDZ: c = 0.0; break;
+-        case ZYDIS_MNEMONIC_FLD1: c = 1.0; break;
+         case ZYDIS_MNEMONIC_FLDPI: c = 3.14159265358979323846; break;
+         case ZYDIS_MNEMONIC_FLDL2E: c = 1.44269504088896340736; break;
+         case ZYDIS_MNEMONIC_FLDL2T: c = 3.32192809488736234787; break;

@@ -1,0 +1,105 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Make the frame rate's panel readable on a small screen
+
+Its text was 9 pixels high on a handheld's 640x480, the last lines 7. The panel
+grows there until the text has 16.
+
+---
+ native/app/osd.c | 39 +++++++++++++++++++++++----------------
+ 1 file changed, 23 insertions(+), 16 deletions(-)
+
+diff --git a/native/app/osd.c b/native/app/osd.c
+index cf33289e3b..b5330bc0fc 100644
+--- a/native/app/osd.c
++++ b/native/app/osd.c
+@@ -503,10 +503,15 @@ bool nc_osd_panel(void)
+     return g_level >= 2;
+ }
+ 
+-#define TXT 14.0f               /* text size, 720p units */
+-#define ROW 19.0f
+-#define PAD 8.0f
+-#define GRAPH_H 46.0f
++/* The panel grown on a small screen (a handheld's 640x480): its text at least
++ * TXT_MIN pixels high, 9 there otherwise. 1 from 823 lines on. */
++#define TXT_MIN 16.0f
++static float k_up = 1.0f;
++
++#define TXT (14.0f * k_up)      /* text size, 720p units */
++#define ROW (19.0f * k_up)
++#define PAD (8.0f * k_up)
++#define GRAPH_H (46.0f * k_up)
+ 
+ static const UiColor k_bg = {0x02, 0x08, 0x01, 0xC0};
+ static const UiColor k_label = {0x8C, 0xF0, 0x2A, 0xFF};
+@@ -548,7 +553,7 @@ static void graph(float x, float y, float w)
+     ui_line(x, y + GRAPH_H / 2, x + w, y + GRAPH_H / 2, 1.0f, (UiColor){0x8C, 0xF0, 0x2A, 0x30});
+     char t[16];
+     snprintf(t, sizeof(t), "%.0f ms", top);
+-    ui_text(x + w - 3, y + 1, t, 10.0f, UI_FONT_REGULAR, k_dim, UI_ALIGN_RIGHT);
++    ui_text(x + w - 3, y + 1, t, 10.0f * k_up, UI_FONT_REGULAR, k_dim, UI_ALIGN_RIGHT);
+     /* newest on the right */
+     const float step = w / (float)(GRAPH_N - 1);
+     float px = 0.0f, py = 0.0f;
+@@ -571,6 +576,8 @@ void nc_osd_draw(void)
+     if (g_level < 2) {
+         return;
+     }
++    const float px = 14.0f * ui_scale();
++    k_up = px > 0.0f && px < TXT_MIN ? TXT_MIN / px : 1.0f;
+     if (g_level >= 4) {
+         sample();
+     }
+@@ -621,7 +628,7 @@ void nc_osd_draw(void)
+     for (int i = 0; i < nr; i++) {
+         const float a = ui_text_width(rows[i].label, TXT, UI_FONT_BOLD);
+         const float b = ui_text_width(rows[i].value, TXT, UI_FONT_REGULAR);
+-        const float c = rows[i].extra[0] ? ui_text_width(rows[i].extra, TXT - 2, UI_FONT_REGULAR) : 0.0f;
++        const float c = rows[i].extra[0] ? ui_text_width(rows[i].extra, TXT - 2 * k_up, UI_FONT_REGULAR) : 0.0f;
+         lw = a > lw ? a : lw;
+         vw = b > vw ? b : vw;
+         ew = c > ew ? c : ew;
+@@ -640,24 +647,24 @@ void nc_osd_draw(void)
+             }
+         }
+     }
+-    float w = lw + 10.0f + vw + (ew > 0.0f ? 12.0f + ew : 0.0f);
++    float w = lw + 10.0f * k_up + vw + (ew > 0.0f ? 12.0f * k_up + ew : 0.0f);
+     float fw = 0.0f;
+     for (int i = 0; i < nf; i++) {
+-        const float a = ui_text_width(foot[i], TXT - 3, UI_FONT_REGULAR);
++        const float a = ui_text_width(foot[i], TXT - 3 * k_up, UI_FONT_REGULAR);
+         fw = a > fw ? a : fw;
+     }
+-    w = w < 220.0f ? 220.0f : w;
+-    w = fw > w ? (fw < 360.0f ? fw : 360.0f) : w;
++    w = w < 220.0f * k_up ? 220.0f * k_up : w;
++    w = fw > w ? (fw < 360.0f * k_up ? fw : 360.0f * k_up) : w;
+     const float gh = g_level >= 3 ? GRAPH_H + 6.0f : 0.0f;
+-    const float h = PAD * 2 + (float)nr * ROW + gh + (nf ? 4.0f + (float)nf * (ROW - 3.0f) : 0.0f);
++    const float h = PAD * 2 + (float)nr * ROW + gh + (nf ? 4.0f + (float)nf * (ROW - 3.0f * k_up) : 0.0f);
+     ui_round(x0, y0, w + PAD * 2, h, 5.0f, k_bg);
+     float y = y0 + PAD;
+     for (int i = 0; i < nr; i++) {
+         ui_text(x0 + PAD, y, rows[i].label, TXT, UI_FONT_BOLD, k_label, UI_ALIGN_LEFT);
+-        ui_text(x0 + PAD + lw + 10.0f, y, rows[i].value, TXT, UI_FONT_REGULAR, UI_WHITE, UI_ALIGN_LEFT);
++        ui_text(x0 + PAD + lw + 10.0f * k_up, y, rows[i].value, TXT, UI_FONT_REGULAR, UI_WHITE, UI_ALIGN_LEFT);
+         if (rows[i].extra[0]) {
+-            ui_text(x0 + PAD + lw + 10.0f + vw + 12.0f, y + 1.5f, rows[i].extra, TXT - 2, UI_FONT_REGULAR, k_dim,
+-                    UI_ALIGN_LEFT);
++            ui_text(x0 + PAD + lw + 10.0f * k_up + vw + 12.0f * k_up, y + 1.5f * k_up, rows[i].extra,
++                    TXT - 2 * k_up, UI_FONT_REGULAR, k_dim, UI_ALIGN_LEFT);
+         }
+         y += ROW;
+         if (i == 0 && g_level >= 3) {
+@@ -669,8 +676,8 @@ void nc_osd_draw(void)
+     if (nf) {
+         y += 4.0f;
+         for (int i = 0; i < nf; i++) {
+-            ui_text_fit(x0 + PAD, y, foot[i], TXT - 3, UI_FONT_REGULAR, k_dim, UI_ALIGN_LEFT, w);
+-            y += ROW - 3.0f;
++            ui_text_fit(x0 + PAD, y, foot[i], TXT - 3 * k_up, UI_FONT_REGULAR, k_dim, UI_ALIGN_LEFT, w);
++            y += ROW - 3.0f * k_up;
+         }
+     }
+ }

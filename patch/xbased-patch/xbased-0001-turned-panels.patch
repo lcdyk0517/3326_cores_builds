@@ -1,0 +1,144 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Turn the picture for panels that are mounted turned
+
+The angle is in XBASED_PANEL_ROTATION, and the presenter's own code for phones
+does the work. A display driver without a transform shows the picture on its
+side otherwise.
+
+---
+ hw/xbox/hle/vk/swapchain.c | 42 +++++++++++++++++++++++++++++++++++-------
+ hw/xbox/hle/vk/window.h    |  1 +
+ native/app/win_main.c      | 12 ++++++++++++
+ 3 files changed, 48 insertions(+), 7 deletions(-)
+
+diff --git a/hw/xbox/hle/vk/swapchain.c b/hw/xbox/hle/vk/swapchain.c
+index bb0a2f6110..89fe46f1b1 100644
+--- a/hw/xbox/hle/vk/swapchain.c
++++ b/hw/xbox/hle/vk/swapchain.c
+@@ -189,8 +189,9 @@ static struct {
+  * game: the Odin 3 fell to its 60 Hz mode with it. Everything here goes on
+  * in the window's orientation (g_ps.ext too); only what draws into the
+  * window's image turns: the vertices (pc.rot), the viewport and the
+- * scissor. */
+-#ifdef __ANDROID__
++ * scissor. Linux: the same for a handheld's panel that is mounted turned
++ * (HleWindow.turn), which its driver has no transform for. */
++#if defined(__ANDROID__) || defined(__linux__)
+ #define PS_TURNS 1
+ #define PS_PUSH 48
+ #define K_PC "layout(push_constant) uniform P { vec4 rect; vec4 extra; vec4 rot; } pc;\n"
+@@ -1363,7 +1364,9 @@ static bool make_swapchain(uint32_t w, uint32_t h, uint32_t top)
+         n = MIN(n, caps.maxImageCount);
+     }
+     VkSurfaceTransformFlagBitsKHR tf = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+-#ifdef PS_TURNS
++#if defined(PS_TURNS) && !defined(__ANDROID__)
++    g_turn = (unsigned)g_ps.win->turn & 3;
++#elif defined(PS_TURNS)
+     /* the panel's orientation now (ps_rect) */
+     static const VkSurfaceTransformFlagBitsKHR k_turns[4] = {
+         VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR,
+@@ -1720,6 +1723,7 @@ static struct {
+     uint64_t sub_serial;        /* the frame the first was of */
+     int64_t scan_at;            /* the vblank the frame's last scan is of (sl_late_at) */
+     bool sub_moved;             /* this refresh's subframe not the one before's again */
++    PsImg turned;               /* Linux, a turned panel: the tube's picture before it is turned */
+     PsImg in, mid;              /* the console's lines through the ramp; the signal's at the place's width */
+     uint64_t frames;            /* frames shown through them (the shaders' FrameCount) */
+ } g_sl = { .lock = PTHREAD_MUTEX_INITIALIZER, .nsub = 1, .sub = 1, .cur_nsub = 1 };
+@@ -4053,7 +4057,7 @@ void hle_present_end(const HleFitIn *want, const HleFit *fit, bool fxaa, int ups
+      * through the window's pass as the frame would */
+     sl_sync();
+     HleSlang *const tube = g_ps.have ? g_sl.run[SL_TUBE] : NULL;
+-#ifdef PS_TURNS
++#ifdef __ANDROID__
+     g_tube_on = tube != NULL;           /* (another swapchain at the next begin when it changes) */
+ #endif
+     const bool presets = g_ps.have && (g_sl.run[SL_SIG] || tube) && g_ps.pipe[P_SLIN];
+@@ -4264,7 +4268,7 @@ void hle_present_end(const HleFitIn *want, const HleFit *fit, bool fxaa, int ups
+             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+     /* the tube's preset into the window's image, over the part in sight
+      * (the rest it clears to black), before the rendering the rest draws in */
+-    bool tube_drawn = false;
++    bool tube_drawn = false, turned = false;
+     float tvp[4] = { 0 };
+     /* this refresh's subframe; with black frame insertion (#697) the last
+      * ones black, the overlay over them as over the others (not under a
+@@ -4285,7 +4289,24 @@ void hle_present_end(const HleFitIn *want, const HleFit *fit, bool fxaa, int ups
+         tvp[3] = (float)MAX(seen.extent.height, 1u);
+         const HleSlangImg out = { dst, g_ps.fmt, iw, ih + g_ps.top };
+         const float vp[4] = { tvp[0], tvp[1] + (float)g_ps.top, tvp[2], tvp[3] };
+-        tube_drawn = hle_slang_frame(tube, cb, g_sl.frames, &sl_src, &out, vp, g_sl.sub, g_sl.cur_nsub, 60.0f);
++#if defined(PS_TURNS) && !defined(__ANDROID__)
++        /* a turned panel: into an image of its own, which the window's pass
++         * turns (nothing after this program would) */
++        turned = g_turn != 0;
++        if (turned && img_target(&g_sl.turned, iw, ih, VK_FORMAT_R8G8B8A8_UNORM, "a turned preset")) {
++            const HleSlangImg to = { g_sl.turned.img, VK_FORMAT_R8G8B8A8_UNORM, iw, ih };
++            barrier(cb, to.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
++                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
++                    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
++            tube_drawn = hle_slang_frame(tube, cb, g_sl.frames, &sl_src, &to, tvp, g_sl.sub, g_sl.cur_nsub, 60.0f);
++            barrier(cb, to.img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
++                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
++        }
++#endif
++        if (!turned) {
++            tube_drawn = hle_slang_frame(tube, cb, g_sl.frames, &sl_src, &out, vp, g_sl.sub, g_sl.cur_nsub, 60.0f);
++        }
+     }
+     bool shot = false;
+     if (g_ps.shot_want && !__atomic_load_n(&g_sj.busy, __ATOMIC_ACQUIRE)) {
+@@ -4304,8 +4325,15 @@ void hle_present_end(const HleFitIn *want, const HleFit *fit, bool fxaa, int ups
+     }
+     bool shot_early = false;    /* copied before the frame rate's counter and the overlay */
+     g_to_win = true;
+-    rendering_op(cb, g_ps.view[g_ps.idx], iw, ih, tube_drawn ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR);
++    rendering_op(cb, g_ps.view[g_ps.idx], iw, ih,
++                 tube_drawn && !turned ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR);
+     if (g_ps.have && !cover && !black) {
++        if (tube_drawn && turned) {
++            const float all[8] = { -1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f };
++            g_smp_near = true;          /* pixel for pixel */
++            quad(cb, f, SET_WINDOW, g_ps.pipe[P_BILINEAR], g_sl.turned.view, all, iw, ih);
++            g_smp_near = false;
++        }
+         if (!tube_drawn) {
+             g_smp_near = p == P_BILINEAR && (upscale == HLE_UPSCALE_NEAREST || upscale == HLE_UPSCALE_INTEGER);
+             quad_sight(cb, f, SET_WINDOW, g_ps.pipe[p], from, pc, iw, ih, at.sight);
+diff --git a/hw/xbox/hle/vk/window.h b/hw/xbox/hle/vk/window.h
+index 022412935d..72bed6a860 100644
+--- a/hw/xbox/hle/vk/window.h
++++ b/hw/xbox/hle/vk/window.h
+@@ -14,6 +14,7 @@ typedef struct HleWindow {
+     void *sdl_window;   /* Linux: the SDL window (SDL_Vulkan_CreateSurface) */
+     volatile int32_t width, height;
+     volatile int32_t top;   /* rows of the window over those, left black (a Mac's camera) */
++    int32_t turn;       /* Linux: a panel mounted turned, its quarter turns (0..3); width and height as it's held */
+ } HleWindow;
+ 
+ #endif
+diff --git a/native/app/win_main.c b/native/app/win_main.c
+index 72ceb742df..066711a2ae 100644
+--- a/native/app/win_main.c
++++ b/native/app/win_main.c
+@@ -1911,6 +1911,18 @@ static void win_size(void)
+     const char *e = nc_devenv("XBASED_WINTOP");     /* debug: that many rows, on any system */
+     top = e ? atoi(e) : top;
+     top = top > 0 && top < ph / 2 ? top : 0;
++#if defined(__linux__) && !defined(__ANDROID__)
++    /* A handheld's panel mounted turned: XBASED_PANEL_ROTATION, the degrees
++     * clockwise the picture has to be turned for it (vk/swapchain.c g_turn).
++     * SDL's window has the panel's own shape. */
++    const char *rot = getenv("XBASED_PANEL_ROTATION");
++    g_nw.turn = rot ? (atoi(rot) / 90) & 3 : 0;
++    if (g_nw.turn & 1) {
++        const int t = pw;
++        pw = ph;
++        ph = t;
++    }
++#endif
+     g_nw.width = pw;
+     g_nw.height = ph - top;
+     g_nw.top = top;

@@ -1,0 +1,507 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Call the x87's functions straight from translated code
+
+Functions like FSIN are a call that keeps the registers, without leaving the
+translated code. Poll for interrupts only in blocks that go on at their own or a
+lower address, which every loop has, and translate XLAT.
+
+---
+ native/cpu/a64/jit.cpp           | 56 +++++++++++++++++++++++++++++++++-------
+ native/cpu/a64/jit.h             |  9 +++----
+ native/cpu/a64/keep.cpp          |  3 ---
+ native/cpu/a64/order.cpp         |  1 -
+ native/cpu/a64/translate.cpp     | 52 ++++++++++++++++++++++++++++++++++---
+ native/cpu/a64/translate.h       |  1 +
+ native/cpu/a64/translate_fp.cpp  | 48 ++++++++++++++++++++++++++++++++++
+ native/cpu/interp/interp.h       |  9 +++++++
+ native/cpu/interp/interp_x87.cpp | 39 +++++++++++++++++++++-------
+ tests/native/cpu/a64diff.cpp     | 22 +++++++++++++---
+ 10 files changed, 205 insertions(+), 35 deletions(-)
+
+diff --git a/native/cpu/a64/jit.cpp b/native/cpu/a64/jit.cpp
+index 6696dc6fca..84ac5bbc0f 100644
+--- a/native/cpu/a64/jit.cpp
++++ b/native/cpu/a64/jit.cpp
+@@ -474,12 +474,12 @@ static void flush_all(NcCpu *cpu)
+ }
+ 
+ /* where an exit to the blocks at main's address goes: past the check of the
+- * x87 state for the one made for what it leaves, past the poll forwards */
++ * x87 state for the one made for what it leaves */
+ static const uint32_t *way_in(const Exit &e, const Block *main)
+ {
+     for (const Block *v = main; v; v = v->next_variant) {
+         if (!v->dead && v->body && (!v->key_mask || (e.key >= 0 && !((e.key ^ v->key) & v->key_mask)))) {
+-            return e.forward ? v->body : v->polled;
++            return v->body;
+         }
+     }
+     return main->entry;
+@@ -979,13 +979,6 @@ static bool build_stubs(NcCpu *cpu)
+     a.cbnz(17, s.lookup, true);
+     a.br(16);
+ 
+-    /* ret_miss: a return not to where the prediction says: they all go */
+-    align64(a);
+-    s.ret_miss = a.p;
+-    a.ldr(16, RS, JS_SHADOW_TOP, true);
+-    a.mov_sp(SP, 16);
+-    a.b(s.dispatch);
+-
+     /* hlt: w0 the HLT's address; out of nc_cpu_run */
+     align64(a);
+     s.hlt = a.p;
+@@ -1010,6 +1003,15 @@ static bool build_stubs(NcCpu *cpu)
+     a.movz(1, NC_SYSOP_INTERRUPT);
+     a.b(s.sysop);
+ 
++    /* ret_miss: a return not to where the prediction says: they all go */
++    align64(a);
++    s.ret_miss = a.p;
++    a.ldr(17, RS, F_POLL);      /* (code going round by such returns: goes_back) */
++    a.ldr(16, RS, JS_SHADOW_TOP, true);
++    a.mov_sp(SP, 16);
++    a.cbnz(17, s.interrupt);
++    a.b(s.dispatch);
++
+     /* interp: w0 the instruction to run in the interpreter */
+     align64(a);
+     s.interp = a.p;
+@@ -1047,6 +1049,42 @@ static bool build_stubs(NcCpu *cpu)
+     s.rcp_lanes = a.p;
+     a.addr(16, (const void *)nc_a64_rcp_lanes);
+     a.br(16);
++    /* x87_fn: the call alone, the x87's registers and the general ones are
++     * those a call keeps */
++    align64(a);
++    s.x87_fn = a.p;
++    a.str(LR, RS, JS_LR, true);
++    a.mrs_nzcv(16);
++    a.str(16, RS, JS_NZCV, true);
++    for (unsigned i = 0; i < 8; i += 2) {
++        a.fldstp(2, false, VX + i, VX + i + 1, RS, F_XMM + 16 * i);
++    }
++    fpsr_flags(a, 16, 17);
++    a.ldr(17, RS, F_MXCSR);
++    a.orr(17, 17, 16);
++    a.str(17, RS, F_MXCSR);
++    a.ldrh(17, RS, F_FSW);
++    a.orr(17, 17, 16);
++    a.strh(17, RS, F_FSW);
++    stack_room(a);
++    a.mrs_fpcr(16);             /* (the guest's, or an x87 rounding: rc_mode) */
++    a.str(16, SP, -16, true);
++    a.addsub_imm(true, true, false, SP, SP, 16);
++    a.ldr(16, RS, JS_HOST_FPCR, true);
++    a.msr_fpcr(16);
++    call_c(a, (const void *)nc_interp_x87_fn);
++    a.ldr(16, SP, 0, true);
++    a.addsub_imm(true, false, false, SP, SP, 16);
++    a.msr_fpcr(16);
++    a.msr_fpsr(ZR);
++    for (unsigned i = 0; i < 8; i += 2) {
++        a.fldstp(2, true, VX + i, VX + i + 1, RS, F_XMM + 16 * i);
++    }
++    a.ldr(16, RS, JS_NZCV, true);
++    a.ldr(LR, RS, JS_LR, true);
++    a.msr_nzcv(16);
++    a.ret();
++
+     /* finish: x0's registers (Late), instructions put in at finish_at, and back */
+     align64(a);
+     s.finish = a.p;
+diff --git a/native/cpu/a64/jit.h b/native/cpu/a64/jit.h
+index 29722ac617..10958bcd72 100644
+--- a/native/cpu/a64/jit.h
++++ b/native/cpu/a64/jit.h
+@@ -184,7 +184,6 @@ struct Exit {
+     uint32_t target;
+     uint32_t *tramp;        /* a B.cond's B to targets out of its reach, or nullptr */
+     int32_t key;            /* the x87 state it leaves (Block::key), -1 not known */
+-    bool forward;           /* to a higher address than its block's: no interrupt poll needed */
+ };
+ 
+ struct Block {
+@@ -204,11 +203,10 @@ struct Block {
+     /* what a block with x87 code was made for: its precision and rounding
+      * (FCW & 0xF00), and without MMX code in it TOP; key_mask: the bits it
+      * checks. A jump that leaves a known state for it goes past the check
+-     * (polled), one forwards past the interrupt poll too (body): every loop
+-     * has a jump backwards, a return the prediction missed or an indirect one,
+-     * which don't. nullptr: only by the entry. */
++     * (body); a return the prediction missed or an indirect jump doesn't.
++     * nullptr: only by the entry. */
+     uint16_t key = 0, key_mask = 0;
+-    uint32_t *polled = nullptr, *body = nullptr;
++    uint32_t *body = nullptr;
+     uint32_t *pc_fail = nullptr;    /* the branch taken for another precision */
+     Block *next_variant = nullptr;
+     std::vector<uint32_t> extra_pages;  /* pages of the code after it whose flags it relies on */
+@@ -233,6 +231,7 @@ struct Stubs {
+     uint32_t *interp_here;  /* BL: one instruction by the interpreter, back into the block (w0 0) */
+     uint32_t *resume;       /* the frame's EIP through the dispatcher */
+     uint32_t *rcp_lanes;    /* BLR: nc_a64_rcp_lanes, wherever the program is */
++    uint32_t *x87_fn;       /* BL: nc_interp_x87_fn(w1, d0, d1), d0 its result; the guest's registers but x0-x17 and v0-v7 kept */
+     uint32_t *finish, *finish_at;   /* a fault's instructions still to be run (jit.cpp finish_late) */
+     uint32_t *base, *end;   /* all of them */
+ };
+diff --git a/native/cpu/a64/keep.cpp b/native/cpu/a64/keep.cpp
+index adf22d316d..e1989c715f 100644
+--- a/native/cpu/a64/keep.cpp
++++ b/native/cpu/a64/keep.cpp
+@@ -421,7 +421,6 @@ static Block *use(NcCpu *cpu, const Runtime &rt, const Rec *r)
+         in.bad |= w > r->words;
+         return w && !in.bad ? code + w - 1 : nullptr;
+     };
+-    b->polled = place();
+     b->body = place();
+     b->pc_fail = place();
+     uint32_t off = 0;
+@@ -469,7 +468,6 @@ static Block *use(NcCpu *cpu, const Runtime &rt, const Rec *r)
+         e.tramp = place();
+         e.target = r->eip + (uint32_t)in.s();
+         e.key = in.s();
+-        e.forward = e.target > r->eip;
+         in.bad |= !e.site || !e.stub;
+         b->exits.push_back(e);
+     }
+@@ -562,7 +560,6 @@ void keep_add(Keep *k, NcCpu *cpu, const Block *b)
+     auto place = [&](const uint32_t *p) { o.u(p ? (uint32_t)(p - b->code) + 1 : 0); };
+     o.u(b->end - b->eip);
+     o.u(b->cold_at);
+-    place(b->polled);
+     place(b->body);
+     place(b->pc_fail);
+     uint32_t off = 0;
+diff --git a/native/cpu/a64/order.cpp b/native/cpu/a64/order.cpp
+index 881b15a9f8..0130af3289 100644
+--- a/native/cpu/a64/order.cpp
++++ b/native/cpu/a64/order.cpp
+@@ -601,7 +601,6 @@ void order_code(Block *b, uint32_t *start, uint32_t *end)
+             in[(size_t)(p - start)] = true;
+         }
+     };
+-    way_in(b->polled);
+     way_in(b->body);
+     way_in(b->pc_fail);
+     for (const Exit &e : b->exits) {
+diff --git a/native/cpu/a64/translate.cpp b/native/cpu/a64/translate.cpp
+index 9aa3b9464f..d5d5277907 100644
+--- a/native/cpu/a64/translate.cpp
++++ b/native/cpu/a64/translate.cpp
+@@ -574,6 +574,28 @@ static thread_local Decoded g_dec;
+ /* the "interpreted" lines' count (Translator::run): each run logs its first 200 */
+ static unsigned g_interp_logged;
+ 
++/* Whether the block may go on at its own address or a lower one. Every loop
++ * has such a block: a return goes to behind its call (one that doesn't, the
++ * prediction missed, polls by itself: jit.cpp ret_miss). */
++bool Translator::goes_back() const
++{
++    if (insns.empty() || !ends_block(insns.back().in)) {
++        return g_dec.tail_eip && g_dec.tail_eip <= b->eip;
++    }
++    const Insn &i = insns.back();
++    switch (i.in.meta.category) {
++    case ZYDIS_CATEGORY_RET:
++        return i.in.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR;
++    case ZYDIS_CATEGORY_COND_BR:
++    case ZYDIS_CATEGORY_UNCOND_BR:
++    case ZYDIS_CATEGORY_CALL:
++        return i.ops[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE ||
++               i.eip + i.in.length + (uint32_t)i.ops[0].imm.value.s <= b->eip;
++    default:
++        return false;       /* (to the next one, or by C) */
++    }
++}
++
+ bool Translator::decode()
+ {
+     const uint32_t start = b->eip;
+@@ -2781,6 +2803,27 @@ Translator::Result Translator::insn_int()
+         mem(lg(size), 0, v, m);
+         return CONTINUE;
+     }
++    case ZYDIS_MNEMONIC_XLAT: {
++        /* AL from the table at EBX (its segment's), AL its index */
++        uint32_t base = 0;
++        for (unsigned k = 0; k < in.operand_count; k++) {
++            if (ops[k].type == ZYDIS_OPERAND_TYPE_MEMORY && ops[k].mem.segment == ZYDIS_REGISTER_FS) {
++                base = rt.fs_base;
++            }
++        }
++        if (in.address_width != 32) {
++            return FALLBACK;
++        }
++        a.uxtb(T0, greg(NC_EAX));
++        a.add(T0, T0, greg(NC_EBX));
++        if (base) {
++            a.movi(17, base);
++            a.add(T0, T0, 17);
++        }
++        mem(0, 1, T1, MemRef{T0, 0, false});
++        a.bfi(greg(NC_EAX), T1, 0, 8);
++        return CONTINUE;
++    }
+     case ZYDIS_MNEMONIC_MOVZX:
+     case ZYDIS_MNEMONIC_MOVSX: {
+         const bool sx = in.mnemonic == ZYDIS_MNEMONIC_MOVSX;
+@@ -3080,14 +3123,15 @@ bool Translator::run()
+                 a.cbnz(T0, a.p);
+             }
+         }
+-        b->polled = has_known_entry() ? a.p : nullptr;
++        /* the interrupt poll: in the blocks a loop has at least one of, those
++         * that may jump backwards */
++        b->body = has_known_entry() ? a.p : nullptr;
+         uint32_t *poll = nullptr;
+-        if (!b->bypass) {
++        if (!b->bypass && goes_back()) {
+             a.ldr(16, RS, F_POLL);
+             poll = a.p;
+             a.cbnz(16, a.p);
+         }
+-        b->body = b->polled ? a.p : nullptr;
+ 
+         size_t stop = insns.size();
+         bool ended = false, fallback = false;
+@@ -3248,7 +3292,7 @@ bool Translator::run()
+                 a.b(stub);
+             }
+             Asm::patch(pe.site, stub);
+-            b->exits.push_back({pe.site, stub, pe.target, tramp, pe.key, pe.target > b->eip});
++            b->exits.push_back({pe.site, stub, pe.target, tramp, pe.key});
+         }
+         b->code_end = a.p;
+         if (rt.order && !a.failed) {
+diff --git a/native/cpu/a64/translate.h b/native/cpu/a64/translate.h
+index 62495c9b55..d55559da42 100644
+--- a/native/cpu/a64/translate.h
++++ b/native/cpu/a64/translate.h
+@@ -160,6 +160,7 @@ public:
+ 
+     /* entries past the checks: not where the guest code itself is looked at first */
+     bool has_known_entry() const { return !own_check && !b->bypass; }
++    bool goes_back() const;         /* it may jump backwards: it polls for an interrupt */
+     bool self_check();              /* after run(): the way into a block that looks at its guest code */
+ 
+     /* instruction groups */
+diff --git a/native/cpu/a64/translate_fp.cpp b/native/cpu/a64/translate_fp.cpp
+index 2949bcd254..028f36f5ef 100644
+--- a/native/cpu/a64/translate_fp.cpp
++++ b/native/cpu/a64/translate_fp.cpp
+@@ -13,6 +13,7 @@
+  * instruction on.
+  */
+ #include "native/cpu/a64/translate.h"
++#include "native/cpu/interp/interp.h"
+ 
+ namespace a64jit {
+ 
+@@ -607,6 +608,53 @@ static Translator::Result x87_insn(Translator &t)
+         x87_round(t, d);
+         return Translator::CONTINUE;
+     }
++    case ZYDIS_MNEMONIC_FXAM: {
++        const unsigned r0 = t.st(0);
++        a.fmov(1, V0, r0);
++        const unsigned rel = (unsigned)t.x87.delta & 7;
++        if (t.x87.tag_clr >> rel & 1) {
++            a.movz(1, NC_X87_XAM_EMPTY);
++        } else if (t.x87.tag_set >> rel & 1) {
++            a.movz(1, NC_X87_XAM);
++        } else {
++            t.x87_top(T2);
++            a.ldrb(T1, RS, F_FTW);
++            a.lsrv(T1, T1, T2);
++            a.logici(false, 0, T1, T1, 1);
++            a.movz(T2, NC_X87_XAM_EMPTY);
++            a.sub(1, T2, T1);
++        }
++        a.bl(t.rt.stubs->x87_fn);
++        return Translator::CONTINUE;
++    }
++    case ZYDIS_MNEMONIC_FSIN: case ZYDIS_MNEMONIC_FCOS: case ZYDIS_MNEMONIC_F2XM1:
++    case ZYDIS_MNEMONIC_FPATAN: case ZYDIS_MNEMONIC_FYL2X: case ZYDIS_MNEMONIC_FYL2XP1:
++    case ZYDIS_MNEMONIC_FPREM: case ZYDIS_MNEMONIC_FPREM1: {
++        /* C's, called with the registers where they are */
++        unsigned fn;
++        switch (mn) {
++        case ZYDIS_MNEMONIC_FSIN: fn = NC_X87_SIN; break;
++        case ZYDIS_MNEMONIC_FCOS: fn = NC_X87_COS; break;
++        case ZYDIS_MNEMONIC_F2XM1: fn = NC_X87_2XM1; break;
++        case ZYDIS_MNEMONIC_FPATAN: fn = NC_X87_PATAN; break;
++        case ZYDIS_MNEMONIC_FYL2X: fn = NC_X87_YL2X; break;
++        case ZYDIS_MNEMONIC_FYL2XP1: fn = NC_X87_YL2XP1; break;
++        case ZYDIS_MNEMONIC_FPREM: fn = NC_X87_PREM; break;
++        default: fn = NC_X87_PREM1; break;
++        }
++        const bool pops = fn == NC_X87_PATAN || fn == NC_X87_YL2X || fn == NC_X87_YL2XP1;
++        a.fmov(1, V0, t.st(0));
++        if (fn > NC_X87_2XM1) {
++            a.fmov(1, V1, t.st(1));
++        }
++        a.movz(1, fn);
++        a.bl(t.rt.stubs->x87_fn);
++        a.fmov(1, t.st_w(pops ? 1 : 0), V0);
++        if (pops) {
++            t.x87_pop();
++        }
++        return Translator::CONTINUE;
++    }
+     case ZYDIS_MNEMONIC_FRNDINT: {
+         const unsigned r0 = t.st(0);
+         x87_round_rc(t, r0);
+diff --git a/native/cpu/interp/interp.h b/native/cpu/interp/interp.h
+index cb0202af93..9756bbea36 100644
+--- a/native/cpu/interp/interp.h
++++ b/native/cpu/interp/interp.h
+@@ -44,6 +44,15 @@ void nc_interp_destroy(NcInterp *ip);
+ 
+ /* Exactly one guest instruction at f->rip (a REP string instruction whole). */
+ enum NcInterpStatus nc_interp_step(NcInterp *ip, NcFrame *f);
++
++/* An x87 function of ST0 (x), and ST1 (y), for a translator that has them in
++ * registers: its result, and the status word (frame's) as the instruction
++ * leaves it. FXAM (XAM, XAM_EMPTY: an empty register) has only that. */
++enum {
++    NC_X87_SIN, NC_X87_COS, NC_X87_2XM1, NC_X87_PATAN, NC_X87_YL2X, NC_X87_YL2XP1, NC_X87_PREM, NC_X87_PREM1,
++    NC_X87_XAM, NC_X87_XAM_EMPTY
++};
++double nc_interp_x87_fn(NcFrame *f, unsigned fn, double x, double y);
+ /* Block after block from f->rip until a system op, HLT, or *poll set at a
+  * block's start (then NC_INTERP_NEXT, rip that block's). */
+ enum NcInterpStatus nc_interp_run(NcInterp *ip, NcFrame *f, const uint32_t *poll);
+diff --git a/native/cpu/interp/interp_x87.cpp b/native/cpu/interp/interp_x87.cpp
+index e770d6816d..408867977d 100644
+--- a/native/cpu/interp/interp_x87.cpp
++++ b/native/cpu/interp/interp_x87.cpp
+@@ -14,6 +14,7 @@
+  * (an 80-bit register's exponent has room for more: there it overflows
+  * only when stored). Underflow isn't reported.
+  */
++#include "native/cpu/interp/interp.h"
+ #include "native/cpu/interp/interp_impl.h"
+ 
+ #include <cfenv>
+@@ -717,18 +718,14 @@ static bool fcomi(NcFrame *f, const Op *o)
+     return true;
+ }
+ 
+-static bool fxam(NcFrame *f, const Op *o)
++/* FXAM's C3 C2 C1 C0 for x: mmx, a register that holds an MMX value (exponent
++ * and sign all ones: a NaN) */
++static void examine(NcFrame *f, double x, bool none, bool mmx)
+ {
+-    const unsigned p = phys(f, 0);
+-    const double x = f->st[p].f;
+-    bool neg = std::signbit(x);
+     unsigned c;
+-    if (empty(f, 0)) {
++    if (none) {
+         c = NC_FSW_C3 | NC_FSW_C0;
+-    } else if (f->mmx & (1u << p)) {
+-        c = NC_FSW_C0; /* exponent and sign all ones: a NaN */
+-        neg = true;
+-    } else if (std::isnan(x)) {
++    } else if (mmx || std::isnan(x)) {
+         c = NC_FSW_C0;
+     } else if (std::isinf(x)) {
+         c = NC_FSW_C2 | NC_FSW_C0;
+@@ -737,7 +734,14 @@ static bool fxam(NcFrame *f, const Op *o)
+     } else {
+         c = NC_FSW_C2; /* (a double's denormal is normal in 80 bits) */
+     }
++    const bool neg = std::signbit(x) || (mmx && !none);
+     f->fsw = (uint16_t)((f->fsw & ~NC_FSW_CC) | c | (neg ? NC_FSW_C1 : 0));
++}
++
++static bool fxam(NcFrame *f, const Op *o)
++{
++    const unsigned p = phys(f, 0);
++    examine(f, f->st[p].f, empty(f, 0), f->mmx & (1u << p));
+     return true;
+ }
+ 
+@@ -1220,3 +1224,20 @@ bool decode_x87(const ZydisDecodedInstruction &in, const ZydisDecodedOperand *op
+ }
+ 
+ } // namespace interp
++
++extern "C" double nc_interp_x87_fn(NcFrame *f, unsigned fn, double x, double y)
++{
++    using namespace interp;
++    switch (fn) {
++    case NC_X87_SIN: return unary(f, U_SIN, x);
++    case NC_X87_COS: return unary(f, U_COS, x);
++    case NC_X87_2XM1: return unary(f, U_F2XM1, x);
++    case NC_X87_PATAN: return binary(f, B_PATAN, x, y);
++    case NC_X87_YL2X: return binary(f, B_YL2X, x, y);
++    case NC_X87_YL2XP1: return binary(f, B_YL2XP1, x, y);
++    case NC_X87_PREM: return binary(f, B_PREM, x, y);
++    case NC_X87_PREM1: return binary(f, B_PREM1, x, y);
++    case NC_X87_XAM_EMPTY: examine(f, x, true, false); return x;
++    default: examine(f, x, false, false); return x;
++    }
++}
+diff --git a/tests/native/cpu/a64diff.cpp b/tests/native/cpu/a64diff.cpp
+index 40de52b733..202a64f7d0 100644
+--- a/tests/native/cpu/a64diff.cpp
++++ b/tests/native/cpu/a64diff.cpp
+@@ -284,7 +284,8 @@ static void g_muldiv(Code &c)
+ static void g_misc(Code &c)
+ {
+     const unsigned cc = rn(16);
+-    switch (rn(13)) {
++    switch (rn(14)) {
++    case 12: emit_raw(c, {0xD7}); break;                                                        /* xlat */
+     case 0: emit(c, (ZydisMnemonic)(ZYDIS_MNEMONIC_SETB), {R(r8())}); break;
+     case 1: emit_raw(c, {0x0F, (uint8_t)(0x90 + cc), (uint8_t)(0xC0 + rn(3))}); break;          /* setcc al/cl/dl */
+     case 2: emit_raw(c, {0x0F, (uint8_t)(0x40 + cc), (uint8_t)(0xC0 + rn(3) * 8 + rn(8))}); break; /* cmovcc */
+@@ -390,7 +391,7 @@ static void g_x87(Code &c)
+     }
+ }
+ 
+-/* the x87's transcendentals and the rest the interpreter runs in place,
++/* the x87's transcendentals, FXAM and the rest the interpreter does,
+  * among translated loads, stores and exchanges; the status word after */
+ static void g_x87t(Code &c)
+ {
+@@ -401,6 +402,7 @@ static void g_x87t(Code &c)
+     static const ZydisMnemonic two[] = {ZYDIS_MNEMONIC_FSCALE, ZYDIS_MNEMONIC_FPREM, ZYDIS_MNEMONIC_FPREM1};
+     const unsigned si = rn((unsigned)g_depth);
+     bool interp = false;
++    uint32_t codes = 0x4700;
+     switch (rn(8)) {
+     case 0:
+         if (g_depth + g_maybe < 7) {
+@@ -410,7 +412,19 @@ static void g_x87t(Code &c)
+         break;
+     case 1: emit(c, ZYDIS_MNEMONIC_FXCH, {st(0), st(si)}); break;
+     case 2:
+-        if (rn(3)) {
++        if (rn(4) == 0) {
++            /* ST0, or the empty register above it */
++            const bool above = g_depth + g_maybe < 7 && rn(2);
++            codes = above ? 0x4500 : codes;  /* (the sign of what an empty one held is lost) */
++            if (above) {
++                emit(c, ZYDIS_MNEMONIC_FDECSTP, {});
++            }
++            emit(c, ZYDIS_MNEMONIC_FXAM, {});
++            if (above) {
++                emit(c, ZYDIS_MNEMONIC_FINCSTP, {});
++            }
++            interp = true;
++        } else if (rn(3)) {
+             emit(c, unary[rn(3)], {});
+             interp = true;
+         } else {
+@@ -456,7 +470,7 @@ static void g_x87t(Code &c)
+         /* its condition codes C0-C3 (C1 and C2 included), kept: the exception
+          * bits are the interpreter's alone (translated loads and stores set none) */
+         emit(c, ZYDIS_MNEMONIC_FNSTSW, {R(ZYDIS_REGISTER_AX)});
+-        emit(c, ZYDIS_MNEMONIC_AND, {R(ZYDIS_REGISTER_EAX), I(0x4700)});
++        emit(c, ZYDIS_MNEMONIC_AND, {R(ZYDIS_REGISTER_EAX), I(codes)});
+         emit(c, ZYDIS_MNEMONIC_MOV, {M(ZYDIS_REGISTER_EBX, 0x600 + (int32_t)c.bytes.size(), 4), R(ZYDIS_REGISTER_EAX)});
+     }
+ }

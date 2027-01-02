@@ -1,0 +1,718 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Hand the draws' commands to the driver some dozens at a time
+
+A draw's own code and the driver's are more than a Cortex-A35's instruction
+cache together, and threw each other out at every draw.
+
+---
+ hw/xbox/hle/vk/back.c       |   2 +-
+ hw/xbox/hle/vk/batch.c      |  34 +++--
+ hw/xbox/hle/vk/batch.h      |   4 +-
+ hw/xbox/hle/vk/batch_wrap.h | 107 +++++++-------
+ hw/xbox/hle/vk/cmdlist.h    | 334 ++++++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 416 insertions(+), 65 deletions(-)
+
+diff --git a/hw/xbox/hle/vk/back.c b/hw/xbox/hle/vk/back.c
+index 30a001b256..11982b7ae2 100644
+--- a/hw/xbox/hle/vk/back.c
++++ b/hw/xbox/hle/vk/back.c
+@@ -661,7 +661,7 @@ static VkCommandBuffer cb_get(void)
+             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+         T.vkBeginCommandBuffer(f->cb, &bi);
+-        hle_batch_slot(g_back.cur);     /* this slot's indices: its last use has completed */
++        hle_batch_slot(g_back.cur, f->cb);  /* this slot's indices: its last use has completed */
+         hle_draw_slot(g_back.cur);      /* and its push blocks and fbfetch sets */
+         {   /* Earlier submissions' writes before this one's commands: a frame
+              * split by a kick resumes its pass here and loads the attachments
+diff --git a/hw/xbox/hle/vk/batch.c b/hw/xbox/hle/vk/batch.c
+index 1219d5a679..45afea26df 100644
+--- a/hw/xbox/hle/vk/batch.c
++++ b/hw/xbox/hle/vk/batch.c
+@@ -58,36 +58,48 @@ static struct {
+     uint64_t batches, merged;
+ } g_b;
+ 
++static inline void batch_before(VkCommandBuffer cb);
++#include "hw/xbox/hle/vk/cmdlist.h"
++
+ /* Records the run held on cb: the plain draw for a run of one. */
+ static void flush(void)
+ {
+     VkCommandBuffer cb = g_b.cb;
+     g_b.cb = VK_NULL_HANDLE;
+     if (g_b.draws == 1) {
+-        R.vkCmdDraw(cb, g_b.count, 1, g_b.first, 0);
++        l_vkCmdDraw(cb, g_b.count, 1, g_b.first, 0);
+         return;
+     }
+-    R.vkCmdBindIndexBuffer(cb, g_b.buf, (VkDeviceSize)g_b.istart * 4, VK_INDEX_TYPE_UINT32);
++    l_vkCmdBindIndexBuffer(cb, g_b.buf, (VkDeviceSize)g_b.istart * 4, VK_INDEX_TYPE_UINT32);
+     if (!g_b.sew) {
+-        R.vkCmdSetPrimitiveRestartEnable(cb, VK_TRUE);
++        l_vkCmdSetPrimitiveRestartEnable(cb, VK_TRUE);
+     }
+-    R.vkCmdDrawIndexed(cb, g_b.n, 1, 0, (int32_t)g_b.base, 0);
++    l_vkCmdDrawIndexed(cb, g_b.n, 1, 0, (int32_t)g_b.base, 0);
+     if (!g_b.sew) {
+-        R.vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
++        l_vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
+     }
+     hle_draw_ibuf_lost();               /* the draw path's index buffer is no longer bound */
+     g_b.batches++;
+     g_b.merged += g_b.draws;
+ }
+ 
+-/* Anything recorded on cb comes after the held run. */
+-static inline void batch_before(VkCommandBuffer cb)
++/* Anything recorded on cb comes after the held run ... */
++static inline void run_before(VkCommandBuffer cb)
+ {
+     if (g_b.cb == cb && cb) {
+         flush();
+     }
+ }
+ 
++/* ... and what the driver records now, after the commands kept. */
++static inline void batch_before(VkCommandBuffer cb)
++{
++    run_before(cb);
++    if (cl_takes(cb) && g_cl.n) {
++        cl_record();
++    }
++}
++
+ #include "hw/xbox/hle/vk/batch_wrap.h"
+ 
+ void hle_batch_install(struct VolkDeviceTable *t)
+@@ -154,15 +166,17 @@ start:
+     return true;
+ }
+ 
+-void hle_batch_slot(unsigned slot)
++void hle_batch_slot(unsigned slot, VkCommandBuffer cb)
+ {
++    g_cl.cb = g_cl.off ? VK_NULL_HANDLE : cb;
++    g_cl.n = 0;
+     g_b.slot_base = (slot % SLOTS) * SLOT_INDICES;
+     g_b.pos = 0;
+ }
+ 
+ void hle_batch_flush(VkCommandBuffer cb)
+ {
+-    batch_before(cb);
++    run_before(cb);
+ }
+ 
+ void hle_batch_stats(uint64_t *batches, uint64_t *merged)
+@@ -186,6 +200,8 @@ static bool batch_wanted(void)
+ 
+ void hle_batch_init(void)
+ {
++    const char *cl = nc_devenv("XBASED_HLE_CMDLIST");   /* 0: each command straight to the driver */
++    g_cl.off = cl && !atoi(cl);
+     if (g_b.buf || !batch_wanted()) {
+         hle_log("xbased-hle-back", "strip batching %s", g_b.buf ? "on" : "off");
+         return;
+diff --git a/hw/xbox/hle/vk/batch.h b/hw/xbox/hle/vk/batch.h
+index 2f1f0b1c34..fea4ee945b 100644
+--- a/hw/xbox/hle/vk/batch.h
++++ b/hw/xbox/hle/vk/batch.h
+@@ -17,9 +17,9 @@ void hle_batch_install(struct VolkDeviceTable *t);
+  * debug.xbased.batch=0) records every draw as it comes. */
+ void hle_batch_init(void);
+ 
+-/* A command buffer starts for frame slot `slot`, whose previous recording
++/* The command buffer cb starts for frame slot `slot`, whose previous recording
+  * has completed: its share of the index buffer is free again. */
+-void hle_batch_slot(unsigned slot);
++void hle_batch_slot(unsigned slot, VkCommandBuffer cb);
+ 
+ /* A non-indexed strip or fan draw: true when the batch holds it (recorded
+  * later, with the strips that follow it), false to record it now. Without
+diff --git a/hw/xbox/hle/vk/batch_wrap.h b/hw/xbox/hle/vk/batch_wrap.h
+index d1036685c0..cdd7b6304f 100644
+--- a/hw/xbox/hle/vk/batch_wrap.h
++++ b/hw/xbox/hle/vk/batch_wrap.h
+@@ -1,7 +1,8 @@
+ /* One wrapper per command the back end records (hle_batch_install), in both
+  * lists below. A command recorded without one goes in before the strips held:
+  * they are drawn with its state (XIII's screen at half its light, its blending
+- * the next draw's). */
++ * the next draw's). Those the command list takes (cmdlist.h) are recorded into
++ * it. */
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdBeginQuery(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query, VkQueryControlFlags flags)
+ {
+@@ -17,32 +18,32 @@ static VKAPI_ATTR void VKAPI_CALL w_vkCmdBeginRendering(VkCommandBuffer commandB
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdBindDescriptorSets(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout, uint32_t firstSet, uint32_t descriptorSetCount, const VkDescriptorSet* pDescriptorSets, uint32_t dynamicOffsetCount, const uint32_t* pDynamicOffsets)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdBindDescriptorSets(commandBuffer, pipelineBindPoint, layout, firstSet, descriptorSetCount, pDescriptorSets, dynamicOffsetCount, pDynamicOffsets);
++    run_before(commandBuffer);
++    l_vkCmdBindDescriptorSets(commandBuffer, pipelineBindPoint, layout, firstSet, descriptorSetCount, pDescriptorSets, dynamicOffsetCount, pDynamicOffsets);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdBindIndexBuffer(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset, VkIndexType indexType)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdBindIndexBuffer(commandBuffer, buffer, offset, indexType);
++    run_before(commandBuffer);
++    l_vkCmdBindIndexBuffer(commandBuffer, buffer, offset, indexType);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdBindPipeline(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipeline pipeline)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdBindPipeline(commandBuffer, pipelineBindPoint, pipeline);
++    run_before(commandBuffer);
++    l_vkCmdBindPipeline(commandBuffer, pipelineBindPoint, pipeline);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdBindVertexBuffers(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount, const VkBuffer* pBuffers, const VkDeviceSize* pOffsets)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdBindVertexBuffers(commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets);
++    run_before(commandBuffer);
++    l_vkCmdBindVertexBuffers(commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount, const VkBuffer* pBuffers, const VkDeviceSize* pOffsets, const VkDeviceSize* pSizes, const VkDeviceSize* pStrides)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdBindVertexBuffers2(commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets, pSizes, pStrides);
++    run_before(commandBuffer);
++    l_vkCmdBindVertexBuffers2(commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets, pSizes, pStrides);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2* pBlitImageInfo)
+@@ -101,14 +102,14 @@ static VKAPI_ATTR void VKAPI_CALL w_vkCmdCopyImageToBuffer(VkCommandBuffer comma
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdDraw(commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
++    run_before(commandBuffer);
++    l_vkCmdDraw(commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdDrawIndexed(commandBuffer, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
++    run_before(commandBuffer);
++    l_vkCmdDrawIndexed(commandBuffer, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdEndQuery(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query)
+@@ -131,8 +132,8 @@ static VKAPI_ATTR void VKAPI_CALL w_vkCmdPipelineBarrier2(VkCommandBuffer comman
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout layout, VkShaderStageFlags stageFlags, uint32_t offset, uint32_t size, const void* pValues)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdPushConstants(commandBuffer, layout, stageFlags, offset, size, pValues);
++    run_before(commandBuffer);
++    l_vkCmdPushConstants(commandBuffer, layout, stageFlags, offset, size, pValues);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdPushDescriptorSetKHR(VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout, uint32_t set, uint32_t descriptorWriteCount, const VkWriteDescriptorSet* pDescriptorWrites)
+@@ -149,8 +150,8 @@ static VKAPI_ATTR void VKAPI_CALL w_vkCmdResetQueryPool(VkCommandBuffer commandB
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetBlendConstants(VkCommandBuffer commandBuffer, const float blendConstants[4])
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdSetBlendConstants(commandBuffer, blendConstants);
++    run_before(commandBuffer);
++    l_vkCmdSetBlendConstants(commandBuffer, blendConstants);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetColorBlendEnableEXT(VkCommandBuffer commandBuffer, uint32_t firstAttachment, uint32_t attachmentCount, const VkBool32* pColorBlendEnables)
+@@ -179,8 +180,8 @@ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetDepthClampEnableEXT(VkCommandBuffer
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetLineWidth(VkCommandBuffer commandBuffer, float lineWidth)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdSetLineWidth(commandBuffer, lineWidth);
++    run_before(commandBuffer);
++    l_vkCmdSetLineWidth(commandBuffer, lineWidth);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetPolygonModeEXT(VkCommandBuffer commandBuffer, VkPolygonMode polygonMode)
+@@ -191,38 +192,38 @@ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetPolygonModeEXT(VkCommandBuffer comma
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetCullMode(VkCommandBuffer commandBuffer, VkCullModeFlags cullMode)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdSetCullMode(commandBuffer, cullMode);
++    run_before(commandBuffer);
++    l_vkCmdSetCullMode(commandBuffer, cullMode);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetDepthBias(VkCommandBuffer commandBuffer, float depthBiasConstantFactor, float depthBiasClamp, float depthBiasSlopeFactor)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdSetDepthBias(commandBuffer, depthBiasConstantFactor, depthBiasClamp, depthBiasSlopeFactor);
++    run_before(commandBuffer);
++    l_vkCmdSetDepthBias(commandBuffer, depthBiasConstantFactor, depthBiasClamp, depthBiasSlopeFactor);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetDepthBiasEnable(VkCommandBuffer commandBuffer, VkBool32 depthBiasEnable)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdSetDepthBiasEnable(commandBuffer, depthBiasEnable);
++    run_before(commandBuffer);
++    l_vkCmdSetDepthBiasEnable(commandBuffer, depthBiasEnable);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetDepthCompareOp(VkCommandBuffer commandBuffer, VkCompareOp depthCompareOp)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdSetDepthCompareOp(commandBuffer, depthCompareOp);
++    run_before(commandBuffer);
++    l_vkCmdSetDepthCompareOp(commandBuffer, depthCompareOp);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetDepthTestEnable(VkCommandBuffer commandBuffer, VkBool32 depthTestEnable)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdSetDepthTestEnable(commandBuffer, depthTestEnable);
++    run_before(commandBuffer);
++    l_vkCmdSetDepthTestEnable(commandBuffer, depthTestEnable);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetDepthWriteEnable(VkCommandBuffer commandBuffer, VkBool32 depthWriteEnable)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdSetDepthWriteEnable(commandBuffer, depthWriteEnable);
++    run_before(commandBuffer);
++    l_vkCmdSetDepthWriteEnable(commandBuffer, depthWriteEnable);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetFragmentShadingRateKHR(VkCommandBuffer commandBuffer, const VkExtent2D* pFragmentSize, const VkFragmentShadingRateCombinerOpKHR combinerOps[2])
+@@ -233,56 +234,56 @@ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetFragmentShadingRateKHR(VkCommandBuff
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetFrontFace(VkCommandBuffer commandBuffer, VkFrontFace frontFace)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdSetFrontFace(commandBuffer, frontFace);
++    run_before(commandBuffer);
++    l_vkCmdSetFrontFace(commandBuffer, frontFace);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetPrimitiveRestartEnable(VkCommandBuffer commandBuffer, VkBool32 primitiveRestartEnable)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdSetPrimitiveRestartEnable(commandBuffer, primitiveRestartEnable);
++    run_before(commandBuffer);
++    l_vkCmdSetPrimitiveRestartEnable(commandBuffer, primitiveRestartEnable);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetPrimitiveTopology(VkCommandBuffer commandBuffer, VkPrimitiveTopology primitiveTopology)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdSetPrimitiveTopology(commandBuffer, primitiveTopology);
++    run_before(commandBuffer);
++    l_vkCmdSetPrimitiveTopology(commandBuffer, primitiveTopology);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetScissor(VkCommandBuffer commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const VkRect2D* pScissors)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdSetScissor(commandBuffer, firstScissor, scissorCount, pScissors);
++    run_before(commandBuffer);
++    l_vkCmdSetScissor(commandBuffer, firstScissor, scissorCount, pScissors);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetStencilCompareMask(VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask, uint32_t compareMask)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdSetStencilCompareMask(commandBuffer, faceMask, compareMask);
++    run_before(commandBuffer);
++    l_vkCmdSetStencilCompareMask(commandBuffer, faceMask, compareMask);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetStencilOp(VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask, VkStencilOp failOp, VkStencilOp passOp, VkStencilOp depthFailOp, VkCompareOp compareOp)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdSetStencilOp(commandBuffer, faceMask, failOp, passOp, depthFailOp, compareOp);
++    run_before(commandBuffer);
++    l_vkCmdSetStencilOp(commandBuffer, faceMask, failOp, passOp, depthFailOp, compareOp);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetStencilReference(VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask, uint32_t reference)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdSetStencilReference(commandBuffer, faceMask, reference);
++    run_before(commandBuffer);
++    l_vkCmdSetStencilReference(commandBuffer, faceMask, reference);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetStencilTestEnable(VkCommandBuffer commandBuffer, VkBool32 stencilTestEnable)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdSetStencilTestEnable(commandBuffer, stencilTestEnable);
++    run_before(commandBuffer);
++    l_vkCmdSetStencilTestEnable(commandBuffer, stencilTestEnable);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetStencilWriteMask(VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask, uint32_t writeMask)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdSetStencilWriteMask(commandBuffer, faceMask, writeMask);
++    run_before(commandBuffer);
++    l_vkCmdSetStencilWriteMask(commandBuffer, faceMask, writeMask);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetVertexInputEXT(VkCommandBuffer commandBuffer, uint32_t vertexBindingDescriptionCount, const VkVertexInputBindingDescription2EXT* pVertexBindingDescriptions, uint32_t vertexAttributeDescriptionCount, const VkVertexInputAttributeDescription2EXT* pVertexAttributeDescriptions)
+@@ -293,8 +294,8 @@ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetVertexInputEXT(VkCommandBuffer comma
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdSetViewport(VkCommandBuffer commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const VkViewport* pViewports)
+ {
+-    batch_before(commandBuffer);
+-    R.vkCmdSetViewport(commandBuffer, firstViewport, viewportCount, pViewports);
++    run_before(commandBuffer);
++    l_vkCmdSetViewport(commandBuffer, firstViewport, viewportCount, pViewports);
+ }
+ 
+ static VKAPI_ATTR void VKAPI_CALL w_vkCmdWriteTimestamp(VkCommandBuffer commandBuffer, VkPipelineStageFlagBits pipelineStage, VkQueryPool queryPool, uint32_t query)
+diff --git a/hw/xbox/hle/vk/cmdlist.h b/hw/xbox/hle/vk/cmdlist.h
+new file mode 100644
+index 0000000000..f9cd8f2a00
+--- /dev/null
++++ b/hw/xbox/hle/vk/cmdlist.h
+@@ -0,0 +1,334 @@
++/*
++ * xbased HLE GPU — the draws' commands kept, then recorded together (included by batch.c).
++ *
++ * A draw goes through some 20 KiB of the back end's code and as much of the
++ * driver's. Together they are more than a Cortex-A35's 32 KiB instruction cache:
++ * alternating, each draw threw out what the next one ran, and a third of the
++ * render thread's time went on fetching it again (Burnout 3, 1100 draws a
++ * frame). The commands a draw records are kept in a list instead, and handed to
++ * the driver some dozens of draws at a time.
++ *
++ * Only for the frame's command buffer (hle_batch_slot names it), whose commands
++ * come from the render thread; one of any other thread goes straight to the
++ * driver. Every command the list does not take records it first
++ * (batch_before), as does the buffer's end, so the order is the same.
++ */
++enum {
++    CL_PIPELINE, CL_SETS, CL_PUSH, CL_INDEX, CL_VERTEX, CL_VERTEX2, CL_VIEWPORT, CL_SCISSOR, CL_BLEND, CL_BIAS,
++    CL_WIDTH, CL_STENCIL_OP, CL_CULL, CL_FACE, CL_TOPOLOGY, CL_Z_TEST, CL_Z_WRITE, CL_Z_OP, CL_BIAS_ON, CL_S_TEST,
++    CL_S_MASK, CL_S_WRITE, CL_S_REF, CL_RESTART, CL_DRAW, CL_DRAW_INDEXED,
++};
++
++#define CL_WORDS 1024u      /* 8 KiB: a quarter of the L1 data cache, some 50 draws */
++#define CL_MAX_BIND 32u     /* bindings of one command the list takes */
++
++static struct {
++    VkCommandBuffer cb;     /* the buffer whose commands are kept; NULL: none */
++    bool off;
++    uint32_t n;
++    uint64_t w[CL_WORDS];
++} g_cl;
++
++static void cl_record(void);
++
++/* Room for a command of n words after its first, whose low byte is op and
++ * whose other bytes are the caller's (a: 24 bits, b: 32 bits). */
++static inline uint64_t *cl_put(unsigned op, uint32_t a, uint32_t b, uint32_t n)
++{
++    if (g_cl.n + n + 1 > CL_WORDS) {
++        cl_record();
++    }
++    uint64_t *p = g_cl.w + g_cl.n;
++    g_cl.n += n + 1;
++    *p = op | (uint64_t)a << 8 | (uint64_t)b << 32;
++    return p + 1;
++}
++
++static inline bool cl_takes(VkCommandBuffer cb)
++{
++    return cb == g_cl.cb && cb;
++}
++
++static VKAPI_ATTR void VKAPI_CALL l_vkCmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint point, VkPipeline pipe)
++{
++    if (!cl_takes(cb)) {
++        R.vkCmdBindPipeline(cb, point, pipe);
++        return;
++    }
++    memcpy(cl_put(CL_PIPELINE, point, 0, 1), &pipe, 8);
++}
++
++static VKAPI_ATTR void VKAPI_CALL l_vkCmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint point,
++                                                            VkPipelineLayout layout, uint32_t first, uint32_t count,
++                                                            const VkDescriptorSet *sets, uint32_t noff,
++                                                            const uint32_t *offs)
++{
++    if (!cl_takes(cb) || count != 1 || noff > 1 || point != VK_PIPELINE_BIND_POINT_GRAPHICS) {
++        batch_before(cb);
++        R.vkCmdBindDescriptorSets(cb, point, layout, first, count, sets, noff, offs);
++        return;
++    }
++    uint64_t *p = cl_put(CL_SETS, first << 1 | noff, noff ? offs[0] : 0, 2);
++    memcpy(p, &layout, 8);
++    memcpy(p + 1, sets, 8);
++}
++
++static VKAPI_ATTR void VKAPI_CALL l_vkCmdPushConstants(VkCommandBuffer cb, VkPipelineLayout layout,
++                                                       VkShaderStageFlags stages, uint32_t offset, uint32_t size,
++                                                       const void *v)
++{
++    if (!cl_takes(cb) || size > 1024 || offset > 0xFFFF || stages > 0xFFFF) {
++        batch_before(cb);
++        R.vkCmdPushConstants(cb, layout, stages, offset, size, v);
++        return;
++    }
++    uint64_t *p = cl_put(CL_PUSH, size, stages | offset << 16, 1 + (size + 7) / 8);
++    memcpy(p, &layout, 8);
++    memcpy(p + 1, v, size);
++}
++
++static VKAPI_ATTR void VKAPI_CALL l_vkCmdBindIndexBuffer(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off,
++                                                         VkIndexType type)
++{
++    if (!cl_takes(cb)) {
++        R.vkCmdBindIndexBuffer(cb, buf, off, type);
++        return;
++    }
++    uint64_t *p = cl_put(CL_INDEX, 0, (uint32_t)type, 2);
++    memcpy(p, &buf, 8);
++    p[1] = off;
++}
++
++static VKAPI_ATTR void VKAPI_CALL l_vkCmdBindVertexBuffers(VkCommandBuffer cb, uint32_t first, uint32_t count,
++                                                           const VkBuffer *bufs, const VkDeviceSize *offs)
++{
++    if (!cl_takes(cb) || count > CL_MAX_BIND) {
++        batch_before(cb);
++        R.vkCmdBindVertexBuffers(cb, first, count, bufs, offs);
++        return;
++    }
++    uint64_t *p = cl_put(CL_VERTEX, count, first, 2 * count);
++    memcpy(p, bufs, count * 8);
++    memcpy(p + count, offs, count * 8);
++}
++
++static VKAPI_ATTR void VKAPI_CALL l_vkCmdBindVertexBuffers2(VkCommandBuffer cb, uint32_t first, uint32_t count,
++                                                            const VkBuffer *bufs, const VkDeviceSize *offs,
++                                                            const VkDeviceSize *sizes, const VkDeviceSize *strides)
++{
++    if (!cl_takes(cb) || count > CL_MAX_BIND || sizes || !strides) {
++        batch_before(cb);
++        R.vkCmdBindVertexBuffers2(cb, first, count, bufs, offs, sizes, strides);
++        return;
++    }
++    uint64_t *p = cl_put(CL_VERTEX2, count, first, 3 * count);
++    memcpy(p, bufs, count * 8);
++    memcpy(p + count, offs, count * 8);
++    memcpy(p + 2 * count, strides, count * 8);
++}
++
++static VKAPI_ATTR void VKAPI_CALL l_vkCmdSetViewport(VkCommandBuffer cb, uint32_t first, uint32_t count,
++                                                     const VkViewport *v)
++{
++    if (!cl_takes(cb) || first || count != 1) {
++        batch_before(cb);
++        R.vkCmdSetViewport(cb, first, count, v);
++        return;
++    }
++    memcpy(cl_put(CL_VIEWPORT, 0, 0, 3), v, sizeof(*v));
++}
++
++static VKAPI_ATTR void VKAPI_CALL l_vkCmdSetScissor(VkCommandBuffer cb, uint32_t first, uint32_t count,
++                                                    const VkRect2D *r)
++{
++    if (!cl_takes(cb) || first || count != 1) {
++        batch_before(cb);
++        R.vkCmdSetScissor(cb, first, count, r);
++        return;
++    }
++    memcpy(cl_put(CL_SCISSOR, 0, 0, 2), r, sizeof(*r));
++}
++
++static VKAPI_ATTR void VKAPI_CALL l_vkCmdSetBlendConstants(VkCommandBuffer cb, const float c[4])
++{
++    if (!cl_takes(cb)) {
++        R.vkCmdSetBlendConstants(cb, c);
++        return;
++    }
++    memcpy(cl_put(CL_BLEND, 0, 0, 2), c, 16);
++}
++
++static VKAPI_ATTR void VKAPI_CALL l_vkCmdSetDepthBias(VkCommandBuffer cb, float constant, float clamp, float slope)
++{
++    if (!cl_takes(cb)) {
++        R.vkCmdSetDepthBias(cb, constant, clamp, slope);
++        return;
++    }
++    const float v[4] = { constant, clamp, slope, 0.0f };
++    memcpy(cl_put(CL_BIAS, 0, 0, 2), v, 16);
++}
++
++static VKAPI_ATTR void VKAPI_CALL l_vkCmdSetLineWidth(VkCommandBuffer cb, float width)
++{
++    if (!cl_takes(cb)) {
++        R.vkCmdSetLineWidth(cb, width);
++        return;
++    }
++    uint32_t v;
++    memcpy(&v, &width, 4);
++    cl_put(CL_WIDTH, 0, v, 0);
++}
++
++static VKAPI_ATTR void VKAPI_CALL l_vkCmdSetStencilOp(VkCommandBuffer cb, VkStencilFaceFlags face, VkStencilOp fail,
++                                                      VkStencilOp pass, VkStencilOp zfail, VkCompareOp cmp)
++{
++    if (!cl_takes(cb)) {
++        R.vkCmdSetStencilOp(cb, face, fail, pass, zfail, cmp);
++        return;
++    }
++    cl_put(CL_STENCIL_OP, face, (uint32_t)fail | (uint32_t)pass << 8 | (uint32_t)zfail << 16 | (uint32_t)cmp << 24, 0);
++}
++
++/* The commands of one value */
++#define CL_ONE(name, type, op)                                              \
++static VKAPI_ATTR void VKAPI_CALL l_##name(VkCommandBuffer cb, type v)      \
++{                                                                           \
++    if (!cl_takes(cb)) {                                                    \
++        R.name(cb, v);                                                      \
++        return;                                                             \
++    }                                                                       \
++    cl_put(op, 0, (uint32_t)v, 0);                                          \
++}
++CL_ONE(vkCmdSetCullMode, VkCullModeFlags, CL_CULL)
++CL_ONE(vkCmdSetFrontFace, VkFrontFace, CL_FACE)
++CL_ONE(vkCmdSetPrimitiveTopology, VkPrimitiveTopology, CL_TOPOLOGY)
++CL_ONE(vkCmdSetDepthTestEnable, VkBool32, CL_Z_TEST)
++CL_ONE(vkCmdSetDepthWriteEnable, VkBool32, CL_Z_WRITE)
++CL_ONE(vkCmdSetDepthCompareOp, VkCompareOp, CL_Z_OP)
++CL_ONE(vkCmdSetDepthBiasEnable, VkBool32, CL_BIAS_ON)
++CL_ONE(vkCmdSetStencilTestEnable, VkBool32, CL_S_TEST)
++CL_ONE(vkCmdSetPrimitiveRestartEnable, VkBool32, CL_RESTART)
++
++/* ... of a stencil face and one */
++#define CL_FACED(name, op)                                                                        \
++static VKAPI_ATTR void VKAPI_CALL l_##name(VkCommandBuffer cb, VkStencilFaceFlags face, uint32_t v) \
++{                                                                                                 \
++    if (!cl_takes(cb)) {                                                                          \
++        R.name(cb, face, v);                                                                      \
++        return;                                                                                   \
++    }                                                                                             \
++    cl_put(op, face, v, 0);                                                                       \
++}
++CL_FACED(vkCmdSetStencilCompareMask, CL_S_MASK)
++CL_FACED(vkCmdSetStencilWriteMask, CL_S_WRITE)
++CL_FACED(vkCmdSetStencilReference, CL_S_REF)
++
++static VKAPI_ATTR void VKAPI_CALL l_vkCmdDraw(VkCommandBuffer cb, uint32_t count, uint32_t instances, uint32_t first,
++                                              uint32_t first_instance)
++{
++    if (!cl_takes(cb) || instances != 1 || first_instance) {
++        batch_before(cb);
++        R.vkCmdDraw(cb, count, instances, first, first_instance);
++        return;
++    }
++    *cl_put(CL_DRAW, 0, count, 1) = first;
++}
++
++static VKAPI_ATTR void VKAPI_CALL l_vkCmdDrawIndexed(VkCommandBuffer cb, uint32_t count, uint32_t instances,
++                                                     uint32_t first, int32_t base, uint32_t first_instance)
++{
++    if (!cl_takes(cb) || instances != 1 || first_instance) {
++        batch_before(cb);
++        R.vkCmdDrawIndexed(cb, count, instances, first, base, first_instance);
++        return;
++    }
++    *cl_put(CL_DRAW_INDEXED, 0, count, 1) = first | (uint64_t)(uint32_t)base << 32;
++}
++
++/* The commands kept, recorded in their order. */
++static void cl_record(void)
++{
++    const VkCommandBuffer cb = g_cl.cb;
++    const uint64_t *p = g_cl.w, *end = p + g_cl.n;
++    g_cl.n = 0;
++    while (p < end) {
++        const uint64_t h = *p++;
++        const uint32_t a = (uint32_t)(h >> 8) & 0xFFFFFF, b = (uint32_t)(h >> 32);
++        switch ((unsigned)(h & 0xFF)) {
++        case CL_PIPELINE:
++            R.vkCmdBindPipeline(cb, (VkPipelineBindPoint)a, *(const VkPipeline *)p);
++            p += 1;
++            break;
++        case CL_SETS:
++            R.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, *(const VkPipelineLayout *)p, a >> 1, 1,
++                                      (const VkDescriptorSet *)(p + 1), a & 1, &b);
++            p += 2;
++            break;
++        case CL_PUSH:
++            R.vkCmdPushConstants(cb, *(const VkPipelineLayout *)p, b & 0xFFFF, b >> 16, a, p + 1);
++            p += 1 + (a + 7) / 8;
++            break;
++        case CL_INDEX:
++            R.vkCmdBindIndexBuffer(cb, *(const VkBuffer *)p, p[1], (VkIndexType)b);
++            p += 2;
++            break;
++        case CL_VERTEX:
++            R.vkCmdBindVertexBuffers(cb, b, a, (const VkBuffer *)p, (const VkDeviceSize *)(p + a));
++            p += 2 * a;
++            break;
++        case CL_VERTEX2:
++            R.vkCmdBindVertexBuffers2(cb, b, a, (const VkBuffer *)p, (const VkDeviceSize *)(p + a), NULL,
++                                      (const VkDeviceSize *)(p + 2 * a));
++            p += 3 * a;
++            break;
++        case CL_VIEWPORT:
++            R.vkCmdSetViewport(cb, 0, 1, (const VkViewport *)p);
++            p += 3;
++            break;
++        case CL_SCISSOR:
++            R.vkCmdSetScissor(cb, 0, 1, (const VkRect2D *)p);
++            p += 2;
++            break;
++        case CL_BLEND:
++            R.vkCmdSetBlendConstants(cb, (const float *)p);
++            p += 2;
++            break;
++        case CL_BIAS: {
++            const float *f = (const float *)p;
++            R.vkCmdSetDepthBias(cb, f[0], f[1], f[2]);
++            p += 2;
++            break;
++        }
++        case CL_WIDTH: {
++            float f;
++            memcpy(&f, &b, 4);
++            R.vkCmdSetLineWidth(cb, f);
++            break;
++        }
++        case CL_STENCIL_OP:
++            R.vkCmdSetStencilOp(cb, a, (VkStencilOp)(b & 0xFF), (VkStencilOp)(b >> 8 & 0xFF),
++                                (VkStencilOp)(b >> 16 & 0xFF), (VkCompareOp)(b >> 24));
++            break;
++        case CL_CULL: R.vkCmdSetCullMode(cb, b); break;
++        case CL_FACE: R.vkCmdSetFrontFace(cb, (VkFrontFace)b); break;
++        case CL_TOPOLOGY: R.vkCmdSetPrimitiveTopology(cb, (VkPrimitiveTopology)b); break;
++        case CL_Z_TEST: R.vkCmdSetDepthTestEnable(cb, b); break;
++        case CL_Z_WRITE: R.vkCmdSetDepthWriteEnable(cb, b); break;
++        case CL_Z_OP: R.vkCmdSetDepthCompareOp(cb, (VkCompareOp)b); break;
++        case CL_BIAS_ON: R.vkCmdSetDepthBiasEnable(cb, b); break;
++        case CL_S_TEST: R.vkCmdSetStencilTestEnable(cb, b); break;
++        case CL_S_MASK: R.vkCmdSetStencilCompareMask(cb, a, b); break;
++        case CL_S_WRITE: R.vkCmdSetStencilWriteMask(cb, a, b); break;
++        case CL_S_REF: R.vkCmdSetStencilReference(cb, a, b); break;
++        case CL_RESTART: R.vkCmdSetPrimitiveRestartEnable(cb, b); break;
++        case CL_DRAW:
++            R.vkCmdDraw(cb, b, 1, (uint32_t)*p++, 0);
++            break;
++        case CL_DRAW_INDEXED: {
++            const uint64_t v = *p++;
++            R.vkCmdDrawIndexed(cb, b, 1, (uint32_t)v, (int32_t)(v >> 32), 0);
++            break;
++        }
++        }
++    }
++}

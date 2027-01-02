@@ -1,0 +1,485 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Make blocks with x87 code for the TOP they are reached with
+
+It works as for the precision and rounding already. The registers have fixed
+addresses then, and writing them back on the way out takes a third of the
+instructions.
+
+A jump from a block that leaves a known x87 state goes past the next one's check
+of it. One to a higher address goes past the interrupt poll: every loop has a
+jump backwards, an indirect one or a return the prediction missed, and those
+keep it.
+
+By the model of the A35's pipeline: 13 to 15 % fewer cycles in the code of Halo,
+Fable, Burnout 3 and Jet Set Radio Future.
+
+---
+ native/cpu/a64/jit.cpp          | 55 +++++++++++++++++++++---------
+ native/cpu/a64/jit.h            | 11 +++++-
+ native/cpu/a64/translate.cpp    | 72 +++++++++++++++++++++++----------------
+ native/cpu/a64/translate.h      | 11 +++++-
+ native/cpu/a64/translate_fp.cpp | 74 ++++++++++++++++++++++++++++++++---------
+ 5 files changed, 161 insertions(+), 62 deletions(-)
+
+diff --git a/native/cpu/a64/jit.cpp b/native/cpu/a64/jit.cpp
+index be4e94ca5f..5a74c381fc 100644
+--- a/native/cpu/a64/jit.cpp
++++ b/native/cpu/a64/jit.cpp
+@@ -365,30 +365,50 @@ static void flush_all(NcCpu *cpu)
+     nc_log("xbased-native", "cpu: translation buffer flushed (%llu so far)", (unsigned long long)cpu->flushes);
+ }
+ 
++/* where an exit to the blocks at main's address goes: past the check of the
++ * x87 state for the one made for what it leaves, past the poll forwards */
++static const uint32_t *way_in(const Exit &e, const Block *main)
++{
++    for (const Block *v = main; v; v = v->next_variant) {
++        if (!v->dead && v->body && (!v->key_mask || (e.key >= 0 && !((e.key ^ v->key) & v->key_mask)))) {
++            return e.forward ? v->body : v->polled;
++        }
++    }
++    return main->entry;
++}
++
++/* the exits to eip chained to its blocks */
++static void link_incoming(NcCpu *cpu, uint32_t eip, const Block *main)
++{
++    auto in = cpu->incoming.find(eip);
++    if (in == cpu->incoming.end()) {
++        return;
++    }
++    size_t live = 0; /* (dead ones' sites go: code that keeps changing would leave more each time) */
++    for (auto &site : in->second) {
++        if (!site.first->dead) {
++            const Exit &e = site.first->exits[site.second];
++            chain(e, way_in(e, main));
++            in->second[live++] = site;
++        }
++    }
++    in->second.resize(live);
++}
++
+ static void link_block(NcCpu *cpu, Block *b)
+ {
+     for (unsigned i = 0; i < b->exits.size(); i++) {
+         Exit &e = b->exits[i];
+         auto it = cpu->blocks.find(e.target);
+         if (it != cpu->blocks.end() && !it->second->dead) {
+-            chain(e, it->second->entry);
++            chain(e, way_in(e, it->second));
+         }
+         cpu->incoming[e.target].push_back({b, i});
+     }
+     if (b->bypass || b->variant) {
+         return;
+     }
+-    auto in = cpu->incoming.find(b->eip);
+-    if (in != cpu->incoming.end()) {
+-        size_t live = 0; /* (dead ones' sites go: code that keeps changing would leave more each time) */
+-        for (auto &site : in->second) {
+-            if (!site.first->dead) {
+-                chain(site.first->exits[site.second], b->entry);
+-                in->second[live++] = site;
+-            }
+-        }
+-        in->second.resize(live);
+-    }
++    link_incoming(cpu, b->eip, b);
+ }
+ 
+ /* A block unlinked (its code was replaced): it isn't freed, as it may be
+@@ -405,6 +425,10 @@ static void kill_block(NcCpu *cpu, Block *b)
+         repatch(e.site, e.stub);
+     }
+     if (b->variant) {
++        auto it = cpu->blocks.find(b->eip);
++        if (it != cpu->blocks.end() && !it->second->dead) {
++            link_incoming(cpu, b->eip, it->second);
++        }
+         return;
+     }
+     if (b->bypass) {
+@@ -651,17 +675,17 @@ extern "C" void nc_a64_lookup(NcFrame *frame)
+         return;
+     }
+     if (js->exit_info == EXIT_REFCW) {
+-        /* the block was made for another x87 precision or rounding: one for this one,
++        /* the block was made for another x87 precision, rounding or TOP: one for this one,
+          * at the end of the block's chain of variants */
+         js->exit_info = EXIT_NONE;
+         cpu->refcw++;
+         const uint32_t eip = (uint32_t)f->rip;
+         auto it = cpu->blocks.find(eip);
+         if (it != cpu->blocks.end()) {
+-            const uint16_t pc = f->fcw & 0xF00;
++            const uint16_t key = (uint16_t)((f->fcw & 0xF00) | (f->top & 7));
+             Block *last = it->second;
+             for (Block *v = last; v; v = v->next_variant) {
+-                if (!v->dead && v->fcw_pc == pc) {
++                if (!v->dead && !((v->key ^ key) & v->key_mask)) {
+                     js->next_code = (uint64_t)(uintptr_t)v->code;
+                     return;
+                 }
+@@ -677,6 +701,7 @@ extern "C" void nc_a64_lookup(NcFrame *frame)
+             } else if (last->pc_fail) {
+                 repatch(last->pc_fail, nv->code);
+                 last->next_variant = nv;
++                link_incoming(cpu, eip, it->second);
+             }
+             js->next_code = (uint64_t)(uintptr_t)nv->code;
+             return;
+diff --git a/native/cpu/a64/jit.h b/native/cpu/a64/jit.h
+index cb3a26fda0..81a315abbe 100644
+--- a/native/cpu/a64/jit.h
++++ b/native/cpu/a64/jit.h
+@@ -176,6 +176,8 @@ struct Exit {
+     uint32_t *stub;         /* its unchained target: the dispatcher with the guest address */
+     uint32_t target;
+     uint32_t *tramp;        /* a B.cond's B to targets out of its reach, or nullptr */
++    int32_t key;            /* the x87 state it leaves (Block::key), -1 not known */
++    bool forward;           /* to a higher address than its block's: no interrupt poll needed */
+ };
+ 
+ struct Block {
+@@ -187,7 +189,14 @@ struct Block {
+     uint16_t slow = 0;      /* its accesses the host made for it since slow_ms (nc_cpu_grp_slow) */
+     uint32_t slow_ms = 0;
+     bool variant = false;   /* made for another x87 precision or rounding than the eip's first block */
+-    uint16_t fcw_pc = 0;    /* the x87 precision and rounding it was made for (FCW & 0xF00, blocks with x87 arithmetic) */
++    /* what a block with x87 code was made for: its precision and rounding
++     * (FCW & 0xF00), and without MMX code in it TOP; key_mask: the bits it
++     * checks. A jump that leaves a known state for it goes past the check
++     * (polled), one forwards past the interrupt poll too (body): every loop
++     * has a jump backwards, a return the prediction missed or an indirect one,
++     * which don't. nullptr: only by the entry. */
++    uint16_t key = 0, key_mask = 0;
++    uint32_t *polled = nullptr, *body = nullptr;
+     uint32_t *pc_fail = nullptr;    /* the branch taken for another precision */
+     Block *next_variant = nullptr;
+     std::vector<uint32_t> extra_pages;  /* pages of the code after it whose flags it relies on */
+diff --git a/native/cpu/a64/translate.cpp b/native/cpu/a64/translate.cpp
+index e5ca84e3f6..7c74046131 100644
+--- a/native/cpu/a64/translate.cpp
++++ b/native/cpu/a64/translate.cpp
+@@ -445,7 +445,7 @@ void Translator::exit_way(uint32_t live)
+ 
+ void Translator::exit_to(uint32_t target)
+ {
+-    exits.push_back({a.p, target, false});
++    exits.push_back({a.p, target, false, x87_key()});
+     a.b(a.p);
+ }
+ 
+@@ -484,6 +484,7 @@ void Translator::interp_here()
+     });
+     /* the frame is the interpreter's now: the x87 and MMX state loaded again as used */
+     x87 = X87State();
++    top = -1;
+ }
+ 
+ void Translator::exit_interp(uint32_t at)
+@@ -1953,7 +1954,7 @@ Translator::Result Translator::jcc(unsigned cc)
+     /* nothing to do on the way out: the B.cond is the taken way's exit */
+     const bool direct = (cc & 0xE) != 0xA && !x87.used && !x87.mmx && !(inv && (live_taken & FL_CF));
+     if (direct) {
+-        exits.push_back({site, target, true});
++        exits.push_back({site, target, true, x87_key()});
+     }
+     exit_way(live_fall);
+     exit_to(fall);
+@@ -2049,7 +2050,7 @@ Translator::Result Translator::call()
+     a.adr(16, a.p);
+     a.stp(16, T0, SP, -16, true, 3);
+     if (direct) {
+-        exits.push_back({a.p, ret_to + (uint32_t)o.imm.value.s, false});
++        exits.push_back({a.p, ret_to + (uint32_t)o.imm.value.s, false, x87_key()});
+         a.bl(a.p);
+     } else {
+         a.mov(T0, T2);
+@@ -2060,6 +2061,7 @@ Translator::Result Translator::call()
+         const int64_t d = (uint8_t *)a.p - (uint8_t *)adr;
+         *adr = 0x10000000u | ((uint32_t)d & 3) << 29 | (((uint32_t)(d >> 2)) & 0x7FFFF) << 5 | 16;
+     }
++    top = -1;   /* (whatever the called code left) */
+     exit_to(ret_to);
+     return END;
+ }
+@@ -2951,19 +2953,16 @@ bool Translator::run()
+         x87 = X87State();
+         x87_copy = -1;
+         fuse = FUSE_NONE;
++        fcw_set = false;
+         x87_block = false;
+         fcw_pc = 0;
+         fcw_rc = 0;
+         rc_on = false;
+ 
+-        /* the interrupt poll, the x87 precision check */
+-        uint32_t *poll = nullptr;
+-        if (!b->bypass) {
+-            a.ldr(16, RS, F_POLL);
+-            poll = a.p;
+-            a.cbnz(16, a.p);
+-        }
+-        uint32_t *pc_check = nullptr;
++        /* the x87 state it is made for, the interrupt poll */
++        uint32_t *pc_check = nullptr, *mmx_check = nullptr;
++        top = -1;
++        b->key = b->key_mask = 0;
+         for (const Insn &i : insns) {
+             if (fp_class(i.in) && i.in.mnemonic != ZYDIS_MNEMONIC_FLDCW && i.in.mnemonic != ZYDIS_MNEMONIC_FNSTCW &&
+                 i.in.mnemonic != ZYDIS_MNEMONIC_FNSTSW) {
+@@ -2971,35 +2970,50 @@ bool Translator::run()
+             }
+         }
+         if (x87_block) {
+-            /* made for the control word's precision and rounding */
++            bool has_mmx = false;
++            for (const Insn &i : insns) {
++                has_mmx |= i.in.meta.isa_ext == ZYDIS_ISA_EXT_MMX || mmx_class(i);
++            }
++            /* the control word's precision and rounding, and TOP */
+             const uint16_t key = rt.js->f.fcw & 0xF00;
+             fcw_pc = key & 0x300;
+             fcw_rc = (key >> 10) & 3;
+-            b->fcw_pc = key;
++            b->key = key;
++            b->key_mask = 0xF00;
+             a.ldrh(16, RS, F_FCW);
++            if (!has_mmx) {
++                top = rt.js->f.top & 7;
++                b->key |= (uint16_t)top;
++                b->key_mask |= 7;
++                a.ldrb(17, RS, F_TOP);
++                a.ldrb(T0, RS, F_MMX);
++            }
+             a.logici(false, 0, 16, 16, 0xF00);
+-            if (key) {
+-                a.logici(false, 2, 16, 16, key);
++            if (!has_mmx) {
++                a.orr(16, 16, 17);
++            }
++            if (b->key) {
++                a.addsub_imm(false, true, false, 16, 16, b->key);
+             }
+             pc_check = a.p;
+             a.cbnz(16, a.p);
+-        }
+-        /* x87 code reads its registers as doubles: one that holds an MMX
+-         * value (FRSTOR / FXRSTOR, a state loaded: an 80-bit -inf or negative
+-         * NaN reads as one) is made the x87 value first, by the C side. Not
+-         * in a block with MMX code, which reads them as they are. */
+-        uint32_t *mmx_check = nullptr;
+-        if (x87_block) {
+-            bool has_mmx = false;
+-            for (const Insn &i : insns) {
+-                has_mmx |= i.in.meta.isa_ext == ZYDIS_ISA_EXT_MMX || mmx_class(i);
+-            }
++            /* x87 code reads its registers as doubles: one that holds an MMX
++             * value (FRSTOR / FXRSTOR, a state loaded: an 80-bit -inf or negative
++             * NaN reads as one) is made the x87 value first, by the C side. Not
++             * in a block with MMX code, which reads them as they are. */
+             if (!has_mmx) {
+-                a.ldrb(16, RS, F_MMX);
+                 mmx_check = a.p;
+-                a.cbnz(16, a.p);
++                a.cbnz(T0, a.p);
+             }
+         }
++        b->polled = has_known_entry() ? a.p : nullptr;
++        uint32_t *poll = nullptr;
++        if (!b->bypass) {
++            a.ldr(16, RS, F_POLL);
++            poll = a.p;
++            a.cbnz(16, a.p);
++        }
++        b->body = b->polled ? a.p : nullptr;
+ 
+         size_t stop = insns.size();
+         bool ended = false, fallback = false;
+@@ -3159,7 +3173,7 @@ bool Translator::run()
+                 a.b(stub);
+             }
+             Asm::patch(pe.site, stub);
+-            b->exits.push_back({pe.site, stub, pe.target, tramp});
++            b->exits.push_back({pe.site, stub, pe.target, tramp, pe.key, pe.target > b->eip});
+         }
+         b->code_end = a.p;
+         return !a.failed;
+diff --git a/native/cpu/a64/translate.h b/native/cpu/a64/translate.h
+index f84311932a..66ea5b3864 100644
+--- a/native/cpu/a64/translate.h
++++ b/native/cpu/a64/translate.h
+@@ -86,11 +86,16 @@ public:
+     bool fuse_compare(bool comi);   /* at the comparison: whether it is one (fuse set) */
+     void fsw_to_ax();           /* FNSTSW AX (translate_fp.cpp) */
+ 
++    bool fcw_set = false;       /* a FLDCW ends it: what follows runs under another control word */
++    int top = -1;               /* TOP at the block's start, when it was made for one (Block::key): the x87
++                                 * registers at their own addresses, none of them MMX's */
+     struct PendingExit {
+         uint32_t *site;
+         uint32_t target;
+         bool cond;              /* a B.cond (its reach 1 MiB: a trampoline beside it) */
++        int32_t key;            /* (Exit) */
+     };
++    int32_t x87_key() const { return top >= 0 && !fcw_set ? (int32_t)(b->key & 0xF00) | ((top + x87.delta) & 7) : -1; }
+     std::vector<PendingExit> exits;
+     struct Cold {
+         uint32_t *site;
+@@ -147,9 +152,13 @@ public:
+     void x87_push();
+     void x87_pop();
+     void x87_writeback();
+-    void x87_top_reg();             /* RTOP loaded (once a block) */
++    void x87_top_reg();             /* RTOP loaded (once a block; not where TOP is known) */
++    void x87_slot(bool load, unsigned rel);
++    void x87_top(unsigned rd);      /* TOP now */
+     uint16_t x87_state_index(const X87State &s);
+ 
++    /* entries past the checks: not where the guest code itself is looked at first */
++    bool has_known_entry() const { return !own_check && !b->bypass; }
+     bool self_check();              /* after run(): the way into a block that looks at its guest code */
+ 
+     /* instruction groups */
+diff --git a/native/cpu/a64/translate_fp.cpp b/native/cpu/a64/translate_fp.cpp
+index e599257188..51f0331e74 100644
+--- a/native/cpu/a64/translate_fp.cpp
++++ b/native/cpu/a64/translate_fp.cpp
+@@ -7,27 +7,42 @@
+  *
+  * The x87 stack: a block knows TOP relative to its start (x87.delta), keeps
+  * each slot it touches in d8 + (slot relative to the entry TOP) and writes
+- * them back with TOP and the tag word at its exits; RTOP holds the entry
+- * TOP from the block's first x87 instruction on.
++ * them back with TOP and the tag word at its exits. A block is made for the
++ * TOP it was reached with (Block::key); one with MMX code, or past an
++ * instruction left to the interpreter, has it in RTOP from its first x87
++ * instruction on.
+  */
+ #include "native/cpu/a64/translate.h"
+ 
+ namespace a64jit {
+ 
++/* x16 = the frame's address of relative slot rel's physical register */
++static void slot_addr(Asm &a, unsigned rel)
++{
++    a.addsub_imm(false, false, false, 16, RTOP, rel);
++    a.logici(false, 0, 16, 16, 7);
++    a.add(16, RS, 16, true, LSL, 3);
++}
++
+ void Translator::x87_top_reg()
+ {
+     if (!x87.used) {
+-        a.ldrb(RTOP, RS, F_TOP);
++        if (top < 0) {
++            a.ldrb(RTOP, RS, F_TOP);
++        }
+         x87.used = true;
+     }
+ }
+ 
+-/* x16 = the frame's address of relative slot rel's physical register */
+-static void slot_addr(Asm &a, unsigned rel)
++/* the x87 register of relative slot rel in the frame */
++void Translator::x87_slot(bool load, unsigned rel)
+ {
+-    a.addsub_imm(false, false, false, 16, RTOP, rel);
+-    a.logici(false, 0, 16, 16, 7);
+-    a.add(16, RS, 16, true, LSL, 3);
++    if (top >= 0) {
++        a.fldst(3, load, VST + rel, RS, F_ST + 8 * (int32_t)((top + rel) & 7));
++        return;
++    }
++    slot_addr(a, rel);
++    a.fldst(3, load, VST + rel, 16, F_ST);
+ }
+ 
+ unsigned Translator::st(int i)
+@@ -35,8 +50,7 @@ unsigned Translator::st(int i)
+     x87_top_reg();
+     const unsigned rel = (unsigned)(x87.delta + i) & 7;
+     if (!(x87.loaded & (1u << rel))) {
+-        slot_addr(a, rel);
+-        a.fldst(3, true, VST + rel, 16, F_ST);
++        x87_slot(true, rel);
+         x87.loaded |= (uint8_t)(1u << rel);
+     }
+     return VST + rel;
+@@ -114,10 +128,29 @@ void Translator::x87_writeback()
+     }
+     for (unsigned rel = 0; rel < 8; rel++) {
+         if (x87.dirty & (1u << rel)) {
+-            slot_addr(a, rel);
+-            a.fldst(3, false, VST + rel, 16, F_ST);
++            x87_slot(false, rel);
+         }
+     }
++    if (top >= 0) {
++        auto rot = [this](uint8_t m) { return (uint32_t)(uint8_t)((m << top) | (m >> ((8 - top) & 7))); };
++        if (x87.tag_set || x87.tag_clr) {
++            a.ldrb(17, RS, F_FTW);
++            if (x87.tag_clr) {
++                a.movz(16, rot(x87.tag_clr));
++                a.bic(17, 17, 16);
++            }
++            if (x87.tag_set) {
++                a.movz(16, rot(x87.tag_set));
++                a.orr(17, 17, 16);
++            }
++            a.strb(17, RS, F_FTW);
++        }
++        if (x87.delta & 7) {
++            a.movz(16, (unsigned)(top + x87.delta) & 7);
++            a.strb(16, RS, F_TOP);
++        }
++        return;
++    }
+     if (x87.tag_set || x87.tag_clr) {
+         a.ldrb(17, RS, F_FTW);
+         if (x87.tag_clr) {
+@@ -319,14 +352,23 @@ static void x87_fsw_from_cmp(Translator &t)
+     t.a.strb(T2, RS, F_FSW + 1);
+ }
+ 
++void Translator::x87_top(unsigned rd)
++{
++    if (top >= 0) {
++        a.movz(rd, (unsigned)(top + x87.delta) & 7);
++        return;
++    }
++    a.addsub_imm(false, false, false, rd, RTOP, (unsigned)(x87.delta & 7));
++    a.logici(false, 0, rd, rd, 7);
++}
++
+ void Translator::fsw_to_ax()
+ {
+     x87_top_reg();
+     a.ldrh(T1, RS, F_FSW);
+     fpsr_flags(a, T3, T4);  /* the exception flags raised since the last transition (jit.h) */
+     a.orr(T1, T1, T3);
+-    a.addsub_imm(false, false, false, T2, RTOP, (unsigned)(x87.delta & 7));
+-    a.logici(false, 0, T2, T2, 7);
++    x87_top(T2);
+     a.orr(T1, T1, T2, false, LSL, 11);
+     a.bfi(greg(NC_EAX), T1, 0, 16);
+ }
+@@ -661,8 +703,7 @@ static Translator::Result x87_insn(Translator &t)
+         a.ldrh(T1, RS, F_FSW);
+         fpsr_flags(a, T3, T4);  /* the exception flags raised since the last transition (jit.h) */
+         a.orr(T1, T1, T3);
+-        a.addsub_imm(false, false, false, T2, RTOP, (unsigned)(t.x87.delta & 7));
+-        a.logici(false, 0, T2, T2, 7);
++        t.x87_top(T2);
+         a.orr(T1, T1, T2, false, LSL, 11);
+         if (!x.m) {
+             /* FNSTSW AX */
+@@ -696,6 +737,7 @@ static Translator::Result x87_insn(Translator &t)
+         }
+         t.mem(1, 1, T1, m);
+         a.strh(T1, RS, F_FCW);
++        t.fcw_set = true;
+         return Translator::CONTINUE;
+     }
+     case ZYDIS_MNEMONIC_FNOP:

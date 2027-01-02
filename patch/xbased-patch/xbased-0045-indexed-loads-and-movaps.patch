@@ -1,0 +1,183 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Fold small displacements into indexed loads and fuse MOVAPS with SSE
+
+An access at [base + index * scale + displacement] takes one instruction less
+when guest memory is at address 0 and the displacement is small. A MOVAPS or
+MOVUPS between registers becomes part of the SSE operation that follows it, or
+goes where it changes nothing.
+
+---
+ native/cpu/a64/translate.cpp    | 10 +++++--
+ native/cpu/a64/translate.h      |  2 ++
+ native/cpu/a64/translate_fp.cpp | 60 ++++++++++++++++++++++++++++++++++++++---
+ tests/native/cpu/a64diff.cpp    |  9 ++++++-
+ 4 files changed, 74 insertions(+), 7 deletions(-)
+
+diff --git a/native/cpu/a64/translate.cpp b/native/cpu/a64/translate.cpp
+index d5d5277907..cc01e6cea2 100644
+--- a/native/cpu/a64/translate.cpp
++++ b/native/cpu/a64/translate.cpp
+@@ -137,6 +137,10 @@ bool Translator::ea(const ZydisDecodedOperand &o, unsigned tmp, MemRef &m, int32
+         a.lsl_i(tmp, greg(index.idx), (unsigned)__builtin_ctz(o.mem.scale));
+         r = tmp;
+     }
++    if (!rt.cfg->membase && (int32_t)disp >= -256 && (int32_t)disp < 4096) {
++        m = {r, (int32_t)disp, true};
++        return true;
++    }
+     if (disp) {
+         if (Asm::addsub_imm_ok(disp)) {
+             a.addsub_imm(false, false, false, tmp, r, disp);
+@@ -159,10 +163,12 @@ bool Translator::ea_reg(const ZydisDecodedOperand &o, unsigned tmp, int32_t extr
+         return false;
+     }
+     if (m.direct) {
+-        if (m.off >= 0) {
++        if (m.off > 0) {
+             a.addsub_imm(false, false, false, tmp, m.reg, (uint32_t)m.off);
+-        } else {
++        } else if (m.off < 0) {
+             a.addsub_imm(false, true, false, tmp, m.reg, (uint32_t)-m.off);
++        } else if (m.reg != tmp) {
++            a.mov(tmp, m.reg);
+         }
+     } else if (m.reg != tmp) {
+         a.mov(tmp, m.reg);
+diff --git a/native/cpu/a64/translate.h b/native/cpu/a64/translate.h
+index d55559da42..e355ea509a 100644
+--- a/native/cpu/a64/translate.h
++++ b/native/cpu/a64/translate.h
+@@ -70,6 +70,8 @@ public:
+     X87State x87;
+     X87State insn_x87;          /* the x87 state at the instruction's start */
+     uint8_t xmm_low = 0;        /* the XMM registers whose upper three lanes are known to be 0 (MOVSS from memory) */
++    int xmm_copy_dst = -1;      /* deferred MOVAPS dst, src fused into the next 3-operand SSE op */
++    int xmm_copy_src = -1;
+     int x87_copy = -1;          /* the D register ST0 is a copy of, not made yet (FLD ST(i), translate_fp.cpp) */
+     bool x87_block = false;     /* the block has x87 arithmetic (its precision checked at the start) */
+     uint16_t fcw_pc = 0;        /* the x87's precision control (0x300) the block is made for */
+diff --git a/native/cpu/a64/translate_fp.cpp b/native/cpu/a64/translate_fp.cpp
+index 028f36f5ef..4315b68a21 100644
+--- a/native/cpu/a64/translate_fp.cpp
++++ b/native/cpu/a64/translate_fp.cpp
+@@ -895,7 +895,9 @@ static Translator::Result sse_insn(Translator &t)
+         bool zero = false;
+         switch (ins.in.mnemonic) {
+         case ZYDIS_MNEMONIC_MOVSS: zero = !reg || (low & bit); break;
+-        case ZYDIS_MNEMONIC_MOVAPS: zero = reg && (low >> (o1.reg.value - ZYDIS_REGISTER_XMM0) & 1); break;
++        case ZYDIS_MNEMONIC_MOVAPS: case ZYDIS_MNEMONIC_MOVUPS:
++            zero = reg && (low >> (o1.reg.value - ZYDIS_REGISTER_XMM0) & 1);
++            break;
+         case ZYDIS_MNEMONIC_XORPS: zero = reg && o0.reg.value == o1.reg.value; break;
+         /* the upper lanes kept */
+         case ZYDIS_MNEMONIC_ADDSS: case ZYDIS_MNEMONIC_SUBSS: case ZYDIS_MNEMONIC_MULSS: case ZYDIS_MNEMONIC_DIVSS:
+@@ -910,6 +912,30 @@ static Translator::Result sse_insn(Translator &t)
+     return r;
+ }
+ 
++static bool sse_can_fuse_copy(const Insn &next, ZydisRegister dst, ZydisRegister src,
++                              uint8_t xmm_low, bool fast_fp, bool afp)
++{
++    if (next.in.operand_count_visible < 2 || !is_xmm(next.ops[0]) ||
++        next.ops[0].reg.value != dst || !is_xmm(next.ops[1])) {
++        return false;
++    }
++    switch (next.in.mnemonic) {
++    case ZYDIS_MNEMONIC_ADDPS: case ZYDIS_MNEMONIC_SUBPS:
++    case ZYDIS_MNEMONIC_MULPS: case ZYDIS_MNEMONIC_DIVPS:
++    case ZYDIS_MNEMONIC_ANDPS: case ZYDIS_MNEMONIC_ORPS:
++    case ZYDIS_MNEMONIC_XORPS:
++    case ZYDIS_MNEMONIC_UNPCKLPS: case ZYDIS_MNEMONIC_UNPCKHPS:
++        return true;
++    case ZYDIS_MNEMONIC_MINPS: case ZYDIS_MNEMONIC_MAXPS:
++        return afp;
++    case ZYDIS_MNEMONIC_ADDSS: case ZYDIS_MNEMONIC_SUBSS:
++    case ZYDIS_MNEMONIC_MULSS:
++        return fast_fp && !afp && (xmm_low >> (src - ZYDIS_REGISTER_XMM0) & 1);
++    default:
++        return false;
++    }
++}
++
+ static Translator::Result sse_op(Translator &t)
+ {
+     const Insn &ins = t.I();
+@@ -958,7 +984,15 @@ static Translator::Result sse_op(Translator &t)
+             a.v3(V_BSL, false, 0, V0, d, (unsigned)s);
+             a.ins_elem(2, d, 0, V0, 0);
+         } else if (t.rt.cfg->fast_fp && v3op != 1 && (t.xmm_low >> (d - VX) & 1)) {
+-            a.fp2(0, v3op, d, d, (unsigned)s);  /* the other lanes are 0 and become 0 */
++            unsigned lhs = d, rhs = (unsigned)s;
++            if (t.xmm_copy_dst == (int)d) {
++                lhs = (unsigned)t.xmm_copy_src;
++                if (rhs == d) {
++                    rhs = lhs;
++                }
++                t.xmm_copy_dst = -1;
++            }
++            a.fp2(0, v3op, d, lhs, rhs);        /* the other lanes are 0 and become 0 */
+         } else {
+             nan_in(t, false, false, d, s, v3op == 1);
+             a.fp2(0, v3op, V0, d, (unsigned)s);
+@@ -981,11 +1015,19 @@ static Translator::Result sse_op(Translator &t)
+             a.vmov(d, V0);
+             return Translator::CONTINUE;
+         }
++        unsigned lhs = d, rhs = (unsigned)s;
++        if (t.xmm_copy_dst == (int)d) {
++            lhs = (unsigned)t.xmm_copy_src;
++            if (rhs == d) {
++                rhs = lhs;
++            }
++            t.xmm_copy_dst = -1;
++        }
+         const bool arith = v3op == V_FADD || v3op == V_FSUB || v3op == V_FMUL || v3op == V_FDIV;
+         if (arith) {
+-            nan_in(t, false, true, d, s, v3op == V_FDIV);
++            nan_in(t, false, true, lhs, (int)rhs, v3op == V_FDIV);
+         }
+-        a.v3(v3op, true, size, d, d, (unsigned)s);
++        a.v3(v3op, true, size, d, lhs, rhs);
+         if (arith) {
+             nan_out(t, false, true, d, v3op == V_FDIV);
+         }
+@@ -1025,6 +1067,16 @@ static Translator::Result sse_op(Translator &t)
+     }
+     case ZYDIS_MNEMONIC_MOVAPS: case ZYDIS_MNEMONIC_MOVUPS: case ZYDIS_MNEMONIC_MOVNTPS: {
+         if (is_xmm(o0) && is_xmm(o1)) {
++            if (o0.reg.value == o1.reg.value) {
++                return Translator::CONTINUE;
++            }
++            if (t.cur + 1 < t.insns.size() &&
++                sse_can_fuse_copy(t.insns[t.cur + 1], o0.reg.value, o1.reg.value,
++                                  t.xmm_low, t.rt.cfg->fast_fp, t.rt.afp)) {
++                t.xmm_copy_dst = (int)xr(o0.reg.value);
++                t.xmm_copy_src = (int)xr(o1.reg.value);
++                return Translator::CONTINUE;
++            }
+             a.vmov(xr(o0.reg.value), xr(o1.reg.value));
+             return Translator::CONTINUE;
+         }
+diff --git a/tests/native/cpu/a64diff.cpp b/tests/native/cpu/a64diff.cpp
+index 40f452362d..ff92f32b1d 100644
+--- a/tests/native/cpu/a64diff.cpp
++++ b/tests/native/cpu/a64diff.cpp
+@@ -492,10 +492,17 @@ static void g_sse(Code &c)
+                                        ZYDIS_MNEMONIC_DIVSS, ZYDIS_MNEMONIC_MINSS, ZYDIS_MNEMONIC_MAXSS,
+                                        ZYDIS_MNEMONIC_SQRTSS, ZYDIS_MNEMONIC_RCPSS, ZYDIS_MNEMONIC_RSQRTSS};
+     const unsigned d = rn(8), s = rn(8);
+-    switch (rn(12)) {
++    switch (rn(13)) {
+     case 0: case 1: emit(c, ps[rn(15)], {xmm(d), xmm(s)}); break;
+     case 2: emit(c, ps[rn(15)], {xmm(d), M(ZYDIS_REGISTER_EBX, (int32_t)rn(16) * 16, 16)}); break;
+     case 3: emit(c, ss[rn(9)], {xmm(d), rn(2) ? xmm(s) : M(ZYDIS_REGISTER_EBX, (int32_t)rn(64) * 4, 4)}); break;
++    case 12: {  /* a loaded float, its register copied whole, a scalar operation on the copy */
++        const unsigned e = (d + 1 + rn(7)) & 7;
++        emit(c, ZYDIS_MNEMONIC_MOVSS, {xmm(e), M(ZYDIS_REGISTER_EBX, (int32_t)rn(64) * 4, 4)});
++        emit(c, rn(2) ? ZYDIS_MNEMONIC_MOVAPS : ZYDIS_MNEMONIC_MOVUPS, {xmm(d), xmm(e)});
++        emit(c, ss[rn(9)], {xmm(d), xmm(s)});
++        break;
++    }
+     case 4: emit(c, rn(2) ? ZYDIS_MNEMONIC_MOVAPS : ZYDIS_MNEMONIC_MOVUPS,
+                  {rn(2) ? xmm(d) : M(ZYDIS_REGISTER_EBX, 0x400 + (int32_t)rn(16) * 16, 16), xmm(s)}); break;
+     case 5: emit(c, ZYDIS_MNEMONIC_MOVSS, {xmm(d), rn(2) ? xmm(s) : M(ZYDIS_REGISTER_EBX, (int32_t)rn(64) * 4, 4)}); break;

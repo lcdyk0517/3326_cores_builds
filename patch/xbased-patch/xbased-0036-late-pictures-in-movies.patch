@@ -1,0 +1,214 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Keep the game's speed in movies too
+
+While a movie played, whose clock counts the vblanks, a late picture waited for
+the next one. It gets one at once now and the regular ones go on, so the game
+catches up; the movie's clock leaves the extra ones out.
+
+---
+ native/dev/dev.h       |  2 +-
+ native/dev/nv2a.c      | 59 +++++++++++++++++++++++++++++++++++++++++++++++++-
+ native/kernel/fixups.c | 29 ++++++++++++++++++-------
+ 3 files changed, 80 insertions(+), 10 deletions(-)
+
+diff --git a/native/dev/dev.h b/native/dev/dev.h
+index 536153ddf4..797d04ea08 100644
+--- a/native/dev/dev.h
++++ b/native/dev/dev.h
+@@ -77,7 +77,7 @@ unsigned nc_dev_nv2a_limit_refreshes(void);
+ /* Where the title's movie player counts its reads of the vblanks' count
+  * (kernel/fixups.c): while they go on, a movie plays by it and the vblanks
+  * come by that period, the frame rate lifted or not. */
+-void nc_dev_nv2a_movie(const uint32_t *reads);
++void nc_dev_nv2a_movie(const uint32_t *reads, uint32_t *extra);
+ /* True while the vblank is locked to the display's vsyncs (a fixed refresh
+  * rate that a frame is a whole number of). */
+ bool nc_dev_nv2a_vblank_locked(void);
+diff --git a/native/dev/nv2a.c b/native/dev/nv2a.c
+index bf671e19d7..8c7a2df3cc 100644
+--- a/native/dev/nv2a.c
++++ b/native/dev/nv2a.c
+@@ -113,6 +113,7 @@ static uint64_t frame_ns(void)
+     return nc_speed_host(__atomic_load_n(&g_frame_ns, __ATOMIC_RELAXED));
+ }
+ 
++static uint64_t g_last_flip_ns;       /* when the title last flipped (push-buffer mode) */
+ static uint64_t g_last_vblank_ns;     /* when the last vblank came (the raster counts from it) */
+ static uint32_t g_av_mode;            /* the AV mode the title set (AvSetDisplayMode) */
+ 
+@@ -699,6 +700,7 @@ static void nv2a_write(void *opaque, uint32_t off, uint64_t value, unsigned size
+                 nc_log("xbased-native", "nv2a: flip read -> %u (write %u, display %08x)",
+                        (n >> 24) & 7, (n >> 20) & 7, ld(NV_PCRTC_START));
+             }
++            __atomic_store_n(&g_last_flip_ns, now_ns(), __ATOMIC_RELEASE);
+             hle_host_gpu_trace(HLE_GTR_INCREMENT, (n >> 24) & 7);
+             hle_pb_flip_read();
+             hle_pb_flipped(ld(NV_PCRTC_START));
+@@ -1493,10 +1495,16 @@ static uint64_t g_movie_ns;             /* when they last moved, */
+ static uint64_t g_film_ns;              /* when the last such picture was shown, */
+ static bool g_lifted;                   /* the frame rate is lifted by the settings */
+ static bool g_movie_was;                /* and whether one played then */
++static uint32_t *g_movie_extra;         /* the vblanks more than the time says, for its clock (wait_vblank_late's) */
++static uint64_t g_extra_ns;             /* ... in ns, of a frame each */
+ static unsigned g_movie_logged;
+ 
+-void nc_dev_nv2a_movie(const uint32_t *reads)
++void nc_dev_nv2a_movie(const uint32_t *reads, uint32_t *extra)
+ {
++    if (!g_movie_extra) {
++        __atomic_store_n(&g_extra_ns, *extra * frame_ns(), __ATOMIC_RELAXED);   /* (a savestate's) */
++    }
++    __atomic_store_n(&g_movie_extra, extra, __ATOMIC_RELEASE);
+     __atomic_store_n(&g_movie_reads, reads, __ATOMIC_RELEASE);
+ }
+ 
+@@ -1510,6 +1518,19 @@ void hle_host_movie_frame(void)
+     __atomic_store_n(&g_film_ns, now_ns(), __ATOMIC_RELAXED);
+ }
+ 
++/* A vblank came after dt ns, a frame's being step: a movie's clock leaves out
++ * what they are ahead of the time. */
++static void movie_vblank(uint64_t dt, uint64_t step)
++{
++    uint32_t *extra = __atomic_load_n(&g_movie_extra, __ATOMIC_ACQUIRE);
++    if (step && dt + step / 16 < step) {
++        g_extra_ns += step - dt;
++        if (extra) {
++            __atomic_store_n(extra, (uint32_t)(g_extra_ns / step), __ATOMIC_RELEASE);
++        }
++    }
++}
++
+ static bool movie_plays(void)
+ {
+     const uint32_t *reads = __atomic_load_n(&g_movie_reads, __ATOMIC_ACQUIRE);
+@@ -1888,8 +1909,40 @@ static uint64_t cap_slot(uint64_t t, uint64_t last, uint64_t vs, uint64_t pd, in
+ static uint32_t g_cap_stall;
+ static uint64_t g_cap_frame_t;
+ 
++/* "Keep game speed" while a movie plays, whose clock counts the vblanks (so
++ * they can't just come as the frames do, uncapped()): a frame that comes when
++ * its vblank is over (a frame's time since the last flip) gets one at once,
++ * never sooner; the others come at their time as well. So a late picture
++ * doesn't wait for the next vblank too, and the title catches up after a long
++ * one (Burnout 3's menu: one of 50 ms among some of 15). */
++static uint64_t wait_vblank_late(uint64_t next, uint64_t last)
++{
++    for (uint64_t t; (t = now_ns()) < next;) {
++        const uint32_t seen = __atomic_load_n(&g_flip_waits, __ATOMIC_ACQUIRE);
++        uint64_t until = next;
++        if (hle_pb_flip_waiting()) {
++            uint64_t due = __atomic_load_n(&g_last_flip_ns, __ATOMIC_ACQUIRE) + frame_ns();
++            due = due > last + EARLY_GAP_NS ? due : last + EARLY_GAP_NS;
++            if (t >= due && !(ld(NV_PCRTC_INTR_0) & PCRTC_VBLANK)) {
++                return t;
++            }
++            due = due > t ? due : t + EARLY_POLL_NS;    /* the last one not taken yet */
++            until = due < next ? due : next;
++        } else if (next - t > 1500000) {
++            WaitOnAddress((void *)&g_flip_waits, (void *)&seen, 4, (unsigned)((next - t - 500000) / 1000000));
++            continue;
++        }
++        const struct timespec ts = {(time_t)(until / 1000000000ull), (long)(until % 1000000000ull)};
++        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
++    }
++    return next;
++}
++
+ static uint64_t wait_vblank(uint64_t next, uint64_t last)
+ {
++    if (g_pbmode && hle_host_keep_speed() && !g_own_pace && !uncapped() && movie_plays()) {
++        return wait_vblank_late(next, last);
++    }
+     if (g_pbmode && uncapped()) {
+         /* A frame limit (Up to 60, Up to 120): a frame's first early vblank
+          * no sooner than the limit's period after the last frame's. A frame
+@@ -2096,6 +2149,7 @@ static void *vblank_thread(void *arg)
+         const uint64_t due = next_vblank(prev);
+         next = wait_vblank(due, prev);
+         __atomic_store_n(&g_last_vblank_ns, next, __ATOMIC_RELEASE);
++        movie_vblank(next - prev, frame_ns());
+         __atomic_fetch_or(reg(NV_PCRTC_INTR_0), PCRTC_VBLANK, __ATOMIC_ACQ_REL);
+         __atomic_fetch_add(&g_vblanks, 1, __ATOMIC_RELAXED);
+         hle_host_gpu_trace(HLE_GTR_VBLANK, (uint32_t)g_vblanks | (next < due ? 0x80000000u : 0));
+@@ -2687,6 +2741,9 @@ void nc_dev_nv2a_end(void)
+     g_fpscap_set = -1;
+     g_uncap_polls = 0;
+     g_movie_reads = NULL;
++    g_movie_extra = NULL;
++    g_extra_ns = 0;
++    g_last_flip_ns = 0;
+     g_movie_seen = 0;
+     g_movie_ns = g_film_ns = 0;
+     g_movie_was = g_lifted = false;
+diff --git a/native/kernel/fixups.c b/native/kernel/fixups.c
+index f7acb145dd..a76c54f683 100644
+--- a/native/kernel/fixups.c
++++ b/native/kernel/fixups.c
+@@ -542,13 +542,16 @@ static const uint8_t k_xmv_wait[] = {0xFF, 0x51, 0x0C,              /* call [ecx
+  * a stub that counts it, which tells the vblank's thread that a movie plays
+  * (nc_dev_nv2a_movie): the vblanks come at the console's rate meanwhile. The
+  * code is the same in every library from 5028 on; the ones before it time
+- * the pictures by the CPU's clock and the raster's line. */
++ * the pictures by the CPU's clock and the raster's line. With "Keep game speed"
++ * a late frame still gets a vblank of its own: the stub takes what they are
++ * more than the time says off the count. */
+ static const uint8_t k_xmv_clock[] = {0x8D, 0x45, 0xDC, 0x50, 0xE8};    /* lea ; push ; call */
+ static const uint8_t k_xmv_clock_tail[] = {0x8B, 0x45, 0xE0, 0x2B, 0x86, 0xB8, 0x00, 0x00, 0x00};
+ #define XMV_FIELD       4   /* call GetDisplayFieldStatus (rel32) */
+ #define XMV_FIELD_TAIL  9   /* k_xmv_clock_tail */
+-#define XMV_CLOCK_STUB  (6 + 5)
+-#define XMV_READS       (NC_KERNEL_VA + 0xA300u)    /* the reads counted (kernel.c K_DATA_BIG) */
++#define XMV_CLOCK_STUB  (6 + 4 + 5 + 4 + 5 + 3 + 3)
++#define XMV_READS       (NC_KERNEL_VA + 0xA300u)    /* the reads counted (kernel.c K_DATA_BIG), */
++#define XMV_EXTRA       (XMV_READS + 4)             /* and the vblanks to leave out */
+ 
+ /* The stubs made, by the VA of what jumps to them: a section loaded again
+  * reuses its own, when its bytes are still the ones it would get (a
+@@ -586,15 +589,25 @@ static void xmv_wait_bytes(NcKernel *k, uint32_t m, uint32_t stub, uint8_t *b)
+     put_rel(b, &n, 0xE9, stub, m + XMV_NEXT);
+ }
+ 
+-/* The stub for the call at m: inc [XMV_READS] ; jmp GetDisplayFieldStatus */
++/* The stub for the call at m: inc [XMV_READS] ; push [esp+4] ; call GetDisplayFieldStatus ;
++ *   mov ecx, [esp+4] ; mov eax, [XMV_EXTRA] ; sub [ecx+4], eax ; ret 4 */
+ static void xmv_clock_bytes(NcKernel *k, uint32_t m, uint32_t stub, uint8_t *b)
+ {
+-    const uint32_t reads = XMV_READS;
++    static const uint8_t k_push[] = {0xFF, 0x74, 0x24, 0x04}, k_arg[] = {0x8B, 0x4C, 0x24, 0x04, 0xA1},
++                         k_sub[] = {0x29, 0x41, 0x04, 0xC2, 0x04, 0x00};
++    const uint32_t reads = XMV_READS, extra = XMV_EXTRA;
+     unsigned n = 0;
+     b[n++] = 0xFF, b[n++] = 0x05;
+     memcpy(b + n, &reads, 4);
+     n += 4;
+-    put_rel(b, &n, 0xE9, stub, rel_target(k, m));
++    memcpy(b + n, k_push, sizeof(k_push));
++    n += sizeof(k_push);
++    put_rel(b, &n, 0xE8, stub, rel_target(k, m));
++    memcpy(b + n, k_arg, sizeof(k_arg));
++    n += sizeof(k_arg);
++    memcpy(b + n, &extra, 4);
++    n += 4;
++    memcpy(b + n, k_sub, sizeof(k_sub));
+ }
+ 
+ /* The stub of len bytes that make() writes for the code at m, site what jumps to it; 0: no room. */
+@@ -602,7 +615,7 @@ static uint32_t xmv_stub(NcKernel *k, uint32_t site, uint32_t m,
+                          void (*make)(NcKernel *k, uint32_t m, uint32_t stub, uint8_t *b), unsigned len)
+ {
+     const unsigned slots = sizeof(g_xmv_stubs) / sizeof(g_xmv_stubs[0]);
+-    uint8_t b[XMV_STUB];
++    uint8_t b[XMV_STUB > XMV_CLOCK_STUB ? XMV_STUB : XMV_CLOCK_STUB];
+     unsigned slot = slots;
+     for (unsigned i = 0; i < slots && slot == slots; i++) {
+         if (g_xmv_stubs[i].site == site) {
+@@ -744,7 +757,7 @@ static unsigned xmv_clock_fixups(NcKernel *k, uint32_t va, uint32_t len, const c
+                        m, name, stub);
+             }
+             if (stub || done) {
+-                nc_dev_nv2a_movie((const uint32_t *)nc_vm_host(k->vm, XMV_READS));
++                nc_dev_nv2a_movie(nc_vm_host(k->vm, XMV_READS), nc_vm_host(k->vm, XMV_EXTRA));
+             }
+         }
+         p += sizeof(k_xmv_clock);

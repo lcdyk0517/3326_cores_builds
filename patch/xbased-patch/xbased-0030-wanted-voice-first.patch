@@ -1,0 +1,109 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Mix the voice the game waits for next
+
+The guest's sound methods wait for a voice the mixer holds. That voice is now
+the worker's next, unless a multipass group fixes the order: in Burnout 3 the
+waiting falls from 5.3 to 1.9 % of the guest CPU thread's time.
+
+---
+ native/dev/apu/vp/vp.c | 33 ++++++++++++++++++++++++++++++++-
+ native/dev/apu/vp/vp.h |  1 +
+ 2 files changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/native/dev/apu/vp/vp.c b/native/dev/apu/vp/vp.c
+index f2225de449..ec9deadec9 100644
+--- a/native/dev/apu/vp/vp.c
++++ b/native/dev/apu/vp/vp.c
+@@ -586,6 +586,10 @@ static void voice_off_nolock(MCPXAPUState *d, uint8_t *c, uint16_t v)
+ static __thread bool t_guest_write;
+ static unsigned g_kept_logged;  /* methods kept while trapped, logged (the first 16) */
+ 
++/* The voice the guest waits for in voice_spin_lock, and 1 (0: none): the
++ * share that has it takes it next (voice_work_next). */
++static uint32_t g_vp_wanted;
++
+ /* A voice's spinlock. The VP's batch holds it while the voice workers
+  * process the frame: 0.2 ms on average, but now and then 4-40 ms (a worker
+  * preempted). The guest's DirectSound waited for it in a register write,
+@@ -603,12 +607,14 @@ static bool voice_spin_lock(MCPXAPUState *d, uint16_t v, bool may_retry)
+             return true;
+         }
+         const int64_t t0 = apu_host_us();
++        apu_st(&g_vp_wanted, v + 1u);
+         for (unsigned i = 1;; i++) {
+ #if defined(__aarch64__)
+             __asm__ __volatile__("yield" ::: "memory");
+ #endif
+             if (!__atomic_load_n(&d->vp.voice_spinlocks[v].v, __ATOMIC_RELAXED) &&
+                 apu_spin_trylock(&d->vp.voice_spinlocks[v])) {
++                apu_st(&g_vp_wanted, 0);
+                 return true;
+             }
+             if (!(i & 63) && apu_host_us() - t0 >= 200) {
+@@ -620,6 +626,9 @@ static bool voice_spin_lock(MCPXAPUState *d, uint16_t v, bool may_retry)
+         }
+     }
+     apu_spin_lock(&d->vp.voice_spinlocks[v]);
++    if (may_retry && t_guest_write) {
++        apu_st(&g_vp_wanted, 0);
++    }
+     return true;
+ }
+ 
+@@ -2582,6 +2591,22 @@ static void get_voice_bin_src_dst(MCPXAPUState *d, uint8_t *c, int v, int list,
+     }
+ }
+ 
++/* The voice the guest waits for (voice_spin_lock) becomes the share's item i
++ * if it is still to come, the others in the order they had. */
++static void voice_work_next(VoiceWorker *self, int i, int voice)
++{
++    for (int j = i + 1; j < self->queue_len; j++) {
++        if (self->queue[j].voice == voice) {
++            if (!self->queue[j].ordered && !self->queue[i].ordered) {
++                const VoiceWorkItem it = self->queue[j];
++                memmove(&self->queue[i + 1], &self->queue[i], (j - i) * sizeof(it));
++                self->queue[i] = it;
++            }
++            return;
++        }
++    }
++}
++
+ /* One share of the frame's voices: processed outside the lock, then added
+  * in under it. Called and returning with vwd->lock held, by a helper
+  * thread or (share 0) the frame thread. */
+@@ -2610,6 +2635,10 @@ static void voice_work_share(MCPXAPUState *d, VoiceWorker *self)
+     {
+         uint8_t *c = vwd->table;
+         for (int i = 0; i < self->queue_len; i++) {
++            const uint32_t wanted = apu_ld(&g_vp_wanted);
++            if (wanted) {
++                voice_work_next(self, i, (int)wanted - 1);
++            }
+             voice_process(d, c, self->mixbins, self->sample_buf, self->sample6,
+                           self->queue[i].voice, self->queue[i].list);
+             /* done with for this frame: the guest's again at once. Held until
+@@ -2830,7 +2859,9 @@ static void voice_work_schedule(MCPXAPUState *d, uint8_t *c)
+ 
+         // Assign voice to worker
+         VoiceWorker *worker = &vwd->workers[next_worker_to_schedule];
+-        worker->queue[worker->queue_len++] = vwd->queue[i];
++        VoiceWorkItem *it = &worker->queue[worker->queue_len++];
++        *it = vwd->queue[i];
++        it->ordered = group;
+         vwd->workers_pending |= 1 << next_worker_to_schedule;
+ 
+         dirty = (dirty & ~clr) | dst;
+diff --git a/native/dev/apu/vp/vp.h b/native/dev/apu/vp/vp.h
+index 5849fb9b21..676c5689f4 100644
+--- a/native/dev/apu/vp/vp.h
++++ b/native/dev/apu/vp/vp.h
+@@ -97,6 +97,7 @@ typedef struct MCPXAPUVoiceFilter {
+ typedef struct VoiceWorkItem {
+     int voice;
+     int list;
++    bool ordered;       /* in a multipass group: the worker keeps its place */
+ } VoiceWorkItem;
+ 
+ typedef struct VoiceWorker {

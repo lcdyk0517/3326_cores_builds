@@ -1,0 +1,442 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Leave a NaN's sign as the host makes it
+
+Without FEAT_AFP (ARMv8.0, a Cortex-A35) every x87 and SSE addition, subtraction
+and multiplication had seven more instructions around it, only to give the NaN
+of an invalid operation x86's negative sign. Divisions and square roots keep
+them, they are slow and rare anyway. XBASED_EXACT_NAN=1 brings the signs back.
+
+A loaded float also goes straight into its x87 register, FLD ST(i) and the
+operation after it are one instruction, and FCHS and FABS don't go through the
+integer registers.
+
+By a model of the A35's pipeline, over the code that Halo, Fable, Burnout 3 and
+Jet Set Radio Future spend their time in: 28, 15, 27 and 9 % fewer cycles.
+a64diff -r compares in this mode.
+
+---
+ native/core/core.c              |   1 +
+ native/cpu/a64/translate.cpp    |   1 +
+ native/cpu/a64/translate.h      |   1 +
+ native/cpu/a64/translate_fp.cpp | 120 +++++++++++++++++++++++++++-------------
+ native/cpu/cpu.h                |   3 +
+ tests/native/cpu/a64diff.cpp    |  44 +++++++++++++--
+ 6 files changed, 127 insertions(+), 43 deletions(-)
+
+diff --git a/native/core/core.c b/native/core/core.c
+index 412a7608f8..de34540537 100644
+--- a/native/core/core.c
++++ b/native/core/core.c
+@@ -440,6 +440,7 @@ bool nc_core_boot(NcCore *c, int disc_fd)
+         .gdt_base = c->kernel.gdt_va,
+         .gdt_limit = NC_GDT_LIMIT,
+         .spin_waits = spin_waits_on(),
++        .fast_fp = !getenv("XBASED_EXACT_NAN"),
+ #ifdef NC_VM_GROUPS
+         .grp_own = nc_vm_grp_own(),
+         .grp_readable = core_grp_readable,
+diff --git a/native/cpu/a64/translate.cpp b/native/cpu/a64/translate.cpp
+index 3beabef19a..c94b86c866 100644
+--- a/native/cpu/a64/translate.cpp
++++ b/native/cpu/a64/translate.cpp
+@@ -2716,6 +2716,7 @@ bool Translator::run()
+         cold.clear();
+         inv = false;
+         x87 = X87State();
++        x87_copy = -1;
+         x87_block = false;
+         fcw_pc = 0;
+         fcw_rc = 0;
+diff --git a/native/cpu/a64/translate.h b/native/cpu/a64/translate.h
+index 7b05b7d299..b5804fd277 100644
+--- a/native/cpu/a64/translate.h
++++ b/native/cpu/a64/translate.h
+@@ -69,6 +69,7 @@ public:
+     bool own_check = false;     /* it looks at its guest code first (self_check) */
+     X87State x87;
+     X87State insn_x87;          /* the x87 state at the instruction's start */
++    int x87_copy = -1;          /* the D register ST0 is a copy of, not made yet (FLD ST(i), translate_fp.cpp) */
+     bool x87_block = false;     /* the block has x87 arithmetic (its precision checked at the start) */
+     uint16_t fcw_pc = 0;        /* the x87's precision control (0x300) the block is made for */
+     unsigned fcw_rc = 0;        /* and its rounding (x86's RC) */
+diff --git a/native/cpu/a64/translate_fp.cpp b/native/cpu/a64/translate_fp.cpp
+index 73ec649c2f..417fadc859 100644
+--- a/native/cpu/a64/translate_fp.cpp
++++ b/native/cpu/a64/translate_fp.cpp
+@@ -190,10 +190,12 @@ static void x87_round(Translator &t, unsigned r)
+ /* Without FEAT_AFP the default NaN of an invalid operation is positive; x86's
+  * (the indefinite) is negative: the lanes whose result is a NaN from no NaN
+  * get the sign. nan_in before the operation (its inputs' lanes that aren't
+- * NaNs into V5), nan_out after it. */
+-static void nan_in(Translator &t, bool dbl, bool q, unsigned x, int y)
++ * NaNs into V5), nan_out after it. Seven instructions and their waits around
++ * one, for a sign games don't look at: with fast_fp only where the operation
++ * itself is slow (divisions, square roots). */
++static void nan_in(Translator &t, bool dbl, bool q, unsigned x, int y, bool slow = false)
+ {
+-    if (t.rt.afp) {
++    if (t.rt.afp || (t.rt.cfg->fast_fp && !slow)) {
+         return;
+     }
+     /* (a scalar's: its lane alone, a NaN in the others raises nothing) */
+@@ -205,9 +207,9 @@ static void nan_in(Translator &t, bool dbl, bool q, unsigned x, int y)
+     }
+ }
+ 
+-static void nan_out(Translator &t, bool dbl, bool q, unsigned r)
++static void nan_out(Translator &t, bool dbl, bool q, unsigned r, bool slow = false)
+ {
+-    if (t.rt.afp) {
++    if (t.rt.afp || (t.rt.cfg->fast_fp && !slow)) {
+         return;
+     }
+     t.a.v3(q ? V_FCMEQ : V_FCMEQ | V_SCALAR, q, dbl, V6, r, r);
+@@ -216,8 +218,9 @@ static void nan_out(Translator &t, bool dbl, bool q, unsigned r)
+     t.a.v3(V_ORR, q, 0, r, r, V5);
+ }
+ 
+-/* a memory operand's value as a double in V0 (float, double or integer) */
+-static bool x87_load_mem(Translator &t, const ZydisDecodedOperand &o, bool integer, unsigned size)
++/* a memory operand's value as a double in d (float, double or integer);
++ * d stays as it was when the access faults */
++static bool x87_load_mem(Translator &t, const ZydisDecodedOperand &o, bool integer, unsigned size, unsigned d = V0)
+ {
+     MemRef m;
+     if (!t.ea(o, T0, m)) {
+@@ -226,28 +229,30 @@ static bool x87_load_mem(Translator &t, const ZydisDecodedOperand &o, bool integ
+     if (integer) {
+         if (size == 2) {
+             t.mem(1, 3, T1, m);
+-            t.a.scvtf(1, V0, T1);
++            t.a.scvtf(1, d, T1);
+         } else if (size == 4) {
+             t.mem(2, 1, T1, m);
+-            t.a.scvtf(1, V0, T1);
++            t.a.scvtf(1, d, T1);
+         } else if (size == 8) {
+             /* exact in the x87's 64 bits: not inexact past a double's 53 */
+             t.mem(3, 1, T1, m);
+             t.a.mrs_fpsr(16);
+-            t.a.scvtf(1, V0, T1, true);
++            t.a.scvtf(1, d, T1, true);
+             t.a.msr_fpsr(16);
+         } else {
+             return false;
+         }
+     } else if (size == 4) {
+-        t.fmem(2, true, V0, m);
+-        t.a.fcvt_ds(V0, V0);
++        t.fmem(2, true, d, m);
++        t.a.fcvt_ds(d, d);
+     } else if (size == 8) {
+         /* a signalling NaN quieted as the x87 loads it (x * 1 is x otherwise,
+          * both zeros in every rounding mode: x - +0 is -0 for +0 rounding down) */
+-        t.fmem(3, true, V0, m);
+-        t.a.fmov_imm(1, V7, 0x70);
+-        t.a.fp2(1, 0, V0, V0, V7);
++        t.fmem(3, true, d, m);
++        if (!t.rt.cfg->fast_fp) {
++            t.a.fmov_imm(1, V7, 0x70);
++            t.a.fp2(1, 0, d, d, V7);
++        }
+     } else {
+         return false;
+     }
+@@ -311,6 +316,18 @@ static void x87_fsw_from_cmp(Translator &t)
+     t.a.strh(T4, RS, F_FSW);
+ }
+ 
++/* FADD, FSUB(R), FMUL, FDIV(R) ST0, ST(i): no memory access, ST0 written */
++static bool x87_st0_arith(const Insn &ins)
++{
++    switch (ins.in.mnemonic) {
++    case ZYDIS_MNEMONIC_FADD: case ZYDIS_MNEMONIC_FSUB: case ZYDIS_MNEMONIC_FSUBR: case ZYDIS_MNEMONIC_FMUL:
++    case ZYDIS_MNEMONIC_FDIV: case ZYDIS_MNEMONIC_FDIVR: break;
++    default: return false;
++    }
++    const XOps x = x87_operands(ins);
++    return !x.m && x.nst >= 2 && x.st[0] == 0;
++}
++
+ static Translator::Result x87_insn(Translator &t)
+ {
+     const Insn &ins = t.I();
+@@ -356,18 +373,26 @@ static Translator::Result x87_insn(Translator &t)
+         } else {
+             return Translator::FALLBACK;
+         }
+-        const unsigned dv = t.st(dst_i);
++        unsigned dv = t.st(dst_i);
+         dst = t.st_w(dst_i);
+-        nan_in(t, true, true, dv, (int)src);
++        if (t.x87_copy >= 0) {
++            /* ST0 pushed as a copy of this one by the instruction before (FLD) */
++            dv = (unsigned)t.x87_copy;
++            if (x.st[1] == 0) {
++                src = dv;
++            }
++            t.x87_copy = -1;
++        }
++        nan_in(t, true, true, dv, (int)src, arith == DIV || arith == DIVR);
+         switch (arith) {
+-        case ADD: a.fp2(1, 2, dst, dst, src); break;
+-        case SUB: a.fp2(1, 3, dst, dst, src); break;
+-        case SUBR: a.fp2(1, 3, dst, src, dst); break;
+-        case MUL: a.fp2(1, 0, dst, dst, src); break;
+-        case DIV: a.fp2(1, 1, dst, dst, src); break;
+-        default: a.fp2(1, 1, dst, src, dst); break;
+-        }
+-        nan_out(t, true, true, dst);
++        case ADD: a.fp2(1, 2, dst, dv, src); break;
++        case SUB: a.fp2(1, 3, dst, dv, src); break;
++        case SUBR: a.fp2(1, 3, dst, src, dv); break;
++        case MUL: a.fp2(1, 0, dst, dv, src); break;
++        case DIV: a.fp2(1, 1, dst, dv, src); break;
++        default: a.fp2(1, 1, dst, src, dv); break;
++        }
++        nan_out(t, true, true, dst, arith == DIV || arith == DIVR);
+         x87_round(t, dst);
+         if (pop) {
+             t.x87_pop();
+@@ -378,19 +403,25 @@ static Translator::Result x87_insn(Translator &t)
+     case ZYDIS_MNEMONIC_FLD:
+     case ZYDIS_MNEMONIC_FILD: {
+         if (x.m) {
+-            if (!x87_load_mem(t, *x.m, mn == ZYDIS_MNEMONIC_FILD, x.msize)) {
++            /* straight into the register it is pushed to */
++            t.x87_top_reg();
++            if (!x87_load_mem(t, *x.m, mn == ZYDIS_MNEMONIC_FILD, x.msize, VST + ((unsigned)(t.x87.delta - 1) & 7))) {
+                 return Translator::FALLBACK;
+             }
+             t.x87_push();
+-            a.fmov(1, t.st_w(0), V0);
++            t.st_w(0);
+         } else {
+             if (x.nst < 2) {
+                 return Translator::FALLBACK;
+             }
+             const unsigned v = t.st(x.other());
+-            a.fmov(1, V0, v);
+             t.x87_push();
+-            a.fmov(1, t.st_w(0), V0);
++            const unsigned d = t.st_w(0);
++            if (t.cur + 1 < t.insns.size() && x87_st0_arith(t.insns[t.cur + 1])) {
++                t.x87_copy = (int)v;    /* the next one reads it from there and writes ST0 */
++            } else {
++                a.fmov(1, d, v);
++            }
+         }
+         return Translator::CONTINUE;
+     }
+@@ -465,6 +496,8 @@ static Translator::Result x87_insn(Translator &t)
+                 if (dsize == 4) {
+                     a.fcvt_sd(V0, v);
+                     t.fmem(2, false, V0, m);
++                } else if (t.rt.cfg->fast_fp) {
++                    t.fmem(3, false, v, m);
+                 } else {
+                     /* a signalling NaN stored quiet, as the x87 stores it */
+                     a.fmov_imm(1, V7, 0x70);
+@@ -490,6 +523,15 @@ static Translator::Result x87_insn(Translator &t)
+     case ZYDIS_MNEMONIC_FABS: {
+         /* the sign bit itself, a NaN's too */
+         const unsigned r0 = t.st(0);
++        if (!t.rt.afp) {
++            /* (FPCR.AH leaves a NaN's sign alone; without it both change it) */
++            if (mn == ZYDIS_MNEMONIC_FCHS) {
++                a.fneg(1, t.st_w(0), r0);
++            } else {
++                a.fabs_(1, t.st_w(0), r0);
++            }
++            return Translator::CONTINUE;
++        }
+         a.fmov_to_gp(1, T1, r0);
+         if (mn == ZYDIS_MNEMONIC_FCHS) {
+             a.logici(true, 2, T1, T1, 1ull << 63);
+@@ -502,9 +544,9 @@ static Translator::Result x87_insn(Translator &t)
+     case ZYDIS_MNEMONIC_FSQRT: {
+         const unsigned r0 = t.st(0);
+         const unsigned d = t.st_w(0);
+-        nan_in(t, true, true, r0, -1);
++        nan_in(t, true, true, r0, -1, true);
+         a.fsqrt(1, d, r0);
+-        nan_out(t, true, true, d);
++        nan_out(t, true, true, d, true);
+         x87_round(t, d);
+         return Translator::CONTINUE;
+     }
+@@ -774,9 +816,9 @@ static Translator::Result sse_insn(Translator &t)
+             a.v3(V_BSL, false, 0, V0, d, (unsigned)s);
+             a.ins_elem(2, d, 0, V0, 0);
+         } else {
+-            nan_in(t, false, false, d, s);
++            nan_in(t, false, false, d, s, v3op == 1);
+             a.fp2(0, v3op, V0, d, (unsigned)s);
+-            nan_out(t, false, false, V0);
++            nan_out(t, false, false, V0, v3op == 1);
+             a.ins_elem(2, d, 0, V0, 0);
+         }
+         return Translator::CONTINUE;
+@@ -797,11 +839,11 @@ static Translator::Result sse_insn(Translator &t)
+         }
+         const bool arith = v3op == V_FADD || v3op == V_FSUB || v3op == V_FMUL || v3op == V_FDIV;
+         if (arith) {
+-            nan_in(t, false, true, d, s);
++            nan_in(t, false, true, d, s, v3op == V_FDIV);
+         }
+         a.v3(v3op, true, size, d, d, (unsigned)s);
+         if (arith) {
+-            nan_out(t, false, true, d);
++            nan_out(t, false, true, d, v3op == V_FDIV);
+         }
+         return Translator::CONTINUE;
+     }
+@@ -824,15 +866,15 @@ static Translator::Result sse_insn(Translator &t)
+         }
+         const unsigned d = xr(o0.reg.value);
+         if (!ss) {
+-            nan_in(t, false, true, (unsigned)s, -1);
++            nan_in(t, false, true, (unsigned)s, -1, true);
+             a.v2(V_FSQRT, true, 0, d, (unsigned)s);
+-            nan_out(t, false, true, d);
++            nan_out(t, false, true, d, true);
+         } else if (t.rt.afp) {
+             a.fsqrt(0, d, (unsigned)s);
+         } else {
+-            nan_in(t, false, false, (unsigned)s, -1);
++            nan_in(t, false, false, (unsigned)s, -1, true);
+             a.fsqrt(0, V0, (unsigned)s);
+-            nan_out(t, false, false, V0);
++            nan_out(t, false, false, V0, true);
+             a.ins_elem(2, d, 0, V0, 0);
+         }
+         return Translator::CONTINUE;
+diff --git a/native/cpu/cpu.h b/native/cpu/cpu.h
+index 4470fe4bc7..a7a2dd6e1a 100644
+--- a/native/cpu/cpu.h
++++ b/native/cpu/cpu.h
+@@ -135,6 +135,9 @@ typedef struct NcCpuConfig {
+     uint32_t gdt_base; /* what SGDT reports */
+     uint16_t gdt_limit;
+     bool spin_waits;   /* spin-waits leave with NC_SYSOP_SPIN each pass */
++    /* NaNs as the host makes them (cpu/a64, a host without FEAT_AFP): the
++     * sign of an invalid operation's, a signalling one moved as it is */
++    bool fast_fp;
+ #if defined(__aarch64__)
+     /* host pages over 4 KiB: per guest page, where it can be reached under
+      * its own protection alone (core/vm.h nc_vm_grp_own), 0 where it can't;
+diff --git a/tests/native/cpu/a64diff.cpp b/tests/native/cpu/a64diff.cpp
+index 02efcc271c..48d6c46ba7 100644
+--- a/tests/native/cpu/a64diff.cpp
++++ b/tests/native/cpu/a64diff.cpp
+@@ -16,12 +16,13 @@
+  * must be equal. The x87 groups run under a random control word's precision
+  * and rounding.
+  *
+- *   a64diff [-v] [-f] [-w] [-k] [-r] [-n cases] [-s seed] [-c one case] [group...]
++ *   a64diff [-v] [-f] [-w] [-a] [-k] [-r] [-n cases] [-s seed] [-c one case] [group...]
+  *           -f: a small translation buffer, flushed all the time
+  *           -w: every block checked (cpu.h grp_own), the data and stack
+  *               areas' pages reached through a second view of them (three
+  *               of four pages; the fourth as it is); not on Windows, whose
+  *               pages are the guest's size
++ *           -a: with NcCpuConfig fast_fp: any NaN is as good as another
+  *           -k: every block looks at its own code (cpu.h code_page), and a
+  *               case's code replaces the last one's with no word of it
+  *           -r: the translator's accesses to the data and stack areas left
+@@ -962,6 +963,28 @@ static bool nan_apart(uint32_t a, uint32_t b)
+     return g_sse_case ? !g_afp : a << 1 == b << 1;
+ }
+ 
++static bool g_any_nan;      /* -r */
++static bool g_bitwise;      /* the case has SSE's bitwise operations */
++
++static bool nan32(uint32_t v) { return (v & 0x7FFFFFFFu) > 0x7F800000u; }
++static bool nan64(uint64_t v) { return (v & ~(1ull << 63)) > 0x7FFull << 52; }
++
++/* byte k of the areas in a float or double that is a NaN in both */
++static bool nan_at(size_t k)
++{
++    for (unsigned n : {4u, 8u}) {
++        for (size_t at = k >= n - 1 ? k - (n - 1) : 0; at <= k && at + n <= g_mem_a.size(); at++) {
++            uint64_t x = 0, y = 0;
++            memcpy(&x, &g_mem_a[at], n);
++            memcpy(&y, &g_mem_b[at], n);
++            if (n == 4 ? nan32((uint32_t)x) && nan32((uint32_t)y) : nan64(x) && nan64(y)) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
+ static int compare(const NcFrame *a, const NcFrame *b, uint32_t flag_mask, std::string &why)
+ {
+     enum { MX_FLAGS = 0x3D }; /* IE ZE OE UE PE (DE: no counterpart on ARM, cpu/a64/jit.h) */
+@@ -1003,8 +1026,9 @@ static int compare(const NcFrame *a, const NcFrame *b, uint32_t flag_mask, std::
+             (a->st[i].m & ~nan_low) == (b->st[i].m & ~nan_low)) {
+             continue;
+         }
+-        if (nan_apart((uint32_t)(a->st[i].m >> 32), (uint32_t)(b->st[i].m >> 32)) &&
+-            (uint32_t)a->st[i].m == (uint32_t)b->st[i].m) {
++        if ((g_any_nan && nan64(a->st[i].m) && nan64(b->st[i].m)) ||
++            (nan_apart((uint32_t)(a->st[i].m >> 32), (uint32_t)(b->st[i].m >> 32)) &&
++             (uint32_t)a->st[i].m == (uint32_t)b->st[i].m)) {
+             continue;
+         }
+         if ((b->ftw >> i & 1) && a->st[i].m != b->st[i].m) {
+@@ -1029,6 +1053,12 @@ static int compare(const NcFrame *a, const NcFrame *b, uint32_t flag_mask, std::
+                 ja[j] = b->xmm[i][j];
+             }
+         }
++        for (int j = 0; g_any_nan && j < 4; j++) {
++            /* (or a NaN's sign that ANDPS, XORPS and the like put on another value) */
++            if ((nan32(ja[j]) && nan32(b->xmm[i][j])) || (g_bitwise && (ja[j] ^ b->xmm[i][j]) == 0x80000000u)) {
++                ja[j] = b->xmm[i][j];
++            }
++        }
+         if (memcmp(ja, b->xmm[i], 16)) {
+             snprintf(line, sizeof(line), "  xmm%d: jit %08x %08x %08x %08x interp %08x %08x %08x %08x", i, a->xmm[i][0],
+                      a->xmm[i][1], a->xmm[i][2], a->xmm[i][3], b->xmm[i][0], b->xmm[i][1], b->xmm[i][2], b->xmm[i][3]);
+@@ -1036,7 +1066,7 @@ static int compare(const NcFrame *a, const NcFrame *b, uint32_t flag_mask, std::
+         }
+     }
+     for (size_t k = 0; k < g_mem_a.size(); k++) {
+-        if (g_mem_a[k] != g_mem_b[k]) {
++        if (g_mem_a[k] != g_mem_b[k] && !(g_any_nan && nan_at(k))) {
+             uint32_t wa, wb;
+             memcpy(&wa, &g_mem_a[k & ~(size_t)3], 4);
+             memcpy(&wb, &g_mem_b[k & ~(size_t)3], 4);
+@@ -1060,12 +1090,15 @@ static uint32_t defined_flags(const Code &code)
+     ZydisDecoder dec;
+     ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
+     uint32_t defined = NC_FL_ARITH;
++    g_bitwise = false;
+     for (size_t off = 0; off < code.bytes.size();) {
+         ZydisDecodedInstruction in;
+         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+         if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, code.bytes.data() + off, code.bytes.size() - off, &in, ops))) {
+             break;
+         }
++        g_bitwise |= in.mnemonic == ZYDIS_MNEMONIC_ANDPS || in.mnemonic == ZYDIS_MNEMONIC_ANDNPS ||
++                     in.mnemonic == ZYDIS_MNEMONIC_ORPS || in.mnemonic == ZYDIS_MNEMONIC_XORPS;
+         if (in.cpu_flags) {
+             const uint32_t und = in.cpu_flags->undefined & NC_FL_ARITH;
+             const uint32_t set = (in.cpu_flags->modified | in.cpu_flags->set_0 | in.cpu_flags->set_1) & NC_FL_ARITH;
+@@ -1233,6 +1266,8 @@ int main(int argc, char **argv)
+         } else if (!strcmp(argv[i], "-w")) {
+             view = true;
+             g_areas = 4;
++        } else if (!strcmp(argv[i], "-a")) {
++            g_any_nan = true;
+         } else if (!strcmp(argv[i], "-k")) {
+             check = true;
+         } else if (!strcmp(argv[i], "-r")) {
+@@ -1349,6 +1384,7 @@ int main(int argc, char **argv)
+     NcCpuConfig cfg {};
+     cfg.sysop = sysop;
+     cfg.membase = g_mb;
++    cfg.fast_fp = g_any_nan;
+     if (view) {
+         cfg.grp_own = own.data();
+         cfg.grp_check_all = true;

@@ -1,0 +1,572 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Send DXT textures as ETC2 to GPUs without DXT
+
+ETC2 has the same size. The 32-bit colour used on Mali before takes four to
+eight times the memory and bandwidth. The blocks are encoded with NEON: 1.4 us
+each instead of 7.6 to 8.9 on a Cortex-A35.
+
+---
+ hw/xbox/hle/pb/pbres.c     |  73 +++++++++++-
+ hw/xbox/hle/tex/etc2_enc.c | 287 ++++++++++++++++++++++++++++++++++++++++++++-
+ hw/xbox/hle/tex/xdk.h      |   4 +
+ hw/xbox/hle/tex/xdk_res.c  |   2 +
+ hw/xbox/hle/vk/back.c      |   2 +-
+ hw/xbox/hle/vk/draw.c      |   4 +
+ hw/xbox/hle/vk/vkdev.c     |   6 +-
+ hw/xbox/hle/vk/vkdev.h     |   3 +
+ native/cmake/hle.cmake     |   1 +
+ 9 files changed, 372 insertions(+), 10 deletions(-)
+
+diff --git a/hw/xbox/hle/pb/pbres.c b/hw/xbox/hle/pb/pbres.c
+index 5fd0027a80..1136dca7e2 100644
+--- a/hw/xbox/hle/pb/pbres.c
++++ b/hw/xbox/hle/pb/pbres.c
+@@ -10,6 +10,7 @@
+ #include "hw/xbox/hle/mem/guestmem.h"
+ #include "hw/xbox/hle/pb/pbres.h"
+ #include "hw/xbox/hle/tex/xdk_res.h"
++#include "hw/xbox/hle/tex/etc2_enc.h"
+ #include "hw/xbox/hle/tex/xg_swizzle.h"
+ #include "hw/xbox/hle/vk/back.h"
+ #include "hw/xbox/hle/vk/guest_ram.h"
+@@ -243,6 +244,53 @@ static void dxt_volume(uint32_t xfmt, const uint8_t *s, uint32_t w, uint32_t h,
+     }
+ }
+ 
++/* Whether any DXT1 block of n at s is in three-colour mode with a transparent
++ * texel (index 3): the ETC2 then needs punch-through alpha */
++static bool dxt1_punch(const uint8_t *s, uint32_t n)
++{
++    for (uint32_t i = 0; i < n; i++, s += 8) {
++        const uint16_t c0 = s[0] | s[1] << 8, c1 = s[2] | s[3] << 8;
++        if (c0 > c1) {
++            continue;
++        }
++        const uint32_t idx = s[4] | s[5] << 8 | s[6] << 16 | (uint32_t)s[7] << 24;
++        for (unsigned k = 0; k < 32; k += 2) {
++            if (((idx >> k) & 3) == 3) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++/* One level of a DXT texture (w x h at s) as ETC2 (oxfmt, HLE_XFMT_ETC2_*)
++ * at out: each block decoded and encoded again, the same bytes */
++static void dxt_to_etc2(uint32_t xfmt, uint32_t oxfmt, const uint8_t *s, uint32_t w, uint32_t h,
++                        uint8_t *out)
++{
++    const unsigned bb = xfmt == HLE_XFMT_DXT1 ? 8 : 16;
++    const uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4;
++    uint32_t px[16];
++    for (uint32_t i = 0; i < bw * bh; i++, s += bb) {
++        dxt_block(xfmt, s, 0, 0, 4, 4, px);
++        switch (oxfmt) {
++        case HLE_XFMT_ETC2_RGB:
++            hle_etc2_rgb_block(px, out);
++            out += 8;
++            break;
++        case HLE_XFMT_ETC2_RGBA1:
++            hle_etc2_rgba1_block(px, out);
++            out += 8;
++            break;
++        default:
++            hle_eac_alpha_block(px, out);
++            hle_etc2_rgb_block(px, out + 8);
++            out += 16;
++            break;
++        }
++    }
++}
++
+ /* A DXT1 volume whose bytes are DXT3 blocks: every 16 bytes an opaque alpha
+  * block (eight 0xFF) and a colour block, the same bytes as DXT1 at twice the
+  * depth. Fable: The Lost Chapters' fog is such a volume (64 x 64 x 64 DXT1 in
+@@ -450,7 +498,24 @@ static bool tex_define(uint32_t id, const uint32_t hdr[6], const HleResDesc *dp,
+      * volume (dxt_volume) or on a GPU without BC (one slice); a volume's levels are depth slices (3D swizzle, or DXT
+      * blocks in groups of four slices), depth halving per level */
+     bool vol = d.kind == HLE_RK_VOLUME;
+-    bool dxtd = (fi->flags & HLE_FI_DXT) && (vol || !g_hvk.caps.bc);
++    /* ... or, without BC, as ETC2 of the same bytes (caps.dxt_etc2): DXT1 as
++     * RGB, or RGB A1 where a block has a transparent texel; DXT3/5 as RGBA */
++    const bool etc = (fi->flags & HLE_FI_DXT) && !vol && g_hvk.caps.dxt_etc2;
++    bool dxtd = (fi->flags & HLE_FI_DXT) && !etc && (vol || !g_hvk.caps.bc);
++    uint32_t etc_fmt = d.fmt == HLE_XFMT_DXT1 ? HLE_XFMT_ETC2_RGB : HLE_XFMT_ETC2_RGBA;
++    if (etc && d.fmt == HLE_XFMT_DXT1) {
++        const uint32_t nf = d.kind == HLE_RK_CUBE ? 6 : 1, nl = MAX(ri.levels, 1u);
++        for (uint32_t f = 0; etc_fmt == HLE_XFMT_ETC2_RGB && f < nf; f++) {
++            for (uint32_t l = 0; l < nl; l++) {
++                uint32_t pitch;
++                const uint32_t w = MAX(d.w >> l, 1u), h = MAX(d.h >> l, 1u);
++                if (dxt1_punch(src + hle_res_subresource(&d, f, l, &pitch), (w + 3) / 4 * ((h + 3) / 4))) {
++                    etc_fmt = HLE_XFMT_ETC2_RGBA1;
++                    break;
++                }
++            }
++        }
++    }
+ #ifdef XBASED_DOZEN
+     /* HLE_QUIRK_CUBE_DXT: a DXT cube decoded too */
+     dxtd |= (fi->flags & HLE_FI_DXT) && d.kind == HLE_RK_CUBE && hle_quirk(HLE_QUIRK_CUBE_DXT);
+@@ -463,7 +528,7 @@ static bool tex_define(uint32_t id, const uint32_t hdr[6], const HleResDesc *dp,
+      * channels as hdr[2] says */
+     bool r655 = d.fmt == HLE_XFMT_R6G5B5 || d.fmt == HLE_XFMT_LIN_R6G5B5;
+     bool x16 = x4444 || r655;           /* 16-bit texels expanded to 32 */
+-    uint32_t oxfmt = p8 || dxtd ? HLE_XFMT_A8R8G8B8 :
++    uint32_t oxfmt = p8 || dxtd ? HLE_XFMT_A8R8G8B8 : etc ? etc_fmt :
+                      x16 ? (fi->flags & HLE_FI_LIN ? HLE_XFMT_LIN_A8R8G8B8 : HLE_XFMT_A8R8G8B8) : d.fmt;
+     const HleFmtInfo *ofi = hle_fmt_info(oxfmt);
+     uint32_t faces = d.kind == HLE_RK_CUBE ? 6 : 1, levels = MAX(ri.levels, 1u);
+@@ -563,7 +628,9 @@ static bool tex_define(uint32_t id, const uint32_t hdr[6], const HleResDesc *dp,
+                 orow = w * 2;
+                 out = t16 = g_malloc((size_t)orow * h * dd);
+             }
+-            if (dxtd && !vol) {
++            if (etc) {
++                dxt_to_etc2(d.fmt, oxfmt, s, w, h, dst + pos);
++            } else if (dxtd && !vol) {
+                 dxt_volume(d.fmt, s, w, h, 1, (uint32_t *)(dst + pos));
+             } else if (vol) {
+                 if (dxtd) {
+diff --git a/hw/xbox/hle/tex/etc2_enc.c b/hw/xbox/hle/tex/etc2_enc.c
+index 04166e9575..cd4608d924 100644
+--- a/hw/xbox/hle/tex/etc2_enc.c
++++ b/hw/xbox/hle/tex/etc2_enc.c
+@@ -22,22 +22,241 @@
+ 
+ #include <limits.h>
+ #include <string.h>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ 
+ static const int k_tab[8][2] = {
+     { 2, 8 }, { 5, 17 }, { 9, 29 }, { 13, 42 }, { 18, 60 }, { 24, 80 }, { 33, 106 }, { 47, 183 },
+ };
+ 
++static inline int clamp255(int v)
++{
++    return v < 0 ? 0 : v > 255 ? 255 : v;
++}
++
++#if defined(__aarch64__)
++
++/* The same search, to the bit, on a block's 16 texels at once: a flip's
++ * texels are put in the order of its halves, half 0 in lanes 0-7 and half 1
++ * in lanes 8-15. The four modifiers are symmetric, so a table's error needs
++ * only the difference's size: the nearer of a and b. */
++static const uint8_t k_order[16] = { 0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15 };
++/* [flip]: the lane of each texel in the block's bit order (x * 4 + y) */
++static const uint8_t k_lane[2][16] = {
++    { 0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15 },
++    { 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15 },
++};
++
++typedef struct Texels {
++    uint8x16_t c[3], opaque;        /* red, green, blue; 0xFF: counts */
++    int16x8_t sum[2];               /* a half's texels' three channels added up */
++    int mean[2][3];
++} Texels;
++
++typedef struct Fit {
++    uint32_t err;
++    bool diff, flip;
++    int c[2][3];                    /* the halves' quantized base colours (4 or 5 bits) */
++    unsigned table[2];
++    uint8x16_t sel;                 /* the texels' modifier indices, by lane */
++} Fit;
++
++static inline uint8x16_t halves(int a, int b)
++{
++    return vcombine_u8(vdup_n_u8((uint8_t)a), vdup_n_u8((uint8_t)b));
++}
++
++static inline void squares(uint32x4_t *acc, uint8x16_t e)
++{
++    *acc = vpadalq_u16(*acc, vmull_u8(vget_low_u8(e), vget_low_u8(e)));
++    *acc = vpadalq_u16(*acc, vmull_high_u8(e, e));
++}
++
++static inline void texels(const uint8x16x4_t *px, bool flip, bool punch, Texels *t)
++{
++    const uint8x16_t order = vld1q_u8(k_order);
++    for (unsigned c = 0; c < 3; c++) {
++        t->c[c] = flip ? px->val[2 - c] : vqtbl1q_u8(px->val[2 - c], order);
++    }
++    t->sum[0] = vreinterpretq_s16_u16(vaddw_u8(vaddl_u8(vget_low_u8(t->c[0]), vget_low_u8(t->c[1])),
++                                               vget_low_u8(t->c[2])));
++    t->sum[1] = vreinterpretq_s16_u16(vaddw_high_u8(vaddl_high_u8(t->c[0], t->c[1]), t->c[2]));
++    if (!punch) {
++        for (unsigned c = 0; c < 3; c++) {
++            t->mean[0][c] = (vaddlv_u8(vget_low_u8(t->c[c])) + 4) / 8;
++            t->mean[1][c] = (vaddlv_u8(vget_high_u8(t->c[c])) + 4) / 8;
++        }
++        return;
++    }
++    const uint8x16_t o = vcltzq_s8(vreinterpretq_s8_u8(px->val[3]));
++    t->opaque = flip ? o : vqtbl1q_u8(o, order);
++    const int n0 = -vaddv_s8(vget_low_s8(vreinterpretq_s8_u8(t->opaque)));
++    const int n1 = -vaddv_s8(vget_high_s8(vreinterpretq_s8_u8(t->opaque)));
++    for (unsigned c = 0; c < 3; c++) {
++        const uint8x16_t v = vandq_u8(t->c[c], t->opaque);
++        t->mean[0][c] = n0 ? (vaddlv_u8(vget_low_u8(v)) + n0 / 2) / n0 : 0;
++        t->mean[1][c] = n1 ? (vaddlv_u8(vget_high_u8(v)) + n1 / 2) / n1 : 0;
++    }
++}
++
++static inline int q4(int v)         /* 8-bit -> 4-bit, rounded */
++{
++    return (v * 15 + 127) / 255;
++}
++
++static inline int q5(int v)         /* 8-bit -> 5-bit, rounded */
++{
++    return (v * 31 + 127) / 255;
++}
++
++/* Both halves fitted in one colour mode; true when diff and the second
++ * half's delta had to be clamped */
++static inline bool fit(const Texels *t, bool diff, bool flip, bool punch, Fit *f)
++{
++    bool clamped = false;
++    int base[2][3];
++    f->diff = diff;
++    f->flip = flip;
++    for (unsigned c = 0; c < 3; c++) {
++        if (diff) {
++            const int c0 = q5(t->mean[0][c]), d = q5(t->mean[1][c]) - c0;
++            const int cd = d < -4 ? -4 : d > 3 ? 3 : d;
++            clamped |= cd != d;
++            f->c[0][c] = c0;
++            f->c[1][c] = c0 + cd;
++            base[0][c] = c0 << 3 | c0 >> 2;
++            base[1][c] = (c0 + cd) << 3 | (c0 + cd) >> 2;
++        } else {
++            f->c[0][c] = q4(t->mean[0][c]);
++            f->c[1][c] = q4(t->mean[1][c]);
++            base[0][c] = f->c[0][c] * 17;
++            base[1][c] = f->c[1][c] * 17;
++        }
++    }
++    /* the mean of a texel's three differences: its size (a third, rounded
++     * down: 21846 / 65536) and whether it is negative */
++    const int16x8_t s0 = vsubq_s16(t->sum[0], vdupq_n_s16((int16_t)(base[0][0] + base[0][1] + base[0][2])));
++    const int16x8_t s1 = vsubq_s16(t->sum[1], vdupq_n_s16((int16_t)(base[1][0] + base[1][1] + base[1][2])));
++    const uint8x16_t u = vcombine_u8(
++        vmovn_u16(vreinterpretq_u16_s16(vqdmulhq_n_s16(vabsq_s16(s0), 10923))),
++        vmovn_u16(vreinterpretq_u16_s16(vqdmulhq_n_s16(vabsq_s16(s1), 10923))));
++    const uint8x16_t neg = vandq_u8(vcombine_u8(vmovn_u16(vcltzq_s16(s0)), vmovn_u16(vcltzq_s16(s1))),
++                                    vtstq_u8(u, u));
++    uint32_t b0 = UINT32_MAX, b1 = UINT32_MAX;
++    unsigned t0 = 0, t1 = 0;
++    for (unsigned i = 0; i < 8; i++) {
++        uint8x16_t e = vabdq_u8(u, vdupq_n_u8((uint8_t)k_tab[i][1]));
++        e = vminq_u8(e, punch ? u : vabdq_u8(u, vdupq_n_u8((uint8_t)k_tab[i][0])));
++        if (punch) {
++            e = vandq_u8(e, t->opaque);
++        }
++        const uint32_t e0 = vaddlvq_u16(vmull_u8(vget_low_u8(e), vget_low_u8(e)));
++        const uint32_t e1 = vaddlvq_u16(vmull_high_u8(e, e));
++        t0 = e0 < b0 ? i : t0;
++        b0 = e0 < b0 ? e0 : b0;
++        t1 = e1 < b1 ? i : t1;
++        b1 = e1 < b1 ? e1 : b1;
++    }
++    f->table[0] = t0;
++    f->table[1] = t1;
++    const uint8x16_t a = punch ? vdupq_n_u8(0) : halves(k_tab[t0][0], k_tab[t1][0]);
++    const uint8x16_t b = halves(k_tab[t0][1], k_tab[t1][1]);
++    const uint8x16_t small = vcltq_u8(u, vrhaddq_u8(a, b)), m = vbslq_u8(small, a, b);
++    /* the error counted exactly, clamped */
++    uint32x4_t err = vdupq_n_u32(0);
++    for (unsigned c = 0; c < 3; c++) {
++        const uint8x16_t bc = halves(base[0][c], base[1][c]);
++        uint8x16_t e = vabdq_u8(vbslq_u8(neg, vqsubq_u8(bc, m), vqaddq_u8(bc, m)), t->c[c]);
++        if (punch) {
++            e = vandq_u8(e, t->opaque);
++        }
++        squares(&err, e);
++    }
++    f->err = vaddvq_u32(err);
++    const uint8x16_t two = vandq_u8(neg, vdupq_n_u8(2));
++    f->sel = vorrq_u8(two, vbicq_u8(vdupq_n_u8(1), small));
++    if (punch) {                    /* the small modifiers are one, 0: index 0 */
++        f->sel = vbslq_u8(t->opaque, vbicq_u8(f->sel, small), vdupq_n_u8(2));
++    }
++    return clamped;
++}
++
++/* bit 33: diff (RGB) or opaque (RGB A1) */
++static inline void pack(const Fit *f, bool bit33, uint8_t out[8])
++{
++    uint64_t w = 0;
++    for (unsigned c = 0; c < 3; c++) {
++        const uint64_t v = f->diff ? (uint64_t)(f->c[0][c] << 3 | ((f->c[1][c] - f->c[0][c]) & 7)) :
++                                     (uint64_t)(f->c[0][c] << 4 | f->c[1][c]);
++        w |= v << (56 - 8 * c);
++    }
++    w |= (uint64_t)f->table[0] << 37 | (uint64_t)f->table[1] << 34;
++    w |= (uint64_t)bit33 << 33 | (uint64_t)f->flip << 32;
++    /* texel i = x * 4 + y: its index's msb at bit 16 + i, lsb at bit i */
++    static const uint8_t k_bit[16] = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
++    const uint8x16_t sel = vqtbl1q_u8(f->sel, vld1q_u8(k_lane[f->flip])), bit = vld1q_u8(k_bit);
++    const uint8x16_t msb = vandq_u8(vtstq_u8(sel, vdupq_n_u8(2)), bit);
++    const uint8x16_t lsb = vandq_u8(vtstq_u8(sel, vdupq_n_u8(1)), bit);
++    const uint8x16_t p = vpaddq_u8(lsb, msb), q = vpaddq_u8(p, p), r = vpaddq_u8(q, q);
++    w |= vgetq_lane_u32(vreinterpretq_u32_u8(r), 0);
++    w = __builtin_bswap64(w);
++    memcpy(out, &w, 8);
++}
++
++void hle_etc2_rgb_block(const uint32_t px[16], uint8_t out[8])
++{
++    const uint8x16x4_t p = vld4q_u8((const uint8_t *)px);
++    Fit best, f;
++    best.err = UINT32_MAX;
++    for (unsigned flip = 0; flip < 2; flip++) {
++        /* the delta mode (5-bit bases); the individual mode (4-bit) only
++         * where the halves' means are too far apart for a delta */
++        Texels t;
++        texels(&p, flip, false, &t);
++        const bool clamped = fit(&t, true, flip, false, &f);
++        if (f.err < best.err) {
++            best = f;
++        }
++        if (clamped) {
++            fit(&t, false, flip, false, &f);
++            if (f.err < best.err) {
++                best = f;
++            }
++        }
++    }
++    pack(&best, best.diff, out);
++}
++
++void hle_etc2_rgba1_block(const uint32_t px[16], uint8_t out[8])
++{
++    const uint8x16x4_t p = vld4q_u8((const uint8_t *)px);
++    const bool punch = vminvq_u8(p.val[3]) < 128;
++    Fit best, f;
++    best.err = UINT32_MAX;
++    for (unsigned flip = 0; flip < 2; flip++) {
++        Texels t;
++        texels(&p, flip, punch, &t);
++        if (punch) {
++            fit(&t, true, flip, true, &f);
++        } else {
++            fit(&t, true, flip, false, &f);
++        }
++        if (f.err < best.err) {
++            best = f;
++        }
++    }
++    pack(&best, !punch, out);
++}
++
++#else
++
+ /* a half's texels (row-major indices): [flip][half] */
+ static const uint8_t k_half[2][2][8] = {
+     { { 0, 1, 4, 5, 8, 9, 12, 13 }, { 2, 3, 6, 7, 10, 11, 14, 15 } },
+     { { 0, 1, 2, 3, 4, 5, 6, 7 }, { 8, 9, 10, 11, 12, 13, 14, 15 } },
+ };
+ 
+-static inline int clamp255(int v)
+-{
+-    return v < 0 ? 0 : v > 255 ? 255 : v;
+-}
+-
+ static inline int chan(uint32_t p, unsigned sh)
+ {
+     return (int)((p >> sh) & 0xFF);
+@@ -253,6 +472,8 @@ void hle_etc2_rgba1_block(const uint32_t px[16], uint8_t out[8])
+     pack(&best, !punch, out);
+ }
+ 
++#endif
++
+ /* ---- EAC alpha ----------------------------------------------------------------- */
+ 
+ static const int k_atab[16][8] = {
+@@ -281,6 +502,60 @@ static void pack_alpha(int base, int mult, int table, const uint8_t sel[16], uin
+     }
+ }
+ 
++#if defined(__aarch64__)
++
++void hle_eac_alpha_block(const uint32_t px[16], uint8_t out[8])
++{
++    const uint8x16_t a = vld4q_u8((const uint8_t *)px).val[3];
++    const int lo = vminvq_u8(a), hi = vmaxvq_u8(a);
++    uint8_t bsel[16];
++    if (lo == hi) {
++        /* table 13's modifier 4 is 0: the base exactly, whatever the multiplier */
++        memset(bsel, 4, 16);
++        pack_alpha(lo, 1, 13, bsel, out);
++        return;
++    }
++    uint32_t best = UINT32_MAX;
++    int bbase = 0, bmult = 1, btab = 0;
++    uint8x8_t bv = vdup_n_u8(0);
++    uint8x16_t be = vdupq_n_u8(0);
++    for (unsigned t = 0; t < 16; t++) {
++        const int *tab = k_atab[t];
++        const int span = tab[7] - tab[3], m0 = ((hi - lo) + span / 2) / span;
++        const int m = m0 < 1 ? 1 : m0 > 15 ? 15 : m0;
++        const int base = clamp255((lo + hi - m * (tab[7] + tab[3])) / 2);
++        const int16x8_t tv = vcombine_s16(vmovn_s32(vld1q_s32(tab)), vmovn_s32(vld1q_s32(tab + 4)));
++        const uint8x8_t v = vqmovun_s16(vmlaq_n_s16(vdupq_n_s16((int16_t)base), tv, (int16_t)m));
++        uint8x16_t e = vminq_u8(vabdq_u8(a, vdupq_lane_u8(v, 0)), vabdq_u8(a, vdupq_lane_u8(v, 1)));
++        e = vminq_u8(e, vabdq_u8(a, vdupq_lane_u8(v, 2)));
++        e = vminq_u8(e, vabdq_u8(a, vdupq_lane_u8(v, 3)));
++        e = vminq_u8(e, vabdq_u8(a, vdupq_lane_u8(v, 4)));
++        e = vminq_u8(e, vabdq_u8(a, vdupq_lane_u8(v, 5)));
++        e = vminq_u8(e, vabdq_u8(a, vdupq_lane_u8(v, 6)));
++        e = vminq_u8(e, vabdq_u8(a, vdupq_lane_u8(v, 7)));
++        const uint32_t err = vaddlvq_u16(vmull_u8(vget_low_u8(e), vget_low_u8(e))) +
++                             vaddlvq_u16(vmull_high_u8(e, e));
++        if (err < best) {
++            best = err;
++            bbase = base;
++            bmult = m;
++            btab = (int)t;
++            bv = v;
++            be = e;
++        }
++    }
++    /* every texel's first modifier of that error */
++    uint8x16_t sel = vdupq_n_u8(7);
++    for (int k = 6; k >= 0; k--) {
++        const uint8x16_t at = vceqq_u8(vabdq_u8(a, vqtbl1q_u8(vcombine_u8(bv, bv), vdupq_n_u8((uint8_t)k))), be);
++        sel = vbslq_u8(at, vdupq_n_u8((uint8_t)k), sel);
++    }
++    vst1q_u8(bsel, sel);
++    pack_alpha(bbase, bmult, btab, bsel, out);
++}
++
++#else
++
+ void hle_eac_alpha_block(const uint32_t px[16], uint8_t out[8])
+ {
+     int a[16], lo = 255, hi = 0;
+@@ -335,3 +610,5 @@ void hle_eac_alpha_block(const uint32_t px[16], uint8_t out[8])
+     }
+     pack_alpha(bbase, bmult, btab, bsel, out);
+ }
++
++#endif
+diff --git a/hw/xbox/hle/tex/xdk.h b/hw/xbox/hle/tex/xdk.h
+index 4ed51308db..576a637297 100644
+--- a/hw/xbox/hle/tex/xdk.h
++++ b/hw/xbox/hle/tex/xdk.h
+@@ -62,6 +62,10 @@ enum {
+     HLE_XFMT_LIN_R5G5B5A1 = 0x3D, HLE_XFMT_LIN_R4G4B4A4 = 0x3E,
+     HLE_XFMT_LIN_A8B8G8R8 = 0x3F, HLE_XFMT_LIN_B8G8R8A8 = 0x40,
+     HLE_XFMT_LIN_R8G8B8A8 = 0x41,
++    /* Not the Xbox's: a DXT texture's texels encoded again as ETC2 for a GPU
++     * without BC (pb/pbres.c, tex/etc2_enc.h); the same 4x4 blocks and bytes
++     * as DXT1 (RGB, RGB A1) and DXT3/5 (RGBA) */
++    HLE_XFMT_ETC2_RGB = 0x42, HLE_XFMT_ETC2_RGBA1 = 0x43, HLE_XFMT_ETC2_RGBA = 0x44,
+ };
+ 
+ /* X8R8G8B8 as A8R8G8B8, any other format itself: as targets the two are one,
+diff --git a/hw/xbox/hle/tex/xdk_res.c b/hw/xbox/hle/tex/xdk_res.c
+index 7dc0372bab..b10d195265 100644
+--- a/hw/xbox/hle/tex/xdk_res.c
++++ b/hw/xbox/hle/tex/xdk_res.c
+@@ -24,6 +24,8 @@ static const HleFmtInfo k_fmt[] = {
+     { 0x39, 16, HLE_FI_SWZ }, { 0x3A, 32, HLE_FI_SWZ }, { 0x3B, 32, HLE_FI_SWZ },
+     { 0x3C, 32, HLE_FI_SWZ }, { 0x3D, 16, HLE_FI_LIN }, { 0x3E, 16, HLE_FI_LIN },
+     { 0x3F, 32, HLE_FI_LIN }, { 0x40, 32, HLE_FI_LIN }, { 0x41, 32, HLE_FI_LIN },
++    /* ETC2 (HLE_XFMT_ETC2_*): the blocks of DXT1 and DXT3/5 */
++    { 0x42, 4, HLE_FI_DXT }, { 0x43, 4, HLE_FI_DXT }, { 0x44, 8, HLE_FI_DXT },
+ };
+ 
+ const HleFmtInfo *hle_fmt_info(uint32_t code)
+diff --git a/hw/xbox/hle/vk/back.c b/hw/xbox/hle/vk/back.c
+index 7742af56b6..5847725167 100644
+--- a/hw/xbox/hle/vk/back.c
++++ b/hw/xbox/hle/vk/back.c
+@@ -3179,7 +3179,7 @@ int hle_back_init(void)
+      * bytes. 64 MiB: 007 Everything or Nothing's courtyard took 80 MiB a frame,
+      * and 32 had the decoder waiting on the GPU for room every frame; larger
+      * ran slower (the copies' cache, 39 fps at 128 and 256 against 43, #429) */
+-    const char *what = hle_vk_arena_init(g_hvk.caps.bc ? 64u << 20 : 128u << 20) ? "the upload arena" :
++    const char *what = hle_vk_arena_init(g_hvk.caps.bc || g_hvk.caps.dxt_etc2 ? 64u << 20 : 128u << 20) ? "the upload arena" :
+                        hle_vk_land_init(16u << 20) ? "the readback buffer" :
+                        hle_fe_init() ? "the front end" :
+                        hle_tl_init(on_complete) ? "the timeline" :
+diff --git a/hw/xbox/hle/vk/draw.c b/hw/xbox/hle/vk/draw.c
+index 76857eb980..92c5f333e8 100644
+--- a/hw/xbox/hle/vk/draw.c
++++ b/hw/xbox/hle/vk/draw.c
+@@ -360,6 +360,10 @@ static bool tex_format(uint32_t x, TexFmt *o)
+     case HLE_XFMT_DXT1: o->fmt = VK_FORMAT_BC1_RGBA_UNORM_BLOCK; return true;
+     case HLE_XFMT_DXT3: o->fmt = VK_FORMAT_BC2_UNORM_BLOCK; return true;
+     case HLE_XFMT_DXT5: o->fmt = VK_FORMAT_BC3_UNORM_BLOCK; return true;
++    /* DXT encoded again on a GPU without BC (pb/pbres.c) */
++    case HLE_XFMT_ETC2_RGB: o->fmt = VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK; return true;
++    case HLE_XFMT_ETC2_RGBA1: o->fmt = VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK; return true;
++    case HLE_XFMT_ETC2_RGBA: o->fmt = VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK; return true;
+     default:
+         return false;
+     }
+diff --git a/hw/xbox/hle/vk/vkdev.c b/hw/xbox/hle/vk/vkdev.c
+index d3aaa94389..2f3496604f 100644
+--- a/hw/xbox/hle/vk/vkdev.c
++++ b/hw/xbox/hle/vk/vkdev.c
+@@ -302,7 +302,8 @@ static void caps_override(HleCaps *c)
+         return;
+     }
+     static const struct { const char *name; size_t off; } k_caps[] = {
+-        { "bc", offsetof(HleCaps, bc) },             { "vids", offsetof(HleCaps, vids) },
++        { "bc", offsetof(HleCaps, bc) },             { "dxt_etc2", offsetof(HleCaps, dxt_etc2) },
++        { "vids", offsetof(HleCaps, vids) },
+         { "push", offsetof(HleCaps, push) },         { "pushdesc", offsetof(HleCaps, push_desc) },
+         { "pushubo", offsetof(HleCaps, push_ubo) },
+         { "cbc", offsetof(HleCaps, cbc) },           { "d24s8", offsetof(HleCaps, d24s8) },
+@@ -949,7 +950,9 @@ static int vk_init_one(void)
+     VkFormatProperties fp;
+     vkGetPhysicalDeviceFormatProperties(v->phys, VK_FORMAT_R16G16_SSCALED, &fp);
+     c->sscaled = fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
++    c->dxt_etc2 = q.features.textureCompressionETC2;
+     caps_override(c);
++    c->dxt_etc2 = c->dxt_etc2 && !c->bc;
+     if (!c->eds3 || !(c->vids || vi_uncached) || !c->eds1 || !c->eds2 || !c->depth_clamp) {     /* (what they need, turned off) */
+         c->eds3_ub = c->unused_att = c->any_topology = false;
+     }
+@@ -1063,6 +1066,7 @@ static int vk_init_one(void)
+     f.features.logicOp = c->logic_op;
+     f.features.dualSrcBlend = q.features.dualSrcBlend;
+     f.features.textureCompressionBC = q.features.textureCompressionBC;
++    f.features.textureCompressionETC2 = c->dxt_etc2;
+     f.features.samplerAnisotropy = c->aniso;
+     f.features.occlusionQueryPrecise = c->occl_precise;
+     f_vids.pNext = NULL;
+diff --git a/hw/xbox/hle/vk/vkdev.h b/hw/xbox/hle/vk/vkdev.h
+index 7d643e9d73..8be345786f 100644
+--- a/hw/xbox/hle/vk/vkdev.h
++++ b/hw/xbox/hle/vk/vkdev.h
+@@ -56,6 +56,9 @@ typedef struct HleCaps {
+      * the substitutes. */
+     bool bc;                    /* BC1-3 sampled: DXT uploaded as is, else decoded to
+                                    A8R8G8B8 on the way into the arena (pb/pbres.c) */
++    bool dxt_etc2;              /* no BC, but ETC2 sampled (Mali): DXT is encoded again as
++                                   ETC2 of the same size on the way into the arena
++                                   (tex/etc2_enc.h) */
+     bool vids;                  /* VK_EXT_vertex_input_dynamic_state, else the vertex
+                                    layout is in the pipeline (vk/draw.c PipeKey.vi) */
+     bool legacy_vattr;          /* VK_EXT_legacy_vertex_attributes: an attribute may lie at an
+diff --git a/native/cmake/hle.cmake b/native/cmake/hle.cmake
+index 480f443d55..b79b663eed 100644
+--- a/native/cmake/hle.cmake
++++ b/native/cmake/hle.cmake
+@@ -72,6 +72,7 @@ add_library(xbased_hle STATIC
+   ${NC_HLE}/shader/psh.c
+   ${NC_HLE}/shader/uber.c
+   ${NC_HLE}/shader/vsh.c
++  ${NC_HLE}/tex/etc2_enc.c
+   ${NC_HLE}/tex/xdk_res.c
+   ${NC_HLE}/tex/xg_swizzle.c
+   ${NC_HLE}/util/thread.c

@@ -1,0 +1,27 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Let Back and Start close xbased
+
+They do when XBASED_PAD_QUIT is 1, as the launchers of the other emulators have
+it. Guide still opens the menu.
+
+---
+ native/app/win_main.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/native/app/win_main.c b/native/app/win_main.c
+index 066711a2ae..837e484adf 100644
+--- a/native/app/win_main.c
++++ b/native/app/win_main.c
+@@ -4266,6 +4266,12 @@ static int game_run(SDL_Window *win, bool xbox_dash, const char *disc, bool agai
+                 } else if (pad_guide_held(gp)) {
+                     g_guide_alone = false;
+                 } else if (im_pad_held(gp, SDL_GAMEPAD_BUTTON_BACK) && im_pad_held(gp, SDL_GAMEPAD_BUTTON_START)) {
++                    const char *q = getenv("XBASED_PAD_QUIT");  /* 1: Back and Start close xbased (a handheld's launcher) */
++                    if (q && *q == '1') {
++                        nc_log("xbased-app", "Back and Start: xbased closes");
++                        close_xbased();
++                        break;
++                    }
+                     /* (the other's press, if it came with this one, would
+                      * close it: Start is Resume there, #980) */
+                     SDL_FlushEvent(SDL_EVENT_GAMEPAD_BUTTON_DOWN);

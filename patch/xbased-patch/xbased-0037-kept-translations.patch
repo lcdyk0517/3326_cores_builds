@@ -1,0 +1,1057 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Keep a title's translations in a file for its next run
+
+A place not seen before is translated as the game gets there, some thousand
+blocks each time it's played. They're the same ones every time, and a tenth of a
+millisecond and more apiece on a Cortex-A35. A block is used again when the
+guest's code, the hooks in it, the code after it that it was made to fit and the
+x87's state are the same. The file belongs to one build and its settings;
+debug.xbased.keepcode=0 goes without it.
+
+---
+ native/CMakeLists.txt           |   4 +-
+ native/core/core.c              |  20 ++
+ native/cpu/a64/jit.cpp          |  32 +-
+ native/cpu/a64/jit.h            |   2 +
+ native/cpu/a64/keep.cpp         | 641 ++++++++++++++++++++++++++++++++++++++++
+ native/cpu/a64/keep.h           |  47 +++
+ native/cpu/a64/translate.cpp    |  20 ++
+ native/cpu/a64/translate_fp.cpp |   3 +-
+ native/cpu/cpu.h                |   3 +
+ tests/native/cpu/a64diff.cpp    |   8 +
+ 10 files changed, 772 insertions(+), 8 deletions(-)
+
+diff --git a/native/CMakeLists.txt b/native/CMakeLists.txt
+index 2051dca35c..62806d0ab9 100644
+--- a/native/CMakeLists.txt
++++ b/native/CMakeLists.txt
+@@ -165,7 +165,7 @@ if(XBASED_CPU_BACKEND STREQUAL "x86jit")
+   set(NC_CPU_SOURCES cpu/cpu_x86.cpp cpu/spin.c)
+ elseif(XBASED_CPU_BACKEND STREQUAL "a64jit")
+   set(NC_CPU_SOURCES cpu/cpu_common.c cpu/spin.c ${NC_INTERP_SOURCES} cpu/a64/jit.cpp cpu/a64/translate.cpp
+-      cpu/a64/translate_fp.cpp)
++      cpu/a64/translate_fp.cpp cpu/a64/keep.cpp)
+ elseif(XBASED_CPU_BACKEND STREQUAL "interp")
+   set(NC_CPU_SOURCES cpu/cpu_common.c ${NC_INTERP_SOURCES} cpu/interp/interp_backend.cpp)
+ elseif(XBASED_CPU_BACKEND STREQUAL "stub")
+@@ -427,7 +427,7 @@ endif()
+ #   random guest code (tests/native/cpu/a64diff.cpp)
+ if(NC_A64)
+   add_executable(a64diff EXCLUDE_FROM_ALL "${NC_REPO}/tests/native/cpu/a64diff.cpp" cpu/cpu_common.c cpu/spin.c
+-                 ${NC_INTERP_SOURCES} cpu/a64/jit.cpp cpu/a64/translate.cpp cpu/a64/translate_fp.cpp)
++                 ${NC_INTERP_SOURCES} cpu/a64/jit.cpp cpu/a64/translate.cpp cpu/a64/translate_fp.cpp cpu/a64/keep.cpp)
+   target_include_directories(a64diff PRIVATE "${NC_REPO}")
+   target_link_libraries(a64diff PRIVATE nc_zydis)
+   if(WIN32)
+diff --git a/native/core/core.c b/native/core/core.c
+index e547d0259c..775d24557a 100644
+--- a/native/core/core.c
++++ b/native/core/core.c
+@@ -14,6 +14,7 @@ void (*nc_crash_hook)(void);
+ #include "native/core/xcheat.h"
+ #include "hw/xbox/hle/mem/barrier.h"
+ #include "hw/xbox/hle/prop.h"
++#include "hw/xbox/hle/host.h"
+ #include "native/net/net.h"
+ #include "native/state/save.h"
+ #include "native/core/cheats.h"
+@@ -26,6 +27,7 @@ void (*nc_crash_hook)(void);
+ #include <stdlib.h>
+ #include <strings.h>
+ #include <sys/prctl.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ 
+ #include "native/net/share.h"
+@@ -90,6 +92,22 @@ static bool spin_waits_on(void)
+ }
+ static bool core_code_page(void *opaque, uint32_t va);
+ 
++/* A title's translations from the runs before (cpu/a64/keep.cpp), beside its
++ * pipelines; debug.xbased.keepcode=0 has none (A/B). */
++static const char *keep_file(uint32_t title, char *out, size_t n)
++{
++    char v[NC_PROP_VALUE_MAX] = "";
++    hle_prop_get("debug.xbased.keepcode", v);
++    const char *base = hle_host_base_path();
++    if (!strcmp(v, "0") || !base) {
++        return NULL;
++    }
++    snprintf(out, n, "%shle_code", base);
++    mkdir(out, 0755);
++    snprintf(out, n, "%shle_code/%08x.bin", base, title);
++    return out;
++}
++
+ /* An XBE header's certificate: the title ID and version. */
+ static bool xbe_title(const uint8_t *h, size_t len, uint32_t *tid, uint32_t *ver)
+ {
+@@ -429,8 +447,10 @@ bool nc_core_boot(NcCore *c, int disc_fd)
+         nc_dev_nv2a_title_pace(c->xbe.info.title_id, name);
+     }
+ 
++    char keep[600];
+     NcCpuConfig cfg = {
+         .membase = c->vm.base,
++        .keep_file = keep_file(c->xbe.info.title_id, keep, sizeof(keep)),
+         .sysop = nc_kernel_sysop,
+         .opaque = &c->kernel,
+         .hook_query = core_hook_query,
+diff --git a/native/cpu/a64/jit.cpp b/native/cpu/a64/jit.cpp
+index c14a70356a..6d9210aeed 100644
+--- a/native/cpu/a64/jit.cpp
++++ b/native/cpu/a64/jit.cpp
+@@ -20,6 +20,7 @@
+  * when it is set.
+  */
+ #include "native/cpu/a64/jit.h"
++#include "native/cpu/a64/keep.h"
+ #include "native/cpu/interp/interp.h"
+ #include "native/core/devenv.h"
+ #include "native/core/fault_a64.h"
+@@ -76,7 +77,6 @@ using namespace a64;
+ using namespace a64jit;
+ 
+ namespace a64jit {
+-uint64_t translate_dep_end();
+ void translate_reset();
+ }
+ 
+@@ -116,6 +116,8 @@ struct NcCpu {
+     uint64_t translated = 0, flushes = 0;
+     uint64_t killed = 0, refcw = 0, probes = 0;  /* statistics */
+     uint64_t interps = 0, interps_here = 0, sysops = 0, lookups = 0;
++    uint64_t made_ns = 0;                        /* spent making them */
++    Keep *keep = nullptr;                        /* those of the runs before (keep.h) */
+     ZydisDecoder dec {};
+ };
+ 
+@@ -451,8 +453,11 @@ static void kill_block(NcCpu *cpu, Block *b)
+ static Block *translate(NcCpu *cpu, uint32_t eip, bool bypass, bool variant = false)
+ {
+     JitWritable w;
++    const uint64_t t0 = nc_cpu_host_cycles();
+     g_ok_page = UINT64_MAX;
+-    Block *b = translate_block(cpu, eip, bypass);
++    Block *b = cpu->keep ? keep_find(cpu->keep, cpu, eip, bypass) : nullptr;
++    const bool kept = b;
++    b = b ? b : translate_block(cpu, eip, bypass);
+     if (!b) {
+         flush_all(cpu);
+         g_ok_page = UINT64_MAX;
+@@ -463,6 +468,9 @@ static Block *translate(NcCpu *cpu, uint32_t eip, bool bypass, bool variant = fa
+         }
+     }
+     const uint64_t dep_end = translate_dep_end();
++    if (cpu->keep && !kept) {
++        keep_add(cpu->keep, cpu, b);
++    }
+ #ifdef NC_CPU_DIAG
+     if (cpu->diag & DIAG_DUMP) {
+         /* the block's code as words, for a disassembler */
+@@ -504,11 +512,12 @@ static Block *translate(NcCpu *cpu, uint32_t eip, bool bypass, bool variant = fa
+         }
+     }
+     link_block(cpu, b);
++    cpu->made_ns += nc_cpu_host_cycles() - t0;
+     if (++cpu->translated % 20000 == 0) {
+         nc_log("xbased-native", "cpu: %llu blocks translated (%llu dropped, %llu for another x87 precision, %llu probes), "
+-               "%.1f MiB of code", (unsigned long long)cpu->translated, (unsigned long long)cpu->killed,
++               "%.1f MiB of code, %.1f s of work", (unsigned long long)cpu->translated, (unsigned long long)cpu->killed,
+                (unsigned long long)cpu->refcw, (unsigned long long)cpu->probes,
+-               (double)((cpu->code_p - cpu->code_begin) * 4) / (1 << 20));
++               (double)((cpu->code_p - cpu->code_begin) * 4) / (1 << 20), (double)cpu->made_ns / (double)nc_cpu_host_hz());
+     }
+     return b;
+ }
+@@ -917,6 +926,15 @@ static bool build_stubs(NcCpu *cpu)
+     a.ldr(LR, RS, JS_LR, true);
+     a.ret();
+ 
++    /* rcp_lanes (BL): the C function's address in one place, for blocks that
++     * are used by a later run (keep.cpp) */
++    align64(a);
++    s.rcp_lanes = a.p;
++    a.addr(16, (const void *)nc_a64_rcp_lanes);
++    a.br(16);
++    s.base = cpu->stub_base;
++    s.end = a.p;
++
+     __builtin___clear_cache((char *)cpu->stub_base, (char *)a.p);
+     if (a.failed) {
+         nc_log("xbased-native", "cpu: the stubs don't assemble");
+@@ -1368,6 +1386,7 @@ extern "C" NcCpu *nc_cpu_create(const NcCpuConfig *cfg, uint32_t fs_base)
+     sent[0] = (uint64_t)(uintptr_t)cpu->st.ret_miss;
+     sent[1] = UINT64_MAX;
+     l1_clear(cpu);
++    cpu->keep = keep_open(cpu);
+     pthread_mutex_lock(&g_prof_mu);
+     g_cpu = cpu;
+     pthread_mutex_unlock(&g_prof_mu);
+@@ -1388,6 +1407,11 @@ extern "C" void nc_cpu_destroy(NcCpu *cpu)
+     }
+     pthread_mutex_unlock(&g_prof_mu);
+     prof_end();     /* (nc_cpu_run's return ended it already; a CPU that never ran has none) */
++    if (cpu->translated) {
++        nc_log("xbased-native", "cpu: %llu blocks translated or found, %.2f s of work", (unsigned long long)cpu->translated,
++               (double)cpu->made_ns / (double)nc_cpu_host_hz());
++    }
++    keep_close(cpu->keep);
+     free_all_blocks(cpu);
+     nc_interp_destroy(cpu->interp);
+ #ifdef _WIN32
+diff --git a/native/cpu/a64/jit.h b/native/cpu/a64/jit.h
+index 81a315abbe..ce8c8dacf1 100644
+--- a/native/cpu/a64/jit.h
++++ b/native/cpu/a64/jit.h
+@@ -218,6 +218,8 @@ struct Stubs {
+     uint32_t *enter, *restore, *exit, *sysop, *lookup, *dispatch, *interp, *hlt, *ret_miss, *interrupt;
+     uint32_t *interp_here;  /* BL: one instruction by the interpreter, back into the block (w0 0) */
+     uint32_t *resume;       /* the frame's EIP through the dispatcher */
++    uint32_t *rcp_lanes;    /* BLR: nc_a64_rcp_lanes, wherever the program is */
++    uint32_t *base, *end;   /* all of them */
+ };
+ 
+ /* Translates the block at eip (translate.cpp); nullptr when the code buffer is full. */
+diff --git a/native/cpu/a64/keep.cpp b/native/cpu/a64/keep.cpp
+new file mode 100644
+index 0000000000..73dba67335
+--- /dev/null
++++ b/native/cpu/a64/keep.cpp
+@@ -0,0 +1,641 @@
++/*
++ * xbased native core — translations kept in a file for the next run.
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ * A title's first minutes, and each new place in it, translate thousands of
++ * blocks, the same ones each time it's played: on a slow processor (a
++ * Cortex-A35 at 1.5 GHz) a tenth of a millisecond and more apiece. They are
++ * kept as they were made, before anything is chained in them. One is used
++ * again when what it was made from is the same: the guest code (its own, and
++ * the code after it looked at for the flags it has to leave) by a 64-bit
++ * hash, the hooks at each of its instructions, the x87's precision, rounding
++ * and TOP. Its branches to the stubs are the only places in it that depend
++ * on where it is, and are made anew.
++ *
++ * The file is one build's: another's (its build ID, size and time) or one
++ * made with other settings is begun again. It's only added to, by a thread
++ * of its own; each block has a checksum, and whatever follows the first bad
++ * one (a run cut short) goes. It is read through a mapping, so its memory is
++ * the page cache's.
++ */
++#include "native/cpu/a64/keep.h"
++
++#include <algorithm>
++#include <cerrno>
++#include <cstdio>
++#include <cstring>
++#include <ctime>
++#include <string>
++#include <unordered_set>
++
++#if defined(__linux__) && !defined(__ANDROID__)
++#define KEEP 1
++#include <elf.h>
++#include <fcntl.h>
++#include <link.h>
++#include <pthread.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
++namespace a64jit {
++
++thread_local Seen g_seen;
++unsigned g_keep_each = 16;
++
++#ifndef KEEP
++
++struct Keep {};
++Keep *keep_open(NcCpu *) { return nullptr; }
++void keep_close(Keep *) {}
++Block *keep_find(Keep *, NcCpu *, uint32_t, bool) { return nullptr; }
++void keep_add(Keep *, NcCpu *, const Block *) {}
++
++#else
++
++#define KEEP_MAGIC 0x314B4258u      /* 'XBK1' */
++#define KEEP_MOST  (48u << 20)      /* the file's size */
++#define KEEP_WAIT  3                /* s: new ones written together */
++
++struct FileHead {
++    uint32_t magic, size;
++    uint64_t made_by;       /* the build and its settings */
++};
++
++/* A block in the file: this, its code, then the rest as numbers (Out) */
++struct Rec {
++    uint32_t size;          /* all of it, a multiple of 8 */
++    uint32_t sum;           /* of what follows */
++    uint32_t eip;
++    uint32_t len;           /* the guest bytes it depends on, from eip */
++    uint64_t code_hash, after_hash;
++    uint16_t key, key_mask;
++    uint16_t words;         /* host instructions */
++    uint8_t bypass, hooked;
++};
++static_assert(sizeof(Rec) == 40, "no holes in it");
++
++static uint64_t mix(uint64_t h, const void *data, size_t n)
++{
++    const uint8_t *p = (const uint8_t *)data;
++    for (; n >= 8; p += 8, n -= 8) {
++        uint64_t v;
++        memcpy(&v, p, 8);
++        h = (h ^ v) * 0x9E3779B97F4A7C15ull;
++        h ^= h >> 29;
++    }
++    uint64_t v = (uint64_t)n << 56;
++    memcpy(&v, p, n);
++    h = (h ^ v) * 0x9E3779B97F4A7C15ull;
++    return h ^ h >> 32;
++}
++
++static uint32_t rec_sum(const Rec *r)
++{
++    return (uint32_t)mix(KEEP_MAGIC, &r->eip, r->size - offsetof(Rec, eip));
++}
++
++struct Out {
++    std::vector<uint8_t> v;
++    void u(uint32_t n)
++    {
++        for (; n >= 0x80; n >>= 7) {
++            v.push_back((uint8_t)(n | 0x80));
++        }
++        v.push_back((uint8_t)n);
++    }
++    void s(int32_t n) { u((uint32_t)n << 1 ^ (uint32_t)(n >> 31)); }
++};
++
++struct In {
++    const uint8_t *p, *end;
++    bool bad = false;
++    uint32_t u()
++    {
++        uint32_t n = 0;
++        for (unsigned sh = 0; sh < 35; sh += 7) {
++            if (p >= end) {
++                break;
++            }
++            const uint8_t c = *p++;
++            n |= (uint32_t)(c & 0x7F) << sh;
++            if (!(c & 0x80)) {
++                return n;
++            }
++        }
++        bad = true;
++        return 0;
++    }
++    int32_t s()
++    {
++        const uint32_t n = u();
++        return (int32_t)(n >> 1 ^ (0u - (n & 1)));
++    }
++    /* a count of things of a byte or more each */
++    uint32_t count()
++    {
++        const uint32_t n = u();
++        if (n > (size_t)(end - p)) {
++            bad = true;
++            return 0;
++        }
++        return n;
++    }
++};
++
++struct Keep {
++    const uint8_t *map = nullptr;
++    size_t len = 0;
++    std::vector<std::pair<uint32_t, uint32_t>> at;  /* eip, its place in the file: sorted */
++    std::unordered_set<uint64_t> have;              /* those in the file or on their way (id_of) */
++    std::unordered_map<uint32_t, unsigned> each;    /* how many of an eip's */
++    size_t size = 0;
++    uint64_t found = 0, added = 0, other = 0;
++    int fd = -1;
++    std::string path;
++    /* the writer's */
++    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
++    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
++    pthread_t thread {};
++    bool running = false, stop = false;
++    std::vector<uint8_t> out;
++};
++
++static uint64_t id_of(const Rec *r)
++{
++    const uint64_t v[4] = {(uint64_t)r->eip << 32 | r->len, r->code_hash, r->after_hash,
++                           (uint64_t)r->key << 32 | (uint64_t)r->key_mask << 16 | (uint64_t)r->bypass << 8 | r->hooked};
++    return mix(1, v, sizeof(v));
++}
++
++/* This program's build ID, by its own notes */
++static int build_id(struct dl_phdr_info *info, size_t, void *out)
++{
++    const uintptr_t me = (uintptr_t)&build_id;
++    bool mine = false;
++    for (unsigned i = 0; i < info->dlpi_phnum; i++) {
++        const auto &ph = info->dlpi_phdr[i];
++        mine |= ph.p_type == PT_LOAD && me - (info->dlpi_addr + ph.p_vaddr) < ph.p_memsz;
++    }
++    if (!mine) {
++        return 0;
++    }
++    for (unsigned i = 0; i < info->dlpi_phnum; i++) {
++        const auto &ph = info->dlpi_phdr[i];
++        if (ph.p_type != PT_NOTE) {
++            continue;
++        }
++        const uint8_t *p = (const uint8_t *)(info->dlpi_addr + ph.p_vaddr), *end = p + ph.p_memsz;
++        while (p + sizeof(ElfW(Nhdr)) <= end) {
++            const auto *n = (const ElfW(Nhdr) *)p;
++            const uint8_t *name = p + sizeof(*n), *desc = name + ((n->n_namesz + 3) & ~3u);
++            if (n->n_type == NT_GNU_BUILD_ID && n->n_namesz == 4 && !memcmp(name, "GNU", 4) && n->n_descsz >= 8) {
++                *(uint64_t *)out = mix(2, desc, n->n_descsz) | 1;
++                return 1;
++            }
++            p = desc + ((n->n_descsz + 3) & ~3u);
++        }
++    }
++    return 1;
++}
++
++static uint64_t made_by(NcCpu *cpu)
++{
++    uint64_t id = 0;
++    dl_iterate_phdr(build_id, &id);
++    struct stat st;
++    if (!id || stat("/proc/self/exe", &st)) {
++        return 0;
++    }
++    const Runtime rt = runtime_of(cpu);
++    const NcCpuConfig *c = rt.cfg;
++    const uint64_t v[] = {
++        id, (uint64_t)st.st_size, (uint64_t)st.st_mtime, sizeof(Rec), (uint64_t)(c->membase != nullptr),
++        (uint64_t)c->idt_base << 32 | c->idt_limit, (uint64_t)c->gdt_base << 32 | c->gdt_limit,
++        (uint64_t)rt.fs_base << 32 | rt.max_insns,
++        (uint64_t)(c->spin_waits | c->fast_fp << 1 | rt.afp << 2 | rt.flagm << 3 | rt.flagm2 << 4 | rt.frint << 5),
++    };
++    return mix(3, v, sizeof(v));
++}
++
++static bool write_all(int fd, const uint8_t *p, size_t n)
++{
++    while (n) {
++        const ssize_t w = write(fd, p, n);
++        if (w < 0 && errno == EINTR) {
++            continue;
++        }
++        if (w <= 0) {
++            return false;
++        }
++        p += w;
++        n -= (size_t)w;
++    }
++    return true;
++}
++
++static void *writer(void *arg)
++{
++    Keep *k = (Keep *)arg;
++    pthread_setname_np(pthread_self(), "keep-code");
++    bool ok = true;
++    pthread_mutex_lock(&k->mu);
++    for (;;) {
++        while (!k->stop && k->out.empty()) {
++            pthread_cond_wait(&k->cv, &k->mu);
++        }
++        if (!k->stop) {
++            struct timespec t;
++            clock_gettime(CLOCK_REALTIME, &t);
++            t.tv_sec += KEEP_WAIT;
++            while (!k->stop && pthread_cond_timedwait(&k->cv, &k->mu, &t) != ETIMEDOUT) {
++            }
++        }
++        std::vector<uint8_t> v;
++        v.swap(k->out);
++        const bool stop = k->stop;
++        pthread_mutex_unlock(&k->mu);
++        if (ok && !v.empty() && !write_all(k->fd, v.data(), v.size())) {
++            nc_log("xbased-native", "cpu: translations: %s can't be written: %s", k->path.c_str(), strerror(errno));
++            ok = false;     /* (what is cut off there goes at the next start) */
++        }
++        if (stop) {
++            return nullptr;
++        }
++        pthread_mutex_lock(&k->mu);
++    }
++}
++
++Keep *keep_open(NcCpu *cpu)
++{
++    const Runtime rt = runtime_of(cpu);
++    const uint64_t by = rt.cfg->keep_file && !rt.cfg->grp_own && !rt.diag ? made_by(cpu) : 0;
++    if (!by) {
++        return nullptr;
++    }
++    Keep *k = new Keep();
++    k->path = rt.cfg->keep_file;
++    k->fd = open(k->path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
++    if (k->fd < 0) {
++        nc_log("xbased-native", "cpu: translations: %s can't be opened: %s", k->path.c_str(), strerror(errno));
++        delete k;
++        return nullptr;
++    }
++    FileHead h {};
++    struct stat st {};
++    fstat(k->fd, &st);
++    size_t good = 0;
++    if (pread(k->fd, &h, sizeof(h), 0) == (ssize_t)sizeof(h) && h.magic == KEEP_MAGIC && h.size == sizeof(h) &&
++        h.made_by == by && st.st_size < (off_t)KEEP_MOST) {
++        posix_fadvise(k->fd, 0, 0, POSIX_FADV_SEQUENTIAL);
++        void *m = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_SHARED, k->fd, 0);
++        if (m != MAP_FAILED) {
++            k->map = (const uint8_t *)m;
++            k->len = (size_t)st.st_size;
++            madvise(m, k->len, MADV_WILLNEED);
++            for (good = sizeof(h); good + sizeof(Rec) <= k->len;) {
++                const Rec *r = (const Rec *)(k->map + good);
++                if (r->size < sizeof(Rec) || (r->size & 7) || r->size > k->len - good ||
++                    sizeof(Rec) + 4u * r->words > r->size || rec_sum(r) != r->sum) {
++                    break;
++                }
++                k->at.push_back({r->eip, (uint32_t)good});
++                k->have.insert(id_of(r));
++                k->each[r->eip]++;
++                good += r->size;
++            }
++            std::sort(k->at.begin(), k->at.end());
++        }
++    }
++    if (!good) {
++        h = {KEEP_MAGIC, sizeof(h), by};
++        good = sizeof(h);
++        if (ftruncate(k->fd, 0) || pwrite(k->fd, &h, sizeof(h), 0) != (ssize_t)sizeof(h)) {
++            nc_log("xbased-native", "cpu: translations: %s can't be written: %s", k->path.c_str(), strerror(errno));
++            keep_close(k);
++            return nullptr;
++        }
++    } else if (good < k->len && ftruncate(k->fd, (off_t)good)) {
++        keep_close(k);
++        return nullptr;
++    }
++    lseek(k->fd, (off_t)good, SEEK_SET);
++    k->size = good;
++    k->running = pthread_create(&k->thread, nullptr, writer, k) == 0;
++    nc_log("xbased-native", "cpu: %zu translations kept from before, %.1f MiB (%s)", k->at.size(),
++           (double)good / (1 << 20), k->path.c_str());
++    return k;
++}
++
++void keep_close(Keep *k)
++{
++    if (!k) {
++        return;
++    }
++    if (k->running) {
++        pthread_mutex_lock(&k->mu);
++        k->stop = true;
++        pthread_cond_signal(&k->cv);
++        pthread_mutex_unlock(&k->mu);
++        pthread_join(k->thread, nullptr);
++        nc_log("xbased-native", "cpu: translations: %llu used again, %llu added, %llu for other code",
++               (unsigned long long)k->found, (unsigned long long)k->added, (unsigned long long)k->other);
++    }
++    if (k->map) {
++        munmap((void *)k->map, k->len);
++    }
++    close(k->fd);
++    delete k;
++}
++
++static bool hook_at(const NcCpuConfig *c, uint32_t at)
++{
++    return c->hook_query && c->hook_query(c->opaque, at);
++}
++
++static Block *use(NcCpu *cpu, const Runtime &rt, const Rec *r)
++{
++    const NcCpuConfig *c = rt.cfg;
++    const uint16_t key = (uint16_t)((rt.js->f.fcw & 0xF00) | (rt.js->f.top & 7));
++    if ((key ^ r->key) & r->key_mask) {
++        return nullptr;
++    }
++    const uint64_t dep_end = (uint64_t)r->eip + r->len;
++    for (uint64_t p = r->eip >> 12; p <= ((dep_end - 1) >> 12) && p <= 0xFFFFFu; p++) {
++        if (page_checked(cpu, (uint32_t)p)) {
++            return nullptr;
++        }
++    }
++    if (!guest_readable(r->eip, r->len) || mix(0, c->membase + r->eip, r->len) != r->code_hash) {
++        return nullptr;
++    }
++    const uint8_t *body = (const uint8_t *)(r + 1);
++    In in {body + 4u * r->words, (const uint8_t *)r + r->size};
++    /* the hooks */
++    uint32_t at = r->eip;
++    for (uint32_t i = 0, n = in.count(); i < n; i++) {
++        at += in.u();
++        if (hook_at(c, at) != (r->hooked && i == n - 1)) {
++            return nullptr;
++        }
++    }
++    /* the code after it */
++    Block *b = new Block();
++    uint64_t h = 0;
++    at = r->eip;
++    for (uint32_t i = 0, n = in.count(); i < n && !in.bad; i++) {
++        at += (uint32_t)in.s();
++        const uint32_t len = in.u();
++        bool ok = len && len <= 15 && !hook_at(c, at);
++        for (uint32_t p : {at >> 12, (at + len - 1) >> 12}) {
++            ok = ok && !page_checked(cpu, p);
++            if (std::find(b->extra_pages.begin(), b->extra_pages.end(), p) == b->extra_pages.end()) {
++                b->extra_pages.push_back(p);
++            }
++        }
++        if (!ok || !guest_readable(at, len)) {
++            delete b;
++            return nullptr;
++        }
++        h = mix(h, c->membase + at, len);
++    }
++    if (h != r->after_hash) {
++        delete b;
++        return nullptr;
++    }
++    b->eip = r->eip;
++    b->end = r->eip + in.u();
++    b->bypass = r->bypass;
++    b->key = r->key;
++    b->key_mask = r->key_mask;
++    uint32_t *const code = rt.code_p;
++    b->code = b->entry = code;
++    b->code_end = code + r->words;
++    memcpy(code, body, 4u * r->words);
++    auto place = [&]() -> uint32_t * {
++        const uint32_t w = in.u();
++        in.bad |= w > r->words;
++        return w && !in.bad ? code + w - 1 : nullptr;
++    };
++    b->polled = place();
++    b->body = place();
++    b->pc_fail = place();
++    uint32_t off = 0;
++    at = r->eip;
++    b->map.reserve(in.end - in.p > 0 ? std::min<size_t>(in.end - in.p, 256) : 0);
++    for (uint32_t i = 0, n = in.count(); i < n; i++) {
++        off += 4 * in.u();
++        at += (uint32_t)in.s();
++        b->map.push_back({off, at});
++    }
++    off = 0;
++    at = r->eip;
++    const uint32_t nf = in.count();
++    b->faults.reserve(nf);
++    for (uint32_t i = 0; i < nf; i++) {
++        off += 4 * in.u();
++        at += (uint32_t)in.s();
++        const uint32_t x = in.u();
++        b->faults.push_back({off, at, (uint8_t)(x & 1), 0, (uint16_t)(x >> 1)});
++    }
++    for (uint32_t i = 0, n = in.count(); i < n && !in.bad; i++) {
++        X87State x;
++        if ((size_t)(in.end - in.p) < sizeof(x)) {
++            in.bad = true;
++            break;
++        }
++        memcpy(&x, in.p, sizeof(x));
++        in.p += sizeof(x);
++        b->x87.push_back(x);
++    }
++    for (uint32_t i = 0, n = in.count(); i < n; i++) {
++        Exit e {};
++        e.site = place();
++        e.stub = place();
++        e.tramp = place();
++        e.target = r->eip + (uint32_t)in.s();
++        e.key = in.s();
++        e.forward = e.target > r->eip;
++        in.bad |= !e.site || !e.stub;
++        b->exits.push_back(e);
++    }
++    off = 0;
++    uint32_t *const stubs = rt.stubs->base;
++    for (uint32_t i = 0, n = in.count(); i < n; i++) {
++        off += in.u();
++        const uint32_t to = in.u();
++        if (off >= r->words || in.bad) {
++            in.bad = true;
++            break;
++        }
++        a64::Asm::patch(code + off, stubs + to);
++    }
++    if (in.bad) {
++        delete b;           /* (its checksum was right: never) */
++        return nullptr;
++    }
++    translate_dep_set(dep_end);
++    return b;
++}
++
++Block *keep_find(Keep *k, NcCpu *cpu, uint32_t eip, bool bypass)
++{
++    auto it = std::lower_bound(k->at.begin(), k->at.end(), std::make_pair(eip, 0u));
++    if (it == k->at.end() || it->first != eip) {
++        return nullptr;
++    }
++    const Runtime rt = runtime_of(cpu);
++    if ((size_t)(rt.code_end - rt.code_p) < 64 * 1024 / 4 + 0x10000) {
++        return nullptr;     /* (translate_block's way with a full buffer) */
++    }
++    for (; it != k->at.end() && it->first == eip; ++it) {
++        const Rec *r = (const Rec *)(k->map + it->second);
++        if (r->bypass != bypass) {
++            continue;
++        }
++        if (Block *b = use(cpu, rt, r)) {
++            runtime_commit(cpu, (uint32_t *)(((uintptr_t)b->code_end + 15) & ~(uintptr_t)15));
++            k->found++;
++            return b;
++        }
++    }
++    k->other++;
++    return nullptr;
++}
++
++void keep_add(Keep *k, NcCpu *cpu, const Block *b)
++{
++    const Seen &s = g_seen;
++    const size_t words = (size_t)(b->code_end - b->code);
++    if (!k->running || !s.usable || b->probe || b->checked || b->entry != b->code || words > 0xFFFF ||
++        k->each[b->eip] >= g_keep_each) {
++        return;
++    }
++    const Runtime rt = runtime_of(cpu);
++    const NcCpuConfig *c = rt.cfg;
++    Rec r {};
++    r.eip = b->eip;
++    r.len = (uint32_t)(translate_dep_end() - b->eip);
++    r.key = b->key;
++    r.key_mask = b->key_mask;
++    r.words = (uint16_t)words;
++    r.bypass = b->bypass;
++    r.hooked = s.hooked;
++    if (!guest_readable(r.eip, r.len)) {
++        return;
++    }
++    r.code_hash = mix(0, c->membase + r.eip, r.len);
++    for (const Seen::Insn &i : s.after) {
++        r.after_hash = mix(r.after_hash, c->membase + i.at, i.len);
++    }
++    if (k->have.count(id_of(&r))) {
++        return;
++    }
++    Out o;
++    uint32_t at = b->eip;
++    o.u((uint32_t)s.main.size());
++    for (uint32_t m : s.main) {
++        o.u(m - at);
++        at = m;
++    }
++    at = b->eip;
++    o.u((uint32_t)s.after.size());
++    for (const Seen::Insn &i : s.after) {
++        o.s((int32_t)(i.at - at));
++        o.u(i.len);
++        at = i.at;
++    }
++    auto place = [&](const uint32_t *p) { o.u(p ? (uint32_t)(p - b->code) + 1 : 0); };
++    o.u(b->end - b->eip);
++    place(b->polled);
++    place(b->body);
++    place(b->pc_fail);
++    uint32_t off = 0;
++    at = b->eip;
++    o.u((uint32_t)b->map.size());
++    for (const InsnMap &m : b->map) {
++        o.u((m.host_off - off) / 4);
++        o.s((int32_t)(m.eip - at));
++        off = m.host_off;
++        at = m.eip;
++    }
++    off = 0;
++    at = b->eip;
++    o.u((uint32_t)b->faults.size());
++    for (const FaultPoint &f : b->faults) {
++        if (f.host_off < off) {
++            return;         /* (in code order: nc_cpu_fault_frame looks them up so) */
++        }
++        o.u((f.host_off - off) / 4);
++        o.s((int32_t)(f.eip - at));
++        o.u((uint32_t)f.x87 << 1 | (f.inv ? 1 : 0));
++        off = f.host_off;
++        at = f.eip;
++    }
++    o.u((uint32_t)b->x87.size());
++    for (const X87State &x : b->x87) {
++        const uint8_t *p = (const uint8_t *)&x;
++        o.v.insert(o.v.end(), p, p + sizeof(x));
++    }
++    o.u((uint32_t)b->exits.size());
++    for (const Exit &e : b->exits) {
++        place(e.site);
++        place(e.stub);
++        place(e.tramp);
++        o.s((int32_t)(e.target - b->eip));
++        o.s(e.key);
++    }
++    /* its branches out of it: to the stubs */
++    std::vector<std::pair<uint32_t, uint32_t>> out;
++    for (uint32_t i = 0; i < words; i++) {
++        const uint32_t w = b->code[i];
++        if ((w & 0x9F000000u) == 0x90000000u) {
++            return;         /* (ADRP: an address of the program's own) */
++        }
++        if ((w & 0x7C000000u) != 0x14000000u) {
++            continue;
++        }
++        const uint32_t *to = b->code + i + ((int32_t)(w << 6) >> 6);
++        if (to >= b->code && to <= b->code_end) {
++            continue;
++        }
++        if (to < rt.stubs->base || to >= rt.stubs->end) {
++            return;
++        }
++        out.push_back({i, (uint32_t)(to - rt.stubs->base)});
++    }
++    o.u((uint32_t)out.size());
++    off = 0;
++    for (const auto &e : out) {
++        o.u(e.first - off);
++        o.u(e.second);
++        off = e.first;
++    }
++    r.size = (uint32_t)((sizeof(Rec) + 4 * words + o.v.size() + 7) & ~(size_t)7);
++    if (k->size + r.size > KEEP_MOST) {
++        return;
++    }
++    std::vector<uint64_t> buf(r.size / 8);
++    uint8_t *p = (uint8_t *)buf.data();
++    memcpy(p, &r, sizeof(r));
++    memcpy(p + sizeof(r), b->code, 4 * words);
++    memcpy(p + sizeof(r) + 4 * words, o.v.data(), o.v.size());
++    ((Rec *)p)->sum = rec_sum((const Rec *)p);
++    k->have.insert(id_of(&r));
++    k->each[r.eip]++;
++    k->size += r.size;
++    k->added++;
++    pthread_mutex_lock(&k->mu);
++    const bool first = k->out.empty();
++    k->out.insert(k->out.end(), p, p + r.size);
++    if (first) {
++        pthread_cond_signal(&k->cv);
++    }
++    pthread_mutex_unlock(&k->mu);
++}
++
++#endif
++
++} // namespace a64jit
+diff --git a/native/cpu/a64/keep.h b/native/cpu/a64/keep.h
+new file mode 100644
+index 0000000000..95028ffb3c
+--- /dev/null
++++ b/native/cpu/a64/keep.h
+@@ -0,0 +1,47 @@
++/*
++ * xbased native core — translations kept in a file for the next run
++ * (NcCpuConfig.keep_file, cpu/a64/keep.cpp).
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++#ifndef NATIVE_CPU_A64_KEEP_H
++#define NATIVE_CPU_A64_KEEP_H
++
++#include "native/cpu/a64/jit.h"
++
++namespace a64jit {
++
++/* What the translation being made has looked at (translate.cpp notes it) */
++struct Seen {
++    struct Insn {
++        uint32_t at;
++        uint8_t len;
++    };
++    bool usable = false;            /* nothing in it that can't be told again */
++    bool hooked = false;            /* the last of main is a hooked address */
++    std::vector<uint32_t> main;     /* the block's addresses asked for a hook */
++    std::vector<Insn> after;        /* the code after it, for the flags it leaves (none hooked) */
++};
++extern thread_local Seen g_seen;
++
++struct Keep;
++/* at most so many of one address's blocks are kept (code loaded over other code) */
++extern unsigned g_keep_each;
++
++/* The file's translations; nullptr: none are kept (no file named, no way to
++ * tell this build from another) */
++Keep *keep_open(NcCpu *cpu);
++void keep_close(Keep *k);
++/* The block at eip as an earlier run made it, in the code buffer: when the
++ * guest's code, the hooks and the x87's state are what it was made for */
++Block *keep_find(Keep *k, NcCpu *cpu, uint32_t eip, bool bypass);
++/* The block just made (g_seen's), nothing chained in it yet */
++void keep_add(Keep *k, NcCpu *cpu, const Block *b);
++
++/* where the block just made or found ends, what it depends on included */
++void translate_dep_set(uint64_t dep_end);
++uint64_t translate_dep_end();
++
++} // namespace a64jit
++
++#endif
+diff --git a/native/cpu/a64/translate.cpp b/native/cpu/a64/translate.cpp
+index ca2c0970e9..c0d8898384 100644
+--- a/native/cpu/a64/translate.cpp
++++ b/native/cpu/a64/translate.cpp
+@@ -20,6 +20,7 @@
+  */
+ #include "native/cpu/a64/translate.h"
+ #include "native/core/vm.h"
++#include "native/cpu/a64/keep.h"
+ #include "native/cpu/code_read.h"
+ #include "native/cpu/spin.h"
+ 
+@@ -580,6 +581,10 @@ bool Translator::decode()
+     Decoded &d = g_dec;
+     d = Decoded();
+     d.dep_end = (uint64_t)start + 1;
++    g_seen.usable = true;
++    g_seen.hooked = false;
++    g_seen.main.clear();
++    g_seen.after.clear();
+     /* a spin-wait's start (cpu/spin.h): the kernel decides each pass whether
+      * the host waits for an interrupt meanwhile, then runs it (the bypass
+      * translation). Its whole loop is what the block depends on. */
+@@ -588,6 +593,7 @@ bool Translator::decode()
+         nc_spin_analyze(rt.dec, code_base(rt.cfg, start, NC_SPIN_LOOK), start, guest_readable, &spin_end)) {
+         d.dep_end = spin_end;
+         d.tail = TAIL_SPIN;
++        g_seen.usable = false;  /* (nc_spin_analyze keeps the loop for the kernel) */
+         d.tail_eip = start;
+         b->end = start;
+         return true;
+@@ -595,7 +601,11 @@ bool Translator::decode()
+     int domain = 0; /* 1 x87, 2 MMX */
+     for (;;) {
+         const bool hooked = rt.cfg->hook_query && !(b->bypass && n == 0) && rt.cfg->hook_query(rt.cfg->opaque, at);
++        if (!(b->bypass && n == 0)) {
++            g_seen.main.push_back(at);
++        }
+         if (hooked) {
++            g_seen.hooked = true;
+             d.dep_end = std::max(d.dep_end, (uint64_t)at + 1);
+             d.tail = TAIL_HOOK;
+             d.tail_eip = at;
+@@ -734,6 +744,7 @@ uint32_t Translator::flags_read_from(uint32_t at, int depth, unsigned &budget)
+                 b->extra_pages.push_back(p);
+             }
+         }
++        g_seen.after.push_back({at, ins.in.length});
+         uint32_t rd, wr;
+         flag_use(ins, rd, wr);
+         needed |= rd & ~written;
+@@ -828,6 +839,7 @@ bool Translator::ax_unread_from(uint32_t at, int depth, unsigned &budget)
+                 b->extra_pages.push_back(p);
+             }
+         }
++        g_seen.after.push_back({at, ins.in.length});
+         if (ins.in.mnemonic == ZYDIS_MNEMONIC_PUSHAD || ins.in.mnemonic == ZYDIS_MNEMONIC_PUSHA) {
+             return false;
+         }
+@@ -2992,6 +3004,9 @@ bool Translator::run()
+             own_check |= page_checked(cpu, (uint32_t)p);
+         }
+     }
++    if (own_check) {
++        g_seen.usable = false;
++    }
+     live_out = 0;
+     live_taken = live_fall = FL_ALL;
+     liveness();
+@@ -3344,6 +3359,11 @@ uint64_t translate_dep_end()
+     return g_dec.dep_end;
+ }
+ 
++void translate_dep_set(uint64_t dep_end)
++{
++    g_dec.dep_end = dep_end;
++}
++
+ /* the run's end (nc_cpu_destroy): its log counts as a fresh process has them */
+ void translate_reset()
+ {
+diff --git a/native/cpu/a64/translate_fp.cpp b/native/cpu/a64/translate_fp.cpp
+index 56f0c481a8..2949bcd254 100644
+--- a/native/cpu/a64/translate_fp.cpp
++++ b/native/cpu/a64/translate_fp.cpp
+@@ -1220,8 +1220,7 @@ static Translator::Result sse_op(Translator &t)
+         a.addsub_imm(true, true, false, 0, RS, (uint32_t)-spill);
+         a.movz(1, ss ? 1 : 4);
+         a.movz(2, rs ? 1 : 0);
+-        a.addr(16, (const void *)nc_a64_rcp_lanes);
+-        a.blr(16);
++        a.bl(t.rt.stubs->rcp_lanes);
+         a.ldr(16, RS, JS_GUEST_FPCR, true);
+         a.msr_fpcr(16);
+         a.msr_fpsr(ZR);
+diff --git a/native/cpu/cpu.h b/native/cpu/cpu.h
+index 1410b11fbf..87fdcb8044 100644
+--- a/native/cpu/cpu.h
++++ b/native/cpu/cpu.h
+@@ -142,6 +142,9 @@ typedef struct NcCpuConfig {
+     /* NaNs as the host makes them (cpu/a64, a host without FEAT_AFP): the
+      * sign of an invalid operation's, a signalling one moved as it is */
+     bool fast_fp;
++    /* The file this title's translations are kept in for its next run
++     * (optional; cpu/a64 on Linux: keep.cpp), read by nc_cpu_create */
++    const char *keep_file;
+ #if defined(__aarch64__)
+     /* host pages over 4 KiB: per guest page, where it can be reached under
+      * its own protection alone (core/vm.h nc_vm_grp_own), 0 where it can't;
+diff --git a/tests/native/cpu/a64diff.cpp b/tests/native/cpu/a64diff.cpp
+index fb836f6dcc..077022793c 100644
+--- a/tests/native/cpu/a64diff.cpp
++++ b/tests/native/cpu/a64diff.cpp
+@@ -42,6 +42,7 @@
+  */
+ #include "native/cpu/cpu_common.h"
+ #include "native/cpu/interp/interp.h"
++#include "native/cpu/a64/keep.h"
+ #include "native/core/fault_a64.h"
+ #include "native/core/vm.h"
+ 
+@@ -1463,6 +1464,10 @@ int main(int argc, char **argv)
+     if (check) {
+         cfg.code_page = [](void *, uint32_t) { return true; };
+     }
++    if (const char *keep = getenv("A64DIFF_KEEP")) {
++        cfg.keep_file = keep;   /* (a second run takes the first's translations from it) */
++        a64jit::g_keep_each = 1u << 20;
++    }
+     NcCpu *cpu = nc_cpu_create(&cfg, DATA);
+     NcInterp *ip = nc_interp_create(&cfg);
+     g_test_cpu = cpu;
+@@ -1624,6 +1629,9 @@ int main(int argc, char **argv)
+             }
+         }
+     }
++    if (cfg.keep_file) {
++        nc_cpu_destroy(cpu);
++    }
+     printf("a64diff: %u cases, %u failed\n", done, failed);
+     if (g_restart) {
+         printf("a64diff: %lu accesses left once and run again\n", g_restarts);

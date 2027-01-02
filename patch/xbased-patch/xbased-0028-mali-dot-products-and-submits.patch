@@ -1,0 +1,201 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Use plain dot products and one submit a frame on the Mali-G31
+
+The dot products rounded once as the NV2A's were a third of the vertex work, and
+the vertices share the GPU's cores with the pixels. Each submit in the middle of
+a frame is a render pass more to store and load.
+debug.quirks=-plain_dot,-one_submit has both back.
+
+---
+ hw/xbox/hle/pb/pbdraw.c     |  5 +++--
+ hw/xbox/hle/shader/ff.h     |  3 +++
+ hw/xbox/hle/shader/ff_gen.c |  1 +
+ hw/xbox/hle/shader/vsh.c    |  2 +-
+ hw/xbox/hle/vk/draw.c       |  1 +
+ hw/xbox/hle/vk/quirks.c     | 27 ++++++++++++++++++++-------
+ hw/xbox/hle/vk/quirks.h     | 10 ++++++++--
+ 7 files changed, 37 insertions(+), 12 deletions(-)
+
+diff --git a/hw/xbox/hle/pb/pbdraw.c b/hw/xbox/hle/pb/pbdraw.c
+index e974e23941..9b99b62cf8 100644
+--- a/hw/xbox/hle/pb/pbdraw.c
++++ b/hw/xbox/hle/pb/pbdraw.c
+@@ -6253,13 +6253,14 @@ bool hle_pbd_novis(void)
+ #define KICK_LONGEST_NS 32000000
+ 
+ /* debug: XBASED_HLE_PB_KICK_MS, the periodic submit boundary's interval
+- * (default 4; 0: none, a frame's swap submits) */
++ * (default 4, or 100 under HLE_QUIRK_ONE_SUBMIT: for titles that rarely
++ * flip; 0: none, a frame's swap submits) */
+ static int64_t kick_interval_ns(void)
+ {
+     HLE_RUN_STATIC(int64_t, ns, -1)
+     if (ns < 0) {
+         const char *e = nc_devenv("XBASED_HLE_PB_KICK_MS");
+-        ns = e ? (int64_t)atoi(e) * 1000000 : 4000000;
++        ns = e ? (int64_t)atoi(e) * 1000000 : hle_quirk(HLE_QUIRK_ONE_SUBMIT) ? 100000000 : 4000000;
+     }
+     return ns;
+ }
+diff --git a/hw/xbox/hle/shader/ff.h b/hw/xbox/hle/shader/ff.h
+index 3bc8ee855c..91947617a0 100644
+--- a/hw/xbox/hle/shader/ff.h
++++ b/hw/xbox/hle/shader/ff.h
+@@ -399,6 +399,9 @@ extern bool g_hle_glsl_zinv;
+     "  precise float o = s3 + (r + ((e.x + e.y) + (e.z + e.w)));\n" \
+     "  return isnan(o) ? dot(mulz(a, b), vec4(1.0)) : o;\n" \
+     "}\n"
++/* ... and as the GPU makes it (HLE_QUIRK_PLAIN_DOT) */
++#define HLE_PLAINDOT_GLSL "float nvdot(vec4 a, vec4 b) { return dot(a, b); }\n"
++extern bool g_hle_glsl_plaindot;
+ /* first in main (derivatives before any discard), stored last. The depth is
+  * cut to the steps the console's buffer holds where the host's image has finer
+  * ones (pc.mvp[2].y, HLE_WCUT_*: a 24-bit one on a device without D24S8, and
+diff --git a/hw/xbox/hle/shader/ff_gen.c b/hw/xbox/hle/shader/ff_gen.c
+index a80df36412..ed4a1dcabf 100644
+--- a/hw/xbox/hle/shader/ff_gen.c
++++ b/hw/xbox/hle/shader/ff_gen.c
+@@ -34,6 +34,7 @@ bool g_hle_glsl_zw;                     /* ff.h */
+ bool g_hle_glsl_minw;
+ bool g_hle_glsl_zclamp;                 /* ff.h */
+ bool g_hle_glsl_zinv;                   /* ff.h */
++bool g_hle_glsl_plaindot;               /* ff.h */
+ bool g_hle_glsl_fixed;                  /* ff.h */
+ bool g_hle_glsl_lodb;                   /* ff.h */
+ bool g_hle_glsl_fognan;                 /* ff.h */
+diff --git a/hw/xbox/hle/shader/vsh.c b/hw/xbox/hle/shader/vsh.c
+index 07a4aa6947..272bf2b852 100644
+--- a/hw/xbox/hle/shader/vsh.c
++++ b/hw/xbox/hle/shader/vsh.c
+@@ -215,7 +215,7 @@ static void head(Buf *bp, const HleVshKey *k)
+     if (k->wbuf) {      /* W-buffering: perspective-correct w for the depth */
+         put(&b, "layout(location = 9) out float vW;\n");
+     }
+-    put(&b, "%s%s%s", hle_mulz_glsl(), HLE_NVDOT_GLSL, k_lib);
++    put(&b, "%s%s%s", hle_mulz_glsl(), g_hle_glsl_plaindot ? HLE_PLAINDOT_GLSL : HLE_NVDOT_GLSL, k_lib);
+     put(&b, "void main() {\n  vSnap = vec2(0.0);\n  vKey = vec3(0.0);\n");
+     for (unsigned i = 0; i < 16; i++) {
+         if (k->in_mask & (1u << i) && (k->cmp_mask >> i) & 1) {
+diff --git a/hw/xbox/hle/vk/draw.c b/hw/xbox/hle/vk/draw.c
+index ea4038e363..d8c7e8ca1a 100644
+--- a/hw/xbox/hle/vk/draw.c
++++ b/hw/xbox/hle/vk/draw.c
+@@ -826,6 +826,7 @@ int hle_draw_init(void)
+     g_hle_glsl_minw = hle_quirk(HLE_QUIRK_MIN_W);
+     g_hle_glsl_zclamp = !g_hvk.caps.depth_clamp;
+     g_hle_glsl_zinv = g_hvk.caps.zinv;
++    g_hle_glsl_plaindot = hle_quirk(HLE_QUIRK_PLAIN_DOT);
+     g_hle_glsl_fixed = !g_hvk.caps.bindless;
+     g_hle_glsl_lodb = !g_hvk.caps.lod_bias;
+     g_hle_glsl_fognan = hle_quirk(HLE_QUIRK_FOG_NAN);
+diff --git a/hw/xbox/hle/vk/quirks.c b/hw/xbox/hle/vk/quirks.c
+index bb3a834b87..dc1ec165c0 100644
+--- a/hw/xbox/hle/vk/quirks.c
++++ b/hw/xbox/hle/vk/quirks.c
+@@ -11,7 +11,7 @@
+ #include "native/core/debugopts.h"
+ #include "hw/xbox/hle/prop.h"
+ 
+-uint32_t g_hle_quirks;
++uint64_t g_hle_quirks;
+ 
+ typedef struct HleDriver {
+     VkPhysicalDeviceProperties props;
+@@ -20,7 +20,7 @@ typedef struct HleDriver {
+ } HleDriver;
+ 
+ typedef struct HleQuirk {
+-    uint32_t bit;
++    uint64_t bit;
+     const char *name;
+     bool (*on)(const HleDriver *d);     /* the drivers it is on for; NULL: none */
+ } HleQuirk;
+@@ -80,6 +80,11 @@ static bool mali_g57(const HleDriver *d)
+     return mali(d) && strstr(d->props.deviceName, "Mali-G57") != NULL;
+ }
+ 
++static bool mali_g31(const HleDriver *d)
++{
++    return mali(d) && strstr(d->props.deviceName, "Mali-G31") != NULL;
++}
++
+ /* AMD hardware (vendor 0x1002, and Samsung's Xclipse, 0x144D, its RDNA in
+  * the Exynos) but RADV with VK_EXT_legacy_vertex_attributes, which fetches an
+  * attribute at any address itself */
+@@ -311,6 +316,14 @@ static const HleQuirk k_quirks[] = {
+      * (W-buffering off) ran it at 60 fps, 4, 16 and 1|2|32 still hung, and
+      * caps -bindless,-bda,-ahb,-vk13 and -cbc changed nothing. */
+     { HLE_QUIRK_NO_WBUF, "no_wbuf", mali_g57 },
++    /* Mali-G31 MP2 (RK3326, 2026-12-27): the exact dot products were a third
++     * of JSRF's vertex work, 15 ms of the GPU a frame against 10 without
++     * them, and the vertices share its two cores with the pixels: 38.6 fps
++     * against 42.7. quirks=-plain_dot has them back. */
++    { HLE_QUIRK_PLAIN_DOT, "plain_dot", mali_g31 },
++    /* the same: each piece of a frame is a render pass more to store and
++     * load (32.3 fps against 33.4 in Burnout 3) */
++    { HLE_QUIRK_ONE_SUBMIT, "one_submit", mali_g31 },
+     /* Mali-G52 MP2, Arm's r34p0 (an Anbernic RG Vita, Unisoc T618, Vulkan
+      * 1.1, 2026-10-30): the host wait on the timeline semaphore returned
+      * VK_ERROR_DEVICE_LOST mid-game ("vkWaitSemaphores", hle_tl_wait), across
+@@ -400,9 +413,9 @@ static const HleQuirk k_quirks[] = {
+     { HLE_QUIRK_STAGE_LOOP, "stage_loop", qualcomm_proprietary },
+ };
+ 
+-static uint32_t g_defaults;
++static uint64_t g_defaults;
+ 
+-static void names(uint32_t mask, char *out, size_t len)
++static void names(uint64_t mask, char *out, size_t len)
+ {
+     size_t n = 0;
+     out[0] = 0;
+@@ -418,14 +431,14 @@ static void names(uint32_t mask, char *out, size_t len)
+ }
+ 
+ /* The defaults with an override's "+name" / "-name" applied. */
+-static uint32_t apply(uint32_t mask, const char *spec)
++static uint64_t apply(uint64_t mask, const char *spec)
+ {
+     char buf[256];
+     snprintf(buf, sizeof(buf), "%s", spec ? spec : "");
+     for (char *save = NULL, *t = strtok_r(buf, ", ", &save); t; t = strtok_r(NULL, ", ", &save)) {
+         bool off = *t == '-';
+         const char *name = *t == '-' || *t == '+' ? t + 1 : t;
+-        uint32_t bits = 0;
++        uint64_t bits = 0;
+         if (!strcmp(name, "all")) {
+             for (size_t i = 0; i < ARRAY_SIZE(k_quirks); i++) {
+                 bits |= k_quirks[i].bit;
+@@ -444,7 +457,7 @@ static uint32_t apply(uint32_t mask, const char *spec)
+     return mask;
+ }
+ 
+-static void set(uint32_t mask, const char *why)
++static void set(uint64_t mask, const char *why)
+ {
+     char on[256], def[256];
+     g_hle_quirks = mask;
+diff --git a/hw/xbox/hle/vk/quirks.h b/hw/xbox/hle/vk/quirks.h
+index 931cffa0a0..09aa92c018 100644
+--- a/hw/xbox/hle/vk/quirks.h
++++ b/hw/xbox/hle/vk/quirks.h
+@@ -207,11 +207,17 @@ enum {
+      * stages, has the loop written out (shader/uber.c). Read as the device is
+      * made. */
+     HLE_QUIRK_STAGE_LOOP = 1u << 30,
++    /* Vertex programs' dot products as the GPU makes them, not rounded once
++     * as the NV2A's (shader/ff.h HLE_NVDOT_GLSL). Read when the back end starts. */
++    HLE_QUIRK_PLAIN_DOT = 1ull << 32,
++    /* A frame goes to the GPU at its swap, not in pieces as it is drawn
++     * (pb/pbdraw.c kick_interval_ns). */
++    HLE_QUIRK_ONE_SUBMIT = 1u << 31,
+ };
+ 
+-extern uint32_t g_hle_quirks;
++extern uint64_t g_hle_quirks;
+ 
+-static inline bool hle_quirk(uint32_t q)
++static inline bool hle_quirk(uint64_t q)
+ {
+     return (g_hle_quirks & q) != 0;
+ }

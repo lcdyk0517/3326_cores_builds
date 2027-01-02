@@ -1,0 +1,135 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Show a picture once on a screen with a fixed rate
+
+It was sent again at every refresh without a new one, for monitors with a
+variable rate. Also leave out the look through the gamma ramp where the ramp
+changes nothing. The two took 4 ms of GPU time a frame on a Mali-G31.
+
+---
+ hw/xbox/hle/vk/swapchain.c | 27 +++++++++++++++++++++++----
+ native/app/present.c       | 11 ++++++++++-
+ 2 files changed, 33 insertions(+), 5 deletions(-)
+
+diff --git a/hw/xbox/hle/vk/swapchain.c b/hw/xbox/hle/vk/swapchain.c
+index 89fe46f1b1..fb99bee02e 100644
+--- a/hw/xbox/hle/vk/swapchain.c
++++ b/hw/xbox/hle/vk/swapchain.c
+@@ -74,7 +74,7 @@ enum { SET_WINDOW, SET_FXAA, SET_EASU, SET_OSD, SET_DOWN, PS_SETS };  /* a frame
+ #define PS_RAMP 1024            /* a frame's share of the ramp buffer (816 used) */
+ 
+ /* the window's pipelines, then those into images of ours (R8G8B8A8) */
+-enum { P_BILINEAR, P_AREA, P_RCAS, P_CRT, P_OSD, P_KDOWN, P_KUP, P_FXAA, P_EASU, P_DOWN, P_SLIN, P_COUNT };
++enum { P_BILINEAR, P_AREA, P_RCAS, P_CRT, P_OSD, P_KDOWN, P_KUP, P_PLAIN, P_FXAA, P_EASU, P_DOWN, P_SLIN, P_COUNT };
+ 
+ /* An image of ours a pass draws into and the window's pass samples. */
+ typedef struct PsImg {
+@@ -161,6 +161,7 @@ static struct {
+     /* the display's gamma ramp: the game's (base) through the calibration's
+      * curve (cal, the one it was made with; hw/xbox/hle/calib.h) */
+     uint8_t ramp[3][256], base[3][256];
++    bool plain;                 /* it changes nothing (P_PLAIN) */
+     uint32_t ramp_gen;
+     uint64_t cal;
+     float sat;
+@@ -279,6 +280,13 @@ static const char k_fs_bilinear[] =
+     "void main() {\n"
+     "  o = ramp(texture(u_tex, v_uv).rgb);\n"
+     "}\n";
++/* ... with a ramp that changes nothing (nearly every game's): the picture as
++ * it is. Its three looked up entries cost more than all the rest of the pass
++ * on a small mobile GPU, at each pixel of each picture shown. */
++static const char k_fs_plain[] =
++    "void main() {\n"
++    "  o = vec4(texture(u_tex, v_uv).rgb, 1.0);\n"
++    "}\n";
+ /* The mean of the r frame pixels under this one, each weighted by how much of
+  * it is covered: a box filter. They are read two by two, a linear read
+  * between two at their weights: a quarter of the reads. */
+@@ -666,6 +674,7 @@ static struct PsText {
+     { HLE_SHADER_FRAGMENT, k_fs_head, k_fs_kdown }, { HLE_SHADER_FRAGMENT, k_fs_head, k_fs_kup },
+     { HLE_SHADER_FRAGMENT, k_fs_head, k_fs_fxaa }, { HLE_SHADER_FRAGMENT, k_fs_head, k_fs_easu },
+     { HLE_SHADER_FRAGMENT, k_fs_head, k_fs_down }, { HLE_SHADER_FRAGMENT, k_fs_head, k_fs_slin },
++    { HLE_SHADER_FRAGMENT, k_fs_head, k_fs_plain },
+     { HLE_SHADER_VERTEX, "", k_vs_ov }, { HLE_SHADER_FRAGMENT, "", k_fs_ov },
+ };
+ 
+@@ -850,6 +859,7 @@ static bool init(void)
+     }
+     g_ps.cal = 0;
+     g_ps.sat = 1.0f;
++    g_ps.plain = true;
+     for (unsigned i = 0; i < PS_FRAMES; i++) {
+         PsFrame *f = &g_ps.fr[i];
+         VkCommandPoolCreateInfo cpi = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+@@ -878,8 +888,8 @@ static bool init(void)
+     }
+     g_ps.vs = module(HLE_SHADER_VERTEX, k_vs, "");
+     static const char *const body[P_COUNT] = { k_fs_bilinear, k_fs_area, k_fs_rcas, k_fs_crt, k_fs_osd,
+-                                               k_fs_kdown, k_fs_kup, k_fs_fxaa, k_fs_easu, k_fs_down,
+-                                               k_fs_slin };
++                                               k_fs_kdown, k_fs_kup, k_fs_plain, k_fs_fxaa, k_fs_easu,
++                                               k_fs_down, k_fs_slin };
+     for (unsigned i = 0; i < P_COUNT; i++) {
+         g_ps.fs[i] = module(HLE_SHADER_FRAGMENT, k_fs_head, body[i]);
+     }
+@@ -4108,6 +4118,12 @@ void hle_present_end(const HleFitIn *want, const HleFit *fit, bool fxaa, int ups
+         }
+     }
+     pthread_mutex_unlock(&g_look_lock);
++    if (remake) {
++        g_ps.plain = g_ps.sat == 1.0f;
++        for (unsigned i = 0; i < 256; i++) {
++            g_ps.plain &= g_ps.ramp[0][i] == i && g_ps.ramp[1][i] == i && g_ps.ramp[2][i] == i;
++        }
++    }
+     if (f->ramp_stale) {
+         memcpy(g_ps.ubo_map + (size_t)g_ps.cur * PS_RAMP, g_ps.ramp, 768);
+         const float k[4] = {g_ps.sat, 0.0f, 0.0f, 0.0f};
+@@ -4233,6 +4249,9 @@ void hle_present_end(const HleFitIn *want, const HleFit *fit, bool fxaa, int ups
+         pc[4] = 0.8705506f;                 /* sharpness 0.2 stops: 2^-0.2 (FsrRcasCon, AMD's sample's) */
+         from = g_ps.up.view;
+     }
++    if (p == P_BILINEAR && g_ps.plain && g_ps.pipe[P_PLAIN]) {
++        p = P_PLAIN;
++    }
+     if (crt && g_ps.pipe[P_CRT]) {
+         p = P_CRT;
+         pc[4] = (float)crt;
+@@ -4335,7 +4354,7 @@ void hle_present_end(const HleFitIn *want, const HleFit *fit, bool fxaa, int ups
+             g_smp_near = false;
+         }
+         if (!tube_drawn) {
+-            g_smp_near = p == P_BILINEAR && (upscale == HLE_UPSCALE_NEAREST || upscale == HLE_UPSCALE_INTEGER);
++            g_smp_near = (p == P_BILINEAR || p == P_PLAIN) && (upscale == HLE_UPSCALE_NEAREST || upscale == HLE_UPSCALE_INTEGER);
+             quad_sight(cb, f, SET_WINDOW, g_ps.pipe[p], from, pc, iw, ih, at.sight);
+             g_smp_near = false;
+         }
+diff --git a/native/app/present.c b/native/app/present.c
+index c36d5d5ab7..816b7a8a65 100644
+--- a/native/app/present.c
++++ b/native/app/present.c
+@@ -14,6 +14,7 @@
+ #include "hw/xbox/hle/vk/display.h"
+ #include "hw/xbox/hle/vk/swapchain.h"
+ 
++#include <SDL3/SDL.h>
+ #include <math.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -819,7 +820,15 @@ static unsigned fill_refreshes(uint64_t now)
+         (g_presented_ns && !fill_known(now))) {
+         m = 0;
+     }
+-    m = m < 8 ? m : 8;
++    /* A console's own screen (KMS, no desktop) has a fixed rate: the picture
++     * stays on by itself, and one a vblank sent again only had a small GPU
++     * draw it twice (2 ms of the 16.7 on a Mali-G31). */
++    static int fixed = -1;
++    if (fixed < 0) {
++        const char *d = SDL_GetCurrentVideoDriver();
++        fixed = d && !strcmp(d, "kmsdrm");
++    }
++    m = m == 1 && fixed ? 0 : m < 8 ? m : 8;
+     const unsigned all = m;
+ #ifndef XBASED_UWP
+     m = m ? limited(now, m) : 0;

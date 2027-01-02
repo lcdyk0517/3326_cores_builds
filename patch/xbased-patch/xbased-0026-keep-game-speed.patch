@@ -1,0 +1,407 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Add an option to keep a game's speed when it can't keep up
+
+Some titles do one step of the game per picture and run in slow motion when they
+fall behind. With keepspeed=1 every second picture is left undrawn while a title
+is behind, and one that missed its refresh is shown at once. Off by default: it
+halves the pictures shown.
+
+---
+ hw/xbox/hle/host.h            |  4 ++
+ hw/xbox/hle/pb/pbdraw.c       | 98 +++++++++++++++++++++++++++++++++++++++----
+ native/app/ui/config_doc.c    |  1 +
+ native/app/ui/dash.c          |  1 +
+ native/app/ui/dash_settings.c |  1 +
+ native/app/ui/i18n_strings.h  |  2 +
+ native/app/win_main.c         |  5 ++-
+ native/core/options.c         |  3 ++
+ native/core/options.h         |  3 ++
+ native/dev/nv2a.c             | 14 +++++--
+ native/hle/hle_native.h       |  3 ++
+ native/hle/host_native.c      | 12 ++++++
+ 12 files changed, 135 insertions(+), 12 deletions(-)
+
+diff --git a/hw/xbox/hle/host.h b/hw/xbox/hle/host.h
+index ddaa3c9f89..c9dff85ce5 100644
+--- a/hw/xbox/hle/host.h
++++ b/hw/xbox/hle/host.h
+@@ -226,6 +226,10 @@ void *hle_host_vk_loader(void);
+  * (not the system's); hle_host_vk_custom_failed: it gave no usable instance
+  * or device, the system's from then on (hle_host_vk_loader gives NULL). */
+ bool hle_host_vk_custom(void);
++/* "Keep game speed": a title that runs behind the display's rate has every
++ * second frame left undrawn (pb/pbdraw.c left_out) and its late frames shown
++ * at once (nv2a.c late_unheld). */
++bool hle_host_keep_speed(void);
+ void hle_host_vk_custom_failed(void);
+ 
+ 
+diff --git a/hw/xbox/hle/pb/pbdraw.c b/hw/xbox/hle/pb/pbdraw.c
+index 6851003222..e974e23941 100644
+--- a/hw/xbox/hle/pb/pbdraw.c
++++ b/hw/xbox/hle/pb/pbdraw.c
+@@ -246,6 +246,8 @@ typedef struct PbObj {
+     bool mn;
+     uint32_t rows_no;                   /* too many rows for coh_take_rows as of this one */
+     bool learned;                       /* the guest reads it: landed at fences (coh_fence) */
++    uint64_t ks_cur, ks_prev;           /* the last two frames that drew on it (left_out) */
++    bool ks_left, ks_left_prev;         /* ... and whether their draws were left out */
+     bool want;                          /* ... drawn into since its last landing */
+     uint8_t unread;                     /* its landings in a row the guest didn't take */
+     bool display;                       /* shown: the front-buffer path keeps its memory */
+@@ -483,6 +485,15 @@ static struct {
+     bool overlay_keyed;
+ } g_mov;
+ 
++/* The frames left out (left_out_next) */
++#define KS_FRAMES 16                    /* the frames measured */
++static struct {
++    bool on;                            /* this frame is left out */
++    unsigned n;
++    int64_t at[KS_FRAMES];              /* when the last swaps came */
++    unsigned frames;                    /* left out since the log's last line (atomic) */
++} g_ks;
++
+ #define R(m) (g_pd.r[(m) >> 2])
+ static bool coh_managed(const PbObj *o, uint32_t *len);
+ static void coh_synced(PbObj *o, uint32_t len);
+@@ -499,6 +510,8 @@ static void coh_pend_wait(uint32_t pa, uint32_t len);
+ static void coh_pend_wait_inplace(uint32_t pa, uint32_t len);
+ static void coh_wait(uint64_t v);
+ static void frame_behind(uint64_t value);
++static bool left_out(void);
++static bool coh_display(const PbObj *o);
+ static uint64_t coh_land(PbObj *o);
+ static PbObj *zc_guarded(uint32_t pa, uint32_t len);
+ static uint64_t zc_serve(PbObj *o);
+@@ -2754,7 +2767,7 @@ static void zc_cleared(const HleRect *r);
+ static void clear(uint32_t flags)
+ {
+     sync_rt();
+-    if (g_pd.clip_empty) {
++    if (left_out() || g_pd.clip_empty) {
+         return;
+     }
+     if (flags & 3) {
+@@ -3122,6 +3135,58 @@ static void flip_owed(uint32_t pa)
+ 
+ static void shape_frame(void);
+ 
++/* "Keep game speed" (hle_host_keep_speed), for titles that advance a fixed
++ * step a frame (Burnout 3): they run in slow motion where the console can't
++ * draw all their frames. While the last frames came slower than the display's
++ * rate, every second frame's draws and clears are left out and its swap shows
++ * the frame before once more: the title runs on at up to twice the pace. */
++#define KS_AGAIN 4                      /* a target drawn again within as many is a frame's */
++
++/* At a swap: whether the frame that begins is left out. Never two in a row,
++ * nor below 10 a second: a loading screen. */
++static void left_out_next(void)
++{
++    const int64_t now = hle_now_ns(), took = now - g_ks.at[g_ks.n % KS_FRAMES];
++    g_ks.at[g_ks.n++ % KS_FRAMES] = now;
++    __atomic_fetch_add(&g_ks.frames, g_ks.on, __ATOMIC_RELAXED);
++    if (g_ks.on || !hle_host_keep_speed()) {
++        g_ks.on = false;
++        return;
++    }
++    uint32_t pitch, xfmt;
++    unsigned hz = 0;
++    hle_pb_display_mode_get(&pitch, &xfmt, &hz, NULL);
++    /* more than a frame late over the frames measured: one that came late by
++     * itself is no reason */
++    const int64_t frame = 1000000000ll / (hz >= 50 && hz <= 60 ? hz : 60);
++    g_ks.on = took > (KS_FRAMES + 1) * frame + frame / 4 && took < KS_FRAMES * 100000000ll;
++}
++
++/* Whether this draw or clear is left out: on a target the last frames drew on
++ * too, so the next one does it again. A target other than the display's
++ * buffers, which take turns, never twice in a row (one drawn every second
++ * frame would stay as it is); a cube map's faces and visibility tests never. */
++static bool left_out(void)
++{
++    PbObj *o = g_pd.rt_obj ? g_pd.rt_obj : g_pd.ds_obj;
++    if (!o) {
++        return false;
++    }
++    const uint64_t f = g_pd.swaps + 1;      /* 0: never drawn on */
++    if (o->ks_cur != f) {
++        o->ks_prev = o->ks_cur;
++        o->ks_cur = f;
++        o->ks_left_prev = o->ks_left;
++        o->ks_left = false;
++    }
++    if (!g_ks.on || o->owner || o->d.parent || g_pd.vis_open || !o->ks_prev || f - o->ks_prev > KS_AGAIN ||
++        (o->ks_left_prev && !coh_display(o))) {
++        return false;
++    }
++    o->ks_left = true;
++    return true;
++}
++
+ static void swap(void)
+ {
+     sync_rt();
+@@ -3182,6 +3247,14 @@ static void swap(void)
+                 (unsigned long long)g_pd.swaps + 1, id, g_pd.rt, (unsigned long long)g_pd.clears,
+                 (unsigned long long)g_pd.draws);
+     }
++    const uint32_t pa = fo ? fo->d.pa : 0;
++    PbObj *before = g_ks.on ? obj_of(g_pd.shown_id) : NULL;
++    if (before) {                           /* this one was left out */
++        id = g_pd.shown_id;
++        fo = before;
++        ax = g_pd.shown_ax;
++        ay = g_pd.shown_ay;
++    }
+     g_pd.shown_id = id;
+     g_pd.shown_ax = ax;
+     g_pd.shown_ay = ay;
+@@ -3199,7 +3272,6 @@ static void swap(void)
+     g_pd.kick_ns = hle_now_ns();
+     __atomic_store_n(&g_pd.swap_ns, g_pd.kick_ns, __ATOMIC_RELAXED);
+     g_pd.vis_unsent = false;                /* a swap submits */
+-    const uint32_t pa = fo ? fo->d.pa : 0;
+     c->surf = id;
+     c->pa = pa;
+     c->black = g_pd.blank;
+@@ -3213,6 +3285,7 @@ static void swap(void)
+     __atomic_store_n(&g_pd.ahead_pa, 0, __ATOMIC_RELEASE);
+     frame_behind(frame_value);
+     owners_release();
++    left_out_next();
+ }
+ 
+ void hle_pbd_trap(void)
+@@ -3250,8 +3323,9 @@ static void fps_log(void)
+         s_t0 = now;
+         s_n0 = s_n;
+     } else if (now - s_t0 >= 5000000) {
+-        hle_log("xbased-hle-fps", "%.1f fps (%u frames in %.2f s)",
+-                (s_n - s_n0) * 1e6 / (double)(now - s_t0), s_n - s_n0, (now - s_t0) / 1e6);
++        hle_log("xbased-hle-fps", "%.1f fps (%u frames in %.2f s, %u left out)",
++                (s_n - s_n0) * 1e6 / (double)(now - s_t0), s_n - s_n0, (now - s_t0) / 1e6,
++                __atomic_exchange_n(&g_ks.frames, 0, __ATOMIC_RELAXED));
+         s_t0 = now;
+         s_n0 = s_n;
+     }
+@@ -9144,16 +9218,22 @@ static void draw_prim(void)
+         }
+         return;
+     }
+-    if (!g_pd.clip_empty) {
++    /* left out: the vertices' last values are kept as a draw leaves them */
++    const bool left = left_out();
++    if (!left && !g_pd.clip_empty) {
+         rt_first_land(false);
+     }
+     hle_draw_arena_hold(true);
+     uint32_t n = 0, vsize = 0;
+     if (g_pd.nimm) {
+-        draw_imm();                         /* (its vertices were the current values) */
++        if (!left) {
++            draw_imm();                     /* (its vertices were the current values) */
++        }
+         n = g_pd.nimm;
+     } else if (g_pd.ninl) {
+-        draw_inline();
++        if (!left) {
++            draw_inline();
++        }
+         for (unsigned a = 0; a < ATTRS; a++) {
+             const uint32_t fmt = R(NV097_SET_VERTEX_DATA_ARRAY_FORMAT + 4 * a);
+             vsize += (fmt >> 4) & 0xF ? (attr_bytes(fmt) + 3) & ~3u : 0;
+@@ -9163,7 +9243,9 @@ static void draw_prim(void)
+             carry_latch(0, g_pd.inl + (size_t)(n - 1) * vsize / 4);
+         }
+     } else {
+-        draw_arrays();
++        if (!left) {
++            draw_arrays();
++        }
+         carry_latch(g_pd.idx[g_pd.nidx - 1], NULL);
+         n = g_pd.nidx;
+     }
+diff --git a/native/app/ui/config_doc.c b/native/app/ui/config_doc.c
+index 77d5050aac..3230c0870f 100644
+--- a/native/app/ui/config_doc.c
++++ b/native/app/ui/config_doc.c
+@@ -74,6 +74,7 @@ static const CfgDoc k_docs[] = {
+               "games"},
+     {"audio.device", "Output device: the name Settings shows for it (empty: the system's default)"},
+     {"volume", "Volume: percent, 0 to 200"},
++    {"keepspeed", "Keep game speed: 1 draws every second picture while a game can't keep up, 0 (default) draws all"},
+     {"dspfx", "the game's own sound effects program (reverb): 1 on, 0 off (much faster)"},
+     {"mutebg", "Mute in background: 1 silences the game while its window isn't in front, 0 doesn't"},
+     {"soundtracks", "Custom soundtracks: a folder of music the games get as the console's soundtracks (empty: off)"},
+diff --git a/native/app/ui/dash.c b/native/app/ui/dash.c
+index 7c8304395e..1e1f372713 100644
+--- a/native/app/ui/dash.c
++++ b/native/app/ui/dash.c
+@@ -2310,6 +2310,7 @@ static const struct {
+     {S_CRT, S_H_CRT, HELP_NOW}, {S_BFI, S_H_BFI, HELP_NOW}, {S_SIGNAL, S_H_SIGNAL, HELP_NOW}, {S_FULLSCREEN, S_H_FULLSCREEN, HELP_NOW},
+     {S_SHOW_FPS, S_H_SHOW_FPS, HELP_NOW},
+ #ifndef XBASED_UWP
++    {S_KEEPSPEED, S_H_KEEPSPEED, HELP_ON_RESUME},
+     {S_VSYNC, S_H_VSYNC_MODES, HELP_NOW},   /* (adaptive's too; the Xbox has no row) */
+ #endif
+     {S_FSRATE, S_H_FSRATE, HELP_NOW}, {S_OUT_SCREEN, S_H_OUT_SCREEN, HELP_NOW},
+diff --git a/native/app/ui/dash_settings.c b/native/app/ui/dash_settings.c
+index 75541a92a2..361f945559 100644
+--- a/native/app/ui/dash_settings.c
++++ b/native/app/ui/dash_settings.c
+@@ -376,6 +376,7 @@ static void opt_vsync(List *l)
+     const char *vn[] = {T(S_ON), T(S_VSYNC_ADAPTIVE), T(S_OFF)};
+     opt_choice(l, S_VSYNC, "vsync", vv, vn, 3, "1");
+ #endif
++    opt_bool(l, S_KEEPSPEED, "keepspeed", false, false);
+ }
+ 
+ /* What the picture looks like: the render scale, its filtering and scaling,
+diff --git a/native/app/ui/i18n_strings.h b/native/app/ui/i18n_strings.h
+index 34c7f9714c..76242166e7 100644
+--- a/native/app/ui/i18n_strings.h
++++ b/native/app/ui/i18n_strings.h
+@@ -157,6 +157,7 @@ X(S_H_CAL_RESET, "Puts every value back to Original, the picture as the game mak
+ X(S_H_CAL_RESET_GAME, "Drops this game's own values, so it follows the global calibration again.", "Quita los valores propios de este juego para que siga otra vez la calibración global.", "Retire les valeurs propres à ce jeu, qui suit de nouveau le calibrage global.", "Entfernt die eigenen Werte dieses Spiels, damit es wieder der globalen Kalibrierung folgt.", "Toglie i valori propri di questo gioco, che torna a seguire la calibrazione globale.", "Remove os valores próprios deste jogo, que volta a seguir a calibração global.", "Убирает собственные значения этой игры, и она снова следует общей калибровке.", "Usuwa własne wartości tej gry, która znów korzysta z globalnej kalibracji.", "このゲーム独自の値をなくし、再び全体のキャリブレーションに従わせます。", "去掉此游戏自己的值，让它重新使用全局校准。", "이 게임의 고유 값을 없애 다시 전체 보정을 따르게 합니다.")
+ X(S_VSYNC, "Vertical sync", "Sincronización vertical", "Synchro verticale", "Vertikale Synchronisation", "Sincronia verticale", "Sincronização vertical", "Вертикальная синхронизация", "Synchronizacja pionowa", "垂直同期", "垂直同步", "수직 동기화")
+ X(S_VSYNC_ADAPTIVE, "Adaptive", "Adaptativa", "Adaptative", "Adaptiv", "Adattiva", "Adaptativa", "Адаптивная", "Adaptacyjna", "アダプティブ", "自适应", "적응형")
++X(S_KEEPSPEED, "Keep game speed", "Mantener la velocidad del juego", "Garder la vitesse du jeu", "Spieltempo halten", "Mantieni la velocità di gioco", "Manter a velocidade do jogo", "Сохранять скорость игры", "Utrzymuj tempo gry", "ゲーム速度を保つ", "保持游戏速度", "게임 속도 유지")
+ /* audio */
+ X(S_VOLUME, "Volume", "Volumen", "Volume", "Lautstärke", "Volume", "Volume", "Громкость", "Głośność", "音量", "音量", "볼륨")
+ X(S_MUTE_BG, "Mute in background", "Silenciar en segundo plano", "Couper en arrière-plan", "Im Hintergrund stumm", "Muto in background", "Silenciar em segundo plano", "Без звука в фоне", "Wycisz w tle", "バックグラウンドでミュート", "后台静音", "백그라운드에서 음소거")
+@@ -604,6 +605,7 @@ X(S_H_FULLSCREEN, "Plays games full screen. Off opens them in a window.", "Juega
+ X(S_H_OUT_SCREEN, "The screen xbased opens on. If it isn't connected, the main one is used until it is.", "La pantalla en la que se abre xbased. Si no está conectada, se usa la principal hasta que lo esté.", "L'écran sur lequel xbased s'ouvre. S'il n'est pas connecté, l'écran principal est utilisé jusqu'à son retour.", "Der Bildschirm, auf dem xbased erscheint. Ist er nicht verbunden, wird so lange der Hauptbildschirm verwendet.", "Lo schermo su cui si apre xbased. Se non è connesso, si usa quello principale finché non lo è.", "A tela em que o xbased abre. Se ela não estiver conectada, a principal é usada até que esteja.", "Экран, на котором открывается xbased. Пока он не подключён, используется основной.", "Ekran, na którym otwiera się xbased. Dopóki nie jest podłączony, używany jest główny.", "xbasedを表示するディスプレイです。接続されていない間はメインのディスプレイを使います。", "xbased 显示在哪台显示器上。它未连接时，会先使用主显示器。", "xbased가 열리는 화면입니다. 연결되어 있지 않으면 연결될 때까지 주 화면을 사용합니다.")
+ X(S_H_SHOW_FPS, "Shows the frame rate in a corner while you play. The next levels add the frame times, then a graph of them where stutters stand out, and Full adds the 1% and 0.1% lows, the CPU, GPU and memory use and the system it runs on.", "Muestra los fotogramas por segundo en una esquina mientras juegas. Los siguientes niveles añaden los tiempos de fotograma, luego una gráfica de ellos donde se ven los tirones, y Completo suma los mínimos del 1 % y del 0,1 %, el uso de CPU, GPU y memoria y el sistema en el que corre.", "Affiche les images par seconde dans un coin pendant le jeu. Les niveaux suivants ajoutent les temps d'image, puis leur graphique où les saccades se voient, et Complet y ajoute les minimums à 1 % et 0,1 %, l'utilisation du CPU, du GPU et de la mémoire et le système utilisé.", "Zeigt beim Spielen die Bildrate in einer Ecke. Die weiteren Stufen fügen die Frametimes hinzu, dann ihren Graphen, in dem Ruckler auffallen, und Vollständig zeigt zusätzlich die 1-%- und 0,1-%-Tiefs, die Auslastung von CPU, GPU und Speicher und das System.", "Mostra i fotogrammi al secondo in un angolo mentre giochi. I livelli successivi aggiungono i tempi dei fotogrammi, poi il loro grafico dove si notano gli scatti, e Completo aggiunge i minimi dell'1% e dello 0,1%, l'uso di CPU, GPU e memoria e il sistema in uso.", "Mostra os quadros por segundo num canto enquanto joga. Os níveis seguintes acrescentam os tempos de quadro, depois um gráfico deles onde os engasgos aparecem, e Completo junta os mínimos de 1% e 0,1%, o uso de CPU, GPU e memória e o sistema em que corre.", "Показывает частоту кадров в углу во время игры. Следующие уровни добавляют время кадра, затем его график, на котором видны подтормаживания, а Полный добавляет минимумы 1% и 0,1%, загрузку CPU, GPU и памяти и систему.", "Pokazuje liczbę klatek na sekundę w rogu podczas gry. Kolejne poziomy dodają czasy klatek, potem ich wykres, na którym widać przycięcia, a Pełny dodaje minima 1% i 0,1%, użycie CPU, GPU i pamięci oraz system.", "プレイ中に隅へフレームレートを表示します。次のレベルではフレーム時間、さらにカクつきが分かるそのグラフを加え、「すべて」では1%と0.1%の最低値、CPU・GPU・メモリの使用率、動作中のシステムも表示します。", "游戏时在角落显示帧率。之后的级别会加入帧时间，再加入能看出卡顿的帧时间图，“完整”还会显示 1% 和 0.1% 低帧、CPU、GPU 和内存占用以及运行的系统。", "플레이 중 구석에 프레임 레이트를 표시합니다. 다음 단계에서는 프레임 시간, 이어서 끊김이 보이는 그래프를 더하고, 전체에서는 1%와 0.1% 최저치, CPU·GPU·메모리 사용량과 실행 중인 시스템까지 보여 줍니다.")
+ X(S_H_VSYNC_MODES, "Waits for the display before showing each frame, so the picture doesn't tear. Adaptive shows a frame that missed its refresh at once, torn, rather than a refresh later. Off can lower input lag a little but may tear. G-Sync and FreeSync are used on their own when the display has them.", "Espera al monitor antes de mostrar cada fotograma para que la imagen no se parta. Adaptativa muestra al momento un fotograma que llega tarde a su refresco, aunque se parta, en vez de un refresco después. Desactivado puede bajar algo el retraso, pero puede partirse. G-Sync y FreeSync se usan solos si el monitor los tiene.", "Attend l'écran avant chaque image pour éviter les déchirures. Adaptative affiche tout de suite une image en retard sur son rafraîchissement, quitte à la déchirer, au lieu d'un rafraîchissement plus tard. Désactivé peut réduire un peu la latence, mais l'image peut se déchirer. G-Sync et FreeSync sont utilisés d'eux-mêmes si l'écran les gère.", "Wartet vor jedem Bild auf den Monitor, damit es nicht zerreißt. Adaptiv zeigt ein Bild, das seine Bildwiederholung verpasst hat, sofort und notfalls zerrissen statt eine Wiederholung später. Aus kann die Eingabeverzögerung etwas senken, das Bild kann aber zerreißen. G-Sync und FreeSync werden von selbst genutzt, wenn der Monitor sie hat.", "Aspetta il monitor prima di ogni fotogramma, così l'immagine non si spezza. Adattiva mostra subito un fotogramma in ritardo sul suo aggiornamento, anche spezzato, invece di un aggiornamento dopo. Disattivo può ridurre un po' la latenza, ma può spezzarsi. G-Sync e FreeSync si usano da soli se il monitor li ha.", "Espera o monitor antes de mostrar cada quadro, para a imagem não rasgar. Adaptativa mostra na hora um quadro atrasado para a sua atualização, mesmo rasgado, em vez de uma atualização depois. Desligado pode baixar um pouco o atraso, mas pode rasgar. G-Sync e FreeSync são usados sozinhos se o monitor os tiver.", "Ждёт монитор перед каждым кадром, чтобы картинка не рвалась. Адаптивная показывает кадр, опоздавший к своему обновлению, сразу, пусть и с разрывом, а не через одно обновление. Если выключить, задержка чуть меньше, но возможны разрывы. G-Sync и FreeSync включаются сами, если монитор их поддерживает.", "Czeka na monitor przed każdą klatką, żeby obraz się nie rwał. Adaptacyjna pokazuje od razu klatkę spóźnioną na swoje odświeżenie, nawet porwaną, zamiast odświeżenie później. Wyłączone może nieco zmniejszyć opóźnienie, ale obraz może się rwać. G-Sync i FreeSync działają same, jeśli monitor je ma.", "各フレームを表示する前にモニターを待ち、画面の裂けを防ぎます。アダプティブはリフレッシュに間に合わなかったフレームを、裂けても次のリフレッシュを待たずにすぐ表示します。オフは遅延が少し減りますが、裂けることがあります。G-Sync と FreeSync は対応モニターなら自動で使われます。", "在显示每帧前等待显示器，防止画面撕裂。自适应会立即显示错过刷新的帧（可能撕裂），而不是等到下一次刷新。关闭可略微降低延迟，但可能撕裂。显示器支持时会自动使用 G-Sync 和 FreeSync。", "각 프레임을 보여주기 전에 모니터를 기다려 화면 찢어짐을 막습니다. 적응형은 새로고침을 놓친 프레임을 다음 새로고침까지 기다리지 않고 찢어지더라도 바로 보여줍니다. 끄면 지연이 조금 줄지만 찢어질 수 있습니다. G-Sync와 FreeSync는 모니터가 지원하면 자동으로 사용됩니다.")
++X(S_H_KEEPSPEED, "While a game can't keep up, only every second picture is drawn. For games that go in slow motion then. Others may flicker.", "Cuando el juego no da abasto, dibuja una de cada dos imágenes. Para juegos que entonces van a cámara lenta. Otros pueden parpadear.", "Quand le jeu ne suit plus, une image sur deux est dessinée. Pour les jeux qui passent alors au ralenti. D'autres peuvent clignoter.", "Kommt ein Spiel nicht nach, wird nur jedes zweite Bild gezeichnet. Für Spiele, die dann in Zeitlupe laufen. Andere können flackern.", "Se il gioco non tiene il passo, disegna un'immagine su due. Per i giochi che allora vanno al rallentatore. Altri possono sfarfallare.", "Quando o jogo não acompanha, desenha uma imagem em cada duas. Para jogos que ficam em câmera lenta. Outros podem piscar.", "Если игра не успевает, рисуется каждый второй кадр. Для игр, которые иначе замедляются. Другие могут мерцать.", "Gdy gra nie nadąża, rysowany jest co drugi obraz. Dla gier, które wtedy zwalniają. Inne mogą migotać.", "処理が追いつかない間は1枚おきに描画します。スローになるゲーム向け。他のゲームではちらつくことがあります。", "游戏跟不上时，每两帧只绘制一帧。适合会因此变慢的游戏，其他游戏可能闪烁。", "게임이 따라가지 못하면 화면을 한 장 걸러 그립니다. 느려지는 게임용이며, 다른 게임은 깜박일 수 있습니다.")
+ X(S_H_FSRATE, "The refresh rate full screen. The desktop's keeps your display as it is. A multiple of 60 Hz switches to one so games keep an even pace.", "La frecuencia a pantalla completa. La del escritorio deja el monitor como está. Un múltiplo de 60 Hz cambia a uno para que los juegos vayan parejos.", "La fréquence en plein écran. Celle du bureau garde l'écran tel quel. Un multiple de 60 Hz y bascule pour un rythme régulier.", "Die Bildwiederholrate im Vollbild. Die des Desktops lässt den Monitor, wie er ist. Ein Vielfaches von 60 Hz schaltet um, damit Spiele gleichmäßig laufen.", "La frequenza a schermo intero. Quella del desktop lascia il monitor com'è. Un multiplo di 60 Hz la cambia perché i giochi vadano regolari.", "A frequência em tela cheia. A da área de trabalho deixa o monitor como está. Um múltiplo de 60 Hz troca para que os jogos fiquem regulares.", "Частота в полноэкранном режиме. «Как на рабочем столе» оставляет монитор как есть. «Кратная 60 Гц» переключает его, чтобы игры шли ровно.", "Odświeżanie na pełnym ekranie. Jak pulpit zostawia monitor bez zmian. Wielokrotność 60 Hz przełącza go, by gry działały równo.", "全画面時のリフレッシュレートです。デスクトップと同じはそのまま、60Hzの倍数はゲームが一定のペースで動くよう切り替えます。", "全屏时的刷新率。与桌面相同则保持不变；60Hz 的倍数会切换过去，让游戏节奏均匀。", "전체 화면의 주사율입니다. 데스크톱과 같게는 그대로 두고, 60Hz의 배수는 게임이 고르게 돌도록 바꿉니다.")
+ X(S_H_MAXFPS, "The limit for games set to Unlocked in Mods & patches.", "El límite de los juegos puestos en Desbloqueada en Mods y parches.", "La limite des jeux réglés sur Débloquée dans Mods et correctifs.", "Die Grenze für Spiele, die unter Mods & Patches auf Unbegrenzt stehen.", "Il limite dei giochi impostati su Sbloccata in Mod e patch.", "O limite dos jogos definidos como Desbloqueada em Mods e patches.", "Предел для игр, у которых в «Моды и патчи» стоит «Без ограничения».", "Limit dla gier ustawionych na Odblokowana w Mody i łatki.", "「MODとパッチ」で制限なしにしたゲームの上限です。", "在“模组与补丁”中设为解锁的游戏的上限。", "모드 및 패치에서 제한 없음으로 둔 게임의 상한입니다.")
+ X(S_H_AUDIO_OUT, "How the games mix their sound, as in the Xbox's own settings. Dolby Surround is for a receiver with Pro Logic connected in stereo, and 5.1 gives the surround of the games with Dolby Digital.", "Cómo mezclan su sonido los juegos, igual que en los ajustes de la propia Xbox. Dolby Surround es para un receptor con Pro Logic conectado en estéreo, y 5.1 da el envolvente de los juegos con Dolby Digital.", "La façon dont les jeux mixent leur son, comme dans les réglages de la Xbox. Dolby Surround convient à un ampli Pro Logic branché en stéréo, et 5.1 donne le surround des jeux en Dolby Digital.", "Wie die Spiele ihren Ton mischen, wie in den Einstellungen der Xbox. Dolby Surround ist für einen Receiver mit Pro Logic, der in Stereo angeschlossen ist, und 5.1 liefert den Surroundklang der Spiele mit Dolby Digital.", "Come i giochi mixano il loro audio, come nelle impostazioni della Xbox. Dolby Surround è per un ricevitore Pro Logic collegato in stereo, e 5.1 dà il surround dei giochi in Dolby Digital.", "Como os jogos mixam o som, igual às configurações do próprio Xbox. Dolby Surround é para um receiver com Pro Logic ligado em estéreo, e 5.1 dá o surround dos jogos com Dolby Digital.", "Как игры сводят звук, так же, как в настройках самой Xbox. Dolby Surround нужен для ресивера с Pro Logic, подключённого в стерео, а 5.1 даёт объёмный звук игр с Dolby Digital.", "Jak gry miksują dźwięk, tak samo jak w ustawieniach Xboxa. Dolby Surround jest dla amplitunera z Pro Logic podłączonego w stereo, a 5.1 daje dźwięk przestrzenny gier z Dolby Digital.", "ゲームの音声のミックス方法で、Xbox本体の設定と同じです。Dolby Surroundはステレオで接続したPro Logic対応レシーバー向けで、5.1はドルビーデジタル対応ゲームのサラウンドを出します。", "游戏声音的混音方式，与 Xbox 自身的设置相同。Dolby Surround 适合以立体声连接、支持 Pro Logic 的功放，5.1 则为支持杜比数字的游戏提供环绕声。", "게임이 소리를 섞는 방식으로, Xbox 본체의 설정과 같습니다. Dolby Surround는 스테레오로 연결한 Pro Logic 리시버용이고, 5.1은 돌비 디지털을 쓰는 게임의 서라운드를 냅니다.")
+diff --git a/native/app/win_main.c b/native/app/win_main.c
+index 53740f1946..bcd6a6197c 100644
+--- a/native/app/win_main.c
++++ b/native/app/win_main.c
+@@ -2672,7 +2672,7 @@ static const Config *cfg_base(void)
+     static Config base;
+     static const char *const defs[][2] = {
+         {"aspect", "auto"},  {"overscan", "0"}, {"fxaa", "0"},   {"upscale", "bilinear"}, {"downsample", "0"},
+-        {"vsync", "1"},      {"showfps", "0"},  {"volume", "100"}, {"dspfx", "1"},
++        {"vsync", "1"},      {"showfps", "0"},  {"volume", "100"}, {"dspfx", "1"}, {"keepspeed", "0"},
+ #ifdef XBASED_UWP
+         {"mutebg", "0"},
+ #else
+@@ -2763,6 +2763,9 @@ static void apply_cfg(const Config *global, const Config *game, bool sound)
+             g_mute_bg = atoi(v) != 0;
+         }
+ #endif
++        if ((v = cfg_get(c, "keepspeed"))) {
++            nc_hle_set_keep_speed(atoi(v) != 0);
++        }
+         if ((v = cfg_get(c, "dspfx"))) {
+             nc_apu_set_effects(atoi(v) != 0);
+         }
+diff --git a/native/core/options.c b/native/core/options.c
+index 3517145060..41ada4a506 100644
+--- a/native/core/options.c
++++ b/native/core/options.c
+@@ -185,6 +185,9 @@ bool nc_option(NcOptions *o, const char *arg)
+         nc_kernel_set_audio(setting);
+         nc_audio_set(setting);
+         nc_log("xbased-app", "audio %s", names[setting]);
++    } else if ((v = value(arg, "keepspeed="))) {
++        nc_hle_set_keep_speed(atoi(v) != 0);    /* frames left out to keep the game's speed (off by default) */
++        nc_log("xbased-app", "keep game speed %s", atoi(v) ? "on" : "off");
+     } else if ((v = value(arg, "dspfx="))) {
+         nc_apu_set_effects(atoi(v) != 0);       /* the title's DSP program heard (on by default) */
+         nc_log("xbased-app", "sound effects program %s", atoi(v) ? "on" : "off");
+diff --git a/native/core/options.h b/native/core/options.h
+index d69561822a..32a3e1c924 100644
+--- a/native/core/options.h
++++ b/native/core/options.h
+@@ -29,6 +29,9 @@
+  *   avpack=hdtv|standard|svideo|scart   its AV cable
+  *   dspfx=0|1        the title's sound effects program heard (1, the default),
+  *                    or the voices' own mix, which costs far less
++ *   keepspeed=0|1    1: while a game runs behind the display's rate, every
++ *                    second frame is left undrawn and a late one shown at
++ *                    once, for games that go a fixed step a frame (0)
+  *   pal60=0|1        PAL titles at 60 Hz (1, the default: PAL-60 on) or 50
+  *   lang=N           its language (XC_LANGUAGE: 1 English ... 9 Portuguese)
+  *   langfixed=1      that language kept on a disc that seems to lack it
+diff --git a/native/dev/nv2a.c b/native/dev/nv2a.c
+index e65384c63c..bf671e19d7 100644
+--- a/native/dev/nv2a.c
++++ b/native/dev/nv2a.c
+@@ -1553,9 +1553,12 @@ static bool uncapped(void)
+             g_fpscap_set = atoi(v);
+         }
+     }
+-    __atomic_store_n(&g_cap_ns, g_fpscap_set > 0 ? 1000000000ull / (uint64_t)g_fpscap_set : 0, __ATOMIC_RELAXED);
++    /* ("Keep game speed" without a limit of the player's: 60 a second) */
++    const bool keep = hle_host_keep_speed() && !g_uncap_set;
++    const int cap = keep ? 60 : g_fpscap_set;
++    __atomic_store_n(&g_cap_ns, cap > 0 ? 1000000000ull / (uint64_t)cap : 0, __ATOMIC_RELAXED);
+     __atomic_store_n(&g_lifted, g_uncap_set && !g_own_pace, __ATOMIC_RELAXED);
+-    const bool on = g_uncap_set && !g_own_pace && !movie_plays();
++    const bool on = (g_uncap_set || keep) && !g_own_pace && !movie_plays();
+     __atomic_store_n(&g_uncap_on, on, __ATOMIC_RELAXED);
+     return on;
+ }
+@@ -1855,13 +1858,18 @@ static uint64_t cap_refresh_slot(uint64_t slot, uint64_t pd, uint64_t every, boo
+  * Unlocked on a 280 Hz display, 1 ms a frame of 11 at 85 fps (#429); and a
+  * variable refresh rate display, which refreshes as the presents come, gains
+  * nothing by it. At 60 Hz the refresh is long, a picture's place in it what
+- * keeps a steady rate even: held as before. */
++ * keeps a steady rate even: held as before. Not with "Keep game speed": a
++ * frame of 20 ms waited till the second refresh, and Burnout 3's race, a step
++ * a frame, went at half its speed where it could go at five sixths. */
+ #define LATE_UNHELD_PD 8400000ull   /* a 120 Hz mode's period, a little over */
+ 
+ static bool late_unheld(uint64_t t, uint64_t last)
+ {
+     const uint64_t cap = __atomic_load_n(&g_cap_ns, __ATOMIC_RELAXED);
+     const uint64_t nominal = __atomic_load_n(&g_disp_nominal_ns, __ATOMIC_RELAXED);
++    if (cap && hle_host_keep_speed()) {
++        return t >= last + cap;
++    }
+     return cap && nominal && nominal < LATE_UNHELD_PD && llabs((int64_t)cap - (int64_t)nominal) <= (int64_t)(nominal / 100) &&
+            t >= last + cap;
+ }
+diff --git a/native/hle/hle_native.h b/native/hle/hle_native.h
+index 76698ab4ac..17814df8ce 100644
+--- a/native/hle/hle_native.h
++++ b/native/hle/hle_native.h
+@@ -60,6 +60,9 @@ int nc_hle_fatal_kind(void);
+ void nc_hle_set_render_scale(int scale);
+ /* Anisotropic filtering forced on the game's textures: 0 (the game's own), 2-16. */
+ void nc_hle_set_anisotropy(int level);
++/* "Keep game speed", for titles that advance a step per frame shown: frames
++ * left undrawn while they run behind the display's rate. Any time. */
++void nc_hle_set_keep_speed(bool on);
+ /* Before boot: where Vulkan's entry point comes from instead of the system's
+  * loader (a GPU driver of the user's own: app/gpu_driver.c on Android); its
+  * vkGetInstanceProcAddr, or NULL to take the system's after all. Called once,
+diff --git a/native/hle/host_native.c b/native/hle/host_native.c
+index c6d5fce3c3..1dc8d86f83 100644
+--- a/native/hle/host_native.c
++++ b/native/hle/host_native.c
+@@ -309,6 +309,18 @@ void *hle_host_vk_loader(void)
+     return (void *)gipa;
+ }
+ 
++static bool g_keep_speed;               /* nc_hle_set_keep_speed */
++
++void nc_hle_set_keep_speed(bool on)
++{
++    __atomic_store_n(&g_keep_speed, on, __ATOMIC_RELAXED);
++}
++
++bool hle_host_keep_speed(void)
++{
++    return __atomic_load_n(&g_keep_speed, __ATOMIC_RELAXED);
++}
++
+ bool hle_host_vk_custom(void)
+ {
+     return g_vk_custom;

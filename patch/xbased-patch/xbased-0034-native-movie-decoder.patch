@@ -1,0 +1,1134 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Decode the XDK's movies natively
+
+Burnout 3's 640x480 menu movie took more than all of a Cortex-A35 in the title's
+own WMV decoder. Its blocks (coefficients, inverse transforms, motion
+compensation) are native now, known by the code's bytes; the output is the same,
+byte for byte.
+
+---
+ native/CMakeLists.txt  |   1 +
+ native/core/core.c     |   6 +-
+ native/kernel/kernel.c |   3 +-
+ native/kernel/kernel.h |   3 +
+ native/kernel/wmv.c    | 367 +++++++++++++++++++++++++++
+ native/kernel/wmv_px.h | 677 +++++++++++++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 1054 insertions(+), 3 deletions(-)
+
+diff --git a/native/CMakeLists.txt b/native/CMakeLists.txt
+index 4a0853040c..2051dca35c 100644
+--- a/native/CMakeLists.txt
++++ b/native/CMakeLists.txt
+@@ -257,6 +257,7 @@ add_library(xbased_native STATIC
+   kernel/x86mmio.c
+   kernel/xmv.c
+   kernel/bink.c
++  kernel/wmv.c
+   kernel/timer.c
+   kernel/intr.c
+   kernel/apc.c
+diff --git a/native/core/core.c b/native/core/core.c
+index 1c49be3b7c..e547d0259c 100644
+--- a/native/core/core.c
++++ b/native/core/core.c
+@@ -523,12 +523,14 @@ static bool core_hook_query(void *opaque, uint32_t eip)
+ {
+     const NcKernel *k = opaque;
+     return nc_x86mmio_is_site(eip) || eip == nc_usb_asks_at || nc_xmv_is_site(k->vm, eip) ||
+-           nc_bink_is_site(k->vm, eip) || nc_hle_hook_query(opaque, eip);
++           nc_bink_is_site(k->vm, eip) || nc_wmv_is_site(k->vm, eip) || nc_hle_hook_query(opaque, eip);
+ }
+ 
+ static bool core_quick_hook(void *opaque, NcFrame *f)
+ {
+-    return nc_bink_hook(((const NcKernel *)opaque)->vm, f, nc_frame_eip(f));
++    NcVm *vm = ((const NcKernel *)opaque)->vm;
++    const uint32_t eip = nc_frame_eip(f);
++    return nc_wmv_hook(vm, f, eip) || nc_bink_hook(vm, f, eip);
+ }
+ 
+ /* Code a title writes over: translated code has to go when its guest bytes
+diff --git a/native/kernel/kernel.c b/native/kernel/kernel.c
+index f647ec7d8f..fc3103ddc4 100644
+--- a/native/kernel/kernel.c
++++ b/native/kernel/kernel.c
+@@ -2168,7 +2168,8 @@ static bool sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
+         nc_frame_bypass_hook(f);
+         break;
+     case NC_SYSOP_HOOK:
+-        if (nc_x86mmio_hook(k, f, eip) || nc_xmv_hook(k, f, eip) || nc_bink_hook(k->vm, f, eip)) {
++        if (nc_x86mmio_hook(k, f, eip) || nc_xmv_hook(k, f, eip) || nc_wmv_hook(k->vm, f, eip) ||
++            nc_bink_hook(k->vm, f, eip)) {
+             break;
+         }
+         if (eip == nc_usb_asks_at) {
+diff --git a/native/kernel/kernel.h b/native/kernel/kernel.h
+index 8513baa0e5..db79beb3e7 100644
+--- a/native/kernel/kernel.h
++++ b/native/kernel/kernel.h
+@@ -1032,6 +1032,9 @@ bool nc_xmv_hook(NcKernel *k, NcFrame *f, uint32_t eip);
+  * more than the frame: NcCpuConfig.quick_hook). */
+ bool nc_bink_is_site(const NcVm *vm, uint32_t eip);
+ bool nc_bink_hook(const NcVm *vm, NcFrame *f, uint32_t eip);
++/* wmv.c: the XDK's movie player's decoder, likewise. */
++bool nc_wmv_is_site(const NcVm *vm, uint32_t eip);
++bool nc_wmv_hook(NcVm *vm, NcFrame *f, uint32_t eip);
+ 
+ /* The CPU's system-op callback (opaque = NcKernel). */
+ bool nc_kernel_sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size);
+diff --git a/native/kernel/wmv.c b/native/kernel/wmv.c
+new file mode 100644
+index 0000000000..d991610b39
+--- /dev/null
++++ b/native/kernel/wmv.c
+@@ -0,0 +1,367 @@
++/*
++ * xbased native core — the XDK's movie player's decoder, native.
++ *
++ * XMV's decoder is a WMV variant in P6 integer code and MMX, which the guest's
++ * CPU runs. On a Cortex-A35 Burnout 3's 640x480 menu movie took more than all
++ * of it: 24 to 34 pictures a second instead of 60. The functions here were most
++ * of that: a whole block's, one of its own or one from the last picture, and
++ * those it calls (the title calls them itself for a faded picture). Each
++ * becomes a hooked address (NcCpuConfig.hook_query), known by the code's own
++ * bytes, and is run in wmv_px.h: the same bytes out. The conversion to XRGB
++ * after it is xmv.c. XBASED_WMV=0 leaves them to the title's code.
++ */
++#include "native/cpu/cpu_common.h"
++#include "native/kernel/kernel.h"
++#include "native/kernel/wmv_px.h"
++
++#include <stdlib.h>
++
++enum { WMV_INTER, WMV_INTRA, WMV_COEFS, WMV_PUT, WMV_88, WMV_84, WMV_48, WMV_MC, WMV_MC_DOWN, WMV_MC_ADD, WMV_MC_ADD_DOWN, WMV_KINDS };
++
++/* The code's size and FNV-1a hash. Its constants' addresses count from the
++ * constants' start (set: which ones); the first one is at ref, the at-th byte
++ * of them. */
++static const struct {
++    uint16_t size, ref, at;
++    uint8_t nargs, set;         /* what it takes off the stack */
++    uint64_t hash;
++} k_wmv[WMV_KINDS] = {
++    [WMV_INTER] = { 0x33D, 325, WMV_SCAN_INTER, 18, 1, 0x498223A4DA758470ull },
++    [WMV_INTRA] = { 0x330, 148, WMV_SCAN_DOWN, 15, 1, 0xC3C0BCE6E33DD280ull },
++    [WMV_COEFS] = { 0x1DA, 0, 0, 7, 0, 0xCA5CF7BAD72DBEBBull },
++    [WMV_PUT] = { 0x46D, 83, 64, 3, 0, 0xF2B1D8DAD63814DFull },
++    [WMV_88] = { 0x682, 146, 64, 3, 0, 0x27D4D6A3A39ABD58ull },
++    [WMV_84] = { 0x277, 0, 0, 3, 0, 0x7BF7A66FE5F66331ull },
++    [WMV_48] = { 0x2AA, 0, 0, 3, 0, 0x8910B1ACABC1EA78ull },
++    [WMV_MC] = { 0x281, 105, 120, 6, 0, 0xFD19BC663979FCCFull },
++    [WMV_MC_DOWN] = { 0x378, 108, 120, 6, 0, 0x81B8FE967C94E9ECull },
++    [WMV_MC_ADD] = { 0x1FF, 123, 136, 7, 0, 0x89C2755F7E47A721ull },
++    [WMV_MC_ADD_DOWN] = { 0x1E5, 390, 136, 7, 0, 0xE6FAF8C3230BE7D0ull },
++};
++static const struct {
++    uint32_t size;
++    uint64_t hash;
++} k_consts[2] = {
++    { 0x90, 0xD0EEBB84C1B1ED59ull },
++    { WMV_SCANS, 0x2870BA2F708D2CE1ull },
++};
++/* What they call, so far from the caller: another of them, or code of its own
++ * (the stream's bits, blocks cleared, a picture's border made longer) */
++static const struct {
++    int8_t from, to;
++    int32_t at;
++    uint16_t size;
++    uint64_t hash;
++} k_calls[] = {
++#define WMV_AT(from, to) (int32_t)(to) - (int32_t)(from)
++    { WMV_COEFS, -1, WMV_AT(0x2CE734, 0x2D0798), 0x169, 0x4F428CD57F71E1D6ull },
++    { WMV_COEFS, -1, WMV_AT(0x2CE734, 0x2CD1E8), 0x45, 0x830B321EB0716C08ull },
++    { WMV_INTRA, WMV_PUT, WMV_AT(0x2CDD43, 0x2CF788) },
++    { WMV_INTRA, -1, WMV_AT(0x2CDD43, 0x2D0798), 0x169, 0x4F428CD57F71E1D6ull },
++    { WMV_INTRA, -1, WMV_AT(0x2CDD43, 0x2CD1AE), 0x15, 0xF23FA2271566CB40ull },
++    { WMV_INTRA, -1, WMV_AT(0x2CDD43, 0x2CD22D), 0x4A, 0x9E34E6E3203FC8EAull },
++    { WMV_INTER, WMV_COEFS, WMV_AT(0x2CE90E, 0x2CE734) },
++    { WMV_INTER, WMV_88, WMV_AT(0x2CE90E, 0x2CFBF5) },
++    { WMV_INTER, WMV_84, WMV_AT(0x2CE90E, 0x2D0277) },
++    { WMV_INTER, WMV_48, WMV_AT(0x2CE90E, 0x2D04EE) },
++    { WMV_INTER, WMV_MC, WMV_AT(0x2CE90E, 0x2D0ED7) },
++    { WMV_INTER, WMV_MC_DOWN, WMV_AT(0x2CE90E, 0x2D1158) },
++    { WMV_INTER, WMV_MC_ADD, WMV_AT(0x2CE90E, 0x2D14D0) },
++    { WMV_INTER, WMV_MC_ADD_DOWN, WMV_AT(0x2CE90E, 0x2D16CF) },
++    { WMV_INTER, -1, WMV_AT(0x2CE90E, 0x2CE5F8), 0x13C, 0xA513DFA7A5EFA8D4ull },
++#undef WMV_AT
++};
++
++static struct WmvSite {
++    uint32_t eip, consts;
++    int kind;
++} g_site[2 * WMV_KINDS];
++static unsigned g_nsite;
++
++static bool mapped(const NcVm *vm, uint32_t va, uint64_t len)
++{
++    if (!len || va + len > 0x100000000ull) {
++        return false;
++    }
++    for (uint64_t a = va & ~(uint32_t)(NC_PAGE - 1); a < va + len; a += NC_PAGE) {
++        if (nc_vm_phys(vm, (uint32_t)a) == UINT32_MAX) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static uint64_t fnv(const uint8_t *p, uint32_t n)
++{
++    uint64_t h = 0xCBF29CE484222325ull;
++    for (uint32_t i = 0; i < n; i++) {
++        h = (h ^ p[i]) * 0x100000001B3ull;
++    }
++    return h;
++}
++
++static bool hash_is(const NcVm *vm, uint32_t va, uint32_t n, uint64_t hash)
++{
++    return mapped(vm, va, n) && fnv(nc_vm_host(vm, va), n) == hash;
++}
++
++static bool wmv_on(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char *e = getenv("XBASED_WMV");
++        on = !e || strcmp(e, "0") != 0;
++    }
++    return on;
++}
++
++/* How each starts. */
++static bool starts(const uint8_t *p, int kind)
++{
++    static const uint8_t k_start[WMV_KINDS][6] = {
++        [WMV_INTER] = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0xB0 },
++        [WMV_INTRA] = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x14 },
++        [WMV_COEFS] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x14 },
++        [WMV_PUT] = { 0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x2C },
++        [WMV_88] = { 0x55, 0x8D, 0x6C, 0x24, 0x94, 0x81 },
++        [WMV_84] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x18 },
++        [WMV_48] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x2C },
++        [WMV_MC] = { 0x55, 0x8B, 0xEC, 0x53, 0x56, 0x57 },
++        [WMV_MC_DOWN] = { 0x55, 0x8B, 0xEC, 0x53, 0x56, 0x57 },
++        [WMV_MC_ADD] = { 0x55, 0x8B, 0xEC, 0x53, 0x33, 0xC0 },
++        [WMV_MC_ADD_DOWN] = { 0x55, 0x8B, 0xEC, 0x53, 0x33, 0xC0 },
++    };
++    return !memcmp(p, k_start[kind], sizeof(k_start[kind]));
++}
++
++static bool is_kind(const NcVm *vm, uint32_t eip, int kind, uint32_t *consts)
++{
++    const uint32_t size = k_wmv[kind].size;
++    uint8_t code[0x682];
++    *consts = 0;
++    if (!mapped(vm, eip, size) || !starts(nc_vm_host(vm, eip), kind)) {
++        return false;
++    }
++    memcpy(code, nc_vm_host(vm, eip), size);
++    if (k_wmv[kind].ref) {
++        const uint32_t c = nc_rd32(code + k_wmv[kind].ref) - k_wmv[kind].at, n = k_consts[k_wmv[kind].set].size;
++        for (uint32_t i = 0; i + 4 <= size;) {
++            const uint32_t v = nc_rd32(code + i) - c;
++            if (v < n) {
++                nc_wr32(code + i, v);
++                i += 4;
++            } else {
++                i++;
++            }
++        }
++        if (!hash_is(vm, c, n, k_consts[k_wmv[kind].set].hash)) {
++            return false;
++        }
++        *consts = c;
++    }
++    if (fnv(code, size) != k_wmv[kind].hash) {
++        return false;
++    }
++    for (unsigned i = 0; i < sizeof(k_calls) / sizeof(k_calls[0]); i++) {
++        uint32_t other;
++        const uint32_t at = eip + (uint32_t)k_calls[i].at;
++        if (k_calls[i].from == kind && !(k_calls[i].to < 0 ? hash_is(vm, at, k_calls[i].size, k_calls[i].hash)
++                                                           : is_kind(vm, at, k_calls[i].to, &other))) {
++            return false;
++        }
++    }
++    return true;
++}
++
++bool nc_wmv_is_site(const NcVm *vm, uint32_t eip)
++{
++    if (*(const uint8_t *)nc_vm_host(vm, eip) != 0x55 || !wmv_on()) {
++        return false;
++    }
++    for (int kind = 0; kind < WMV_KINDS; kind++) {
++        uint32_t consts;
++        if (!is_kind(vm, eip, kind, &consts)) {
++            continue;
++        }
++        unsigned i = 0;
++        while (i < g_nsite && g_site[i].eip != eip) {
++            i++;
++        }
++        if (i == sizeof(g_site) / sizeof(g_site[0])) {
++            return false;
++        }
++        if (i == g_nsite) {
++            if (!g_nsite) {
++                nc_log("xbased-native", "wmv: the movie player's decoder is native (from %08x)", eip);
++            }
++            g_nsite++;
++        }
++        g_site[i] = (struct WmvSite){ eip, consts, kind };
++        return true;
++    }
++    return false;
++}
++
++static uint8_t *at(const NcVm *vm, uint32_t va)
++{
++    return nc_vm_host(vm, va);
++}
++
++/* The stream and what goes with it */
++struct WmvIn {
++    WmvMem m;
++    WmvBits b;
++    WmvEsc e;
++};
++
++static bool in_from(struct WmvIn *in, const NcVm *vm, uint32_t stream, uint32_t tab, uint32_t run, uint32_t level)
++{
++    if (!mapped(vm, stream, 12) || !mapped(vm, tab, 36) || !mapped(vm, run, 4) || !mapped(vm, level, 4)) {
++        return false;
++    }
++    in->m = (WmvMem){ at(vm, 0), vm->pte, NC_PTE_VALID, { ~0u, ~0u, ~0u }, false };
++    memcpy(&in->b, at(vm, stream), 12);
++    in->e = (WmvEsc){ nc_vm_rd32(vm, run), nc_vm_rd32(vm, level) };
++    return (uint32_t)in->b.n <= 32 && in->e.run <= 16 && in->e.level <= 16;
++}
++
++static void in_to(const struct WmvIn *in, NcVm *vm, uint32_t stream, uint32_t run, uint32_t level)
++{
++    memcpy(at(vm, stream), &in->b, 12);
++    nc_vm_wr32(vm, run, in->e.run);
++    nc_vm_wr32(vm, level, in->e.level);
++}
++
++/* The function with its arguments a; false: something isn't as it is in a
++ * movie, the title's code does it (from its start: nothing it reads changed). */
++static __attribute__((hot, flatten)) bool wmv_run(NcVm *vm, NcFrame *f, const struct WmvSite *site, const uint32_t *a)
++{
++    const int kind = site->kind;
++    switch (kind) {
++    case WMV_COEFS: {                   /* (stream, quantizer, tables, scan, out, run and level sizes) */
++        struct WmvIn in;
++        uint32_t columns;
++        if (!in_from(&in, vm, a[0], a[2], a[5], a[6]) || !mapped(vm, a[3], 64) || !mapped(vm, a[4], 128)) {
++            return false;
++        }
++        const WmvTab tab = wmv_tab(&in.m, a[2]);
++        if (!wmv_coefs(&in.m, &in.b, a[1], &tab, a[3], at(vm, a[4]), &in.e, &columns)) {
++            return false;
++        }
++        in_to(&in, vm, a[0], a[5], a[6]);
++        nc_frame_set_gpr(f, NC_EAX, columns);
++        return true;
++    }
++    case WMV_INTRA: {
++        /* (stream, picture, its pitch, the first coefficient's scale, quantizer, coded, predicted, corner, left,
++         *  top, the first one's codes, their escape, tables, run and level sizes) */
++        struct WmvIn in;
++        if (a[2] < 8 || a[2] > 0x4000 || !in_from(&in, vm, a[0], a[12], a[13], a[14]) ||
++            !mapped(vm, a[1], a[2] * 7 + 8) || !mapped(vm, a[8], 32) || !mapped(vm, a[9], 32)) {
++            return false;
++        }
++        uint32_t left[8], top[8];
++        memcpy(left, at(vm, a[8]), 32);
++        memcpy(top, at(vm, a[9]), 32);
++        if (!wmv_intra(&in.m, &in.b, at(vm, a[1]), a[2], a[3], a[4], a[5] != 0, a[6] != 0, (int32_t)a[7], left, top,
++                       a[10], a[11], a[12], &in.e, site->consts)) {
++            return false;
++        }
++        memcpy(at(vm, a[8]), left, 32);
++        memcpy(at(vm, a[9]), top, 32);
++        in_to(&in, vm, a[0], a[13], a[14]);
++        return true;
++    }
++    case WMV_INTER: {
++        /* (stream, quantizer, coded, kind, the stream says it, vector, faded, with, tables, x, y, width, height,
++         *  pitch, picture, last picture, run and level sizes) */
++        struct WmvIn in;
++        const int32_t w = (int32_t)a[11], h = (int32_t)a[12];
++        const uint32_t pitch = a[13];
++        if (a[6] || w < 16 || w > 4096 || h < 11 || h > 4096 || pitch < 8 || pitch > 0x4000 || a[9] > 4096 ||
++            a[10] > 4096 || !in_from(&in, vm, a[0], a[8], a[16], a[17]) || !mapped(vm, a[0] + 0x114, 4) ||
++            !mapped(vm, a[5], 2) || !mapped(vm, a[14], pitch * 7 + 8)) {
++            return false;
++        }
++        int8_t v[2];
++        memcpy(v, at(vm, a[5]), 2);
++        const int32_t x = (v[0] + 2 * (int32_t)a[9]) >> 1, y = (v[1] + 2 * (int32_t)a[10]) >> 1;
++        const int32_t y0 = y < 0 ? 0 : y >= h ? h - 1 : y, y1 = y + 8 < 0 ? 0 : y + 8 >= h ? h - 1 : y + 8;
++        if (!mapped(vm, a[15] + (uint32_t)y0 * pitch, (uint32_t)(y1 - y0) * pitch + (uint32_t)w)) {
++            return false;
++        }
++        uint8_t diff[128], patch[9 * 16];
++        const bool coded = a[2] != 0, up = !nc_vm_rd32(vm, a[0] + 0x114);
++        if (coded) {
++            if (!wmv_diff(&in.m, &in.b, diff, a[1], a[3], a[4] != 0, a[8], &in.e, site->consts)) {
++                return false;
++            }
++            in_to(&in, vm, a[0], a[16], a[17]);
++        }
++        uint32_t from_pitch = pitch;
++        const uint8_t *from = wmv_from(patch, at(vm, a[15]), &from_pitch, x, y, w, h);
++        wmv_mc(at(vm, a[14]), pitch, from, from_pitch, v[0] & 1, v[1] & 1, up, coded ? diff : NULL);
++        return true;
++    }
++    case WMV_PUT:                       /* (picture, its pitch, coefficients) */
++        if (a[1] < 8 || a[1] > 0x4000 || !mapped(vm, a[0], a[1] * 7 + 8) || !mapped(vm, a[2], 256)) {
++            return false;
++        }
++        wmv_idct_put(at(vm, a[0]), a[1], at(vm, a[2]));
++        return true;
++    case WMV_88:                        /* (difference, coefficients, columns) */
++        if (!mapped(vm, a[0], 128) || !mapped(vm, a[1], 128)) {
++            return false;
++        }
++        wmv_idct_88(at(vm, a[0]), at(vm, a[1]), a[2]);
++        return true;
++    case WMV_84:                        /* (difference, coefficients, which half) */
++    case WMV_48:
++        if (a[2] > 1 || !mapped(vm, a[0], 128) || !mapped(vm, a[1], 64)) {
++            return false;
++        }
++        if (kind == WMV_84) {
++            wmv_idct_84(at(vm, a[0]) + a[2] * 64, at(vm, a[1]));
++        } else {
++            wmv_idct_48(at(vm, a[0]) + a[2] * 8, at(vm, a[1]));
++        }
++        return true;
++    default: {                          /* (from, its pitch, to, its pitch, half right, half down[, difference]) */
++        const bool add = kind == WMV_MC_ADD || kind == WMV_MC_ADD_DOWN;
++        if (a[1] < 9 || a[1] > 0x4000 || a[3] < 8 || a[3] > 0x4000 || !mapped(vm, a[0], a[1] * 8 + 9) ||
++            !mapped(vm, a[2], a[3] * 7 + 8) || (add && !mapped(vm, a[6], 128))) {
++            return false;
++        }
++        wmv_mc(at(vm, a[2]), a[3], at(vm, a[0]), a[1], a[4] != 0, a[5] != 0, kind == WMV_MC || kind == WMV_MC_ADD,
++               add ? at(vm, a[6]) : NULL);
++        return true;
++    }
++    }
++}
++
++__attribute__((hot)) bool nc_wmv_hook(NcVm *vm, NcFrame *f, uint32_t eip)
++{
++    unsigned i = 0;
++    while (i < g_nsite && g_site[i].eip != eip) {
++        i++;
++    }
++    if (i == g_nsite || !starts(nc_vm_host(vm, eip), g_site[i].kind)) {
++        return false;
++    }
++    const int kind = g_site[i].kind;
++    const uint32_t esp = nc_frame_gpr(f, NC_ESP), n = 4 + 4u * k_wmv[kind].nargs;
++    uint32_t a[1 + 18];
++    if (mapped(vm, esp, n)) {
++        memcpy(a, nc_vm_host(vm, esp), n);
++        if (wmv_run(vm, f, &g_site[i], a + 1)) {
++            if (kind != WMV_84 && kind != WMV_48) {
++                f->ftw = 0;             /* their EMMS */
++            }
++            nc_frame_set_gpr(f, NC_ESP, esp + n);
++            nc_frame_set_eip(f, a[0]);
++            return true;
++        }
++    }
++    nc_frame_bypass_hook(f);
++    return true;
++}
+diff --git a/native/kernel/wmv_px.h b/native/kernel/wmv_px.h
+new file mode 100644
+index 0000000000..f8b4707670
+--- /dev/null
++++ b/native/kernel/wmv_px.h
+@@ -0,0 +1,677 @@
++/*
++ * xbased native core — the inner functions of the XDK's movie player's decoder
++ * (XMV, a WMV variant): the block's coefficients out of the stream, its inverse
++ * transforms, the motion compensation. Each leaves the bytes the title's code
++ * leaves (kernel/wmv.c finds it).
++ */
++#ifndef NATIVE_KERNEL_WMV_PX_H
++#define NATIVE_KERNEL_WMV_PX_H
++
++#include "native/kernel/bink_px.h"      /* its vectors */
++
++typedef int16_t WmvH8 __attribute__((vector_size(16)));
++typedef uint16_t WmvU8 __attribute__((vector_size(16)));
++typedef int16_t WmvH4 __attribute__((vector_size(8)));
++typedef uint8_t WmvB8 __attribute__((vector_size(8)));
++
++static inline BinkV wmv_sar(BinkV a, int n)
++{
++    return (BinkV)((BinkS)a >> n);
++}
++
++/* a value's low half with its sign */
++static inline BinkV wmv_low(BinkV a)
++{
++    return wmv_sar(a << 16, 16);
++}
++
++/* an MMX pack: signed, to 16 bits */
++static inline WmvH8 wmv_pack(BinkV a, BinkV b)
++{
++#if defined(__aarch64__)
++    return (WmvH8)vqmovn_high_s32(vqmovn_s32((int32x4_t)a), (int32x4_t)b);
++#else
++    WmvH8 r;
++    for (unsigned i = 0; i < 8; i++) {
++        const int32_t v = (int32_t)(i < 4 ? a[i] : b[i - 4]);
++        r[i] = (int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : v);
++    }
++    return r;
++#endif
++}
++
++/* ... and to bytes */
++static inline WmvB8 wmv_bytes(WmvH8 a)
++{
++#if defined(__aarch64__)
++    return (WmvB8)vqmovun_s16((int16x8_t)a);
++#else
++    WmvB8 r;
++    for (unsigned i = 0; i < 8; i++) {
++        r[i] = bink_byte(a[i]);
++    }
++    return r;
++#endif
++}
++
++/* (the low halves alone) */
++static inline WmvH8 wmv_cut(BinkV a, BinkV b)
++{
++    return __builtin_shufflevector((WmvH8)a, (WmvH8)b, 0, 2, 4, 6, 8, 10, 12, 14);
++}
++
++static inline BinkV wmv_wide(const uint8_t *p)
++{
++    WmvH4 h;
++    memcpy(&h, p, sizeof(h));
++    return (BinkV)__builtin_convertvector(h, BinkS);
++}
++
++/* Eight points, MPEG's: the first pass (second false) or the second. wrap:
++ * the MMX code's, whose sums of two inputs keep 16 bits. */
++static inline void wmv_idct8(BinkV b[8], bool second, bool wrap)
++{
++    const uint32_t r = second ? 4 : 0;
++    const int cut = second ? 3 : 0, up = second ? 8 : 11, down = second ? 14 : 8;
++    const BinkV s17 = b[1] + b[7], s35 = b[3] + b[5], s26 = b[2] + b[6];
++    const BinkV u = (wrap ? wmv_low(s17) : s17) * 565u + r, v = (wrap ? wmv_low(s35) : s35) * 2408u + r;
++    const BinkV w = (wrap ? wmv_low(s26) : s26) * 1108u + r;
++    BinkV x4 = wmv_sar(u + b[1] * 2276u, cut), x5 = wmv_sar(u - b[7] * 3406u, cut);
++    BinkV x6 = wmv_sar(v - b[5] * 799u, cut), x7 = wmv_sar(v - b[3] * 4017u, cut);
++    BinkV x2 = wmv_sar(w - b[6] * 3784u, cut), x3 = wmv_sar(w + b[2] * 1568u, cut);
++    BinkV x0 = (b[0] << up) + (second ? 8192u : 128u), x1 = b[4] << up, x8 = x0 + x1;
++    x0 -= x1;
++    x1 = x4 + x6;
++    x4 -= x6;
++    x6 = x5 + x7;
++    x5 -= x7;
++    x7 = x8 + x3;
++    x8 -= x3;
++    x3 = x0 + x2;
++    x0 -= x2;
++    x2 = wmv_sar((x4 + x5) * 181u + 128u, 8);
++    x4 = wmv_sar((x4 - x5) * 181u + 128u, 8);
++    b[0] = wmv_sar(x7 + x1, down);
++    b[1] = wmv_sar(x3 + x2, down);
++    b[2] = wmv_sar(x0 + x4, down);
++    b[3] = wmv_sar(x8 + x6, down);
++    b[4] = wmv_sar(x8 - x6, down);
++    b[5] = wmv_sar(x0 - x4, down);
++    b[6] = wmv_sar(x3 - x2, down);
++    b[7] = wmv_sar(x7 - x1, down);
++}
++
++/* Four points. */
++static inline void wmv_idct4(BinkV b[4], uint32_t r, int down)
++{
++    const BinkV a = (b[0] + b[2]) * 1448u + r, c = (b[0] - b[2]) * 1448u + r;
++    const BinkV e = b[1] * 1892u + b[3] * 784u, d = b[1] * 784u - b[3] * 1892u;
++    b[0] = wmv_sar(a + e, down);
++    b[1] = wmv_sar(c + d, down);
++    b[2] = wmv_sar(c - d, down);
++    b[3] = wmv_sar(a - e, down);
++}
++
++/* The first pass's results (m: 4 columns each half, 16 bits kept) as the
++ * second's inputs for 4 of its places. */
++static inline void wmv_cross(BinkV s[8], BinkV m[2][8], unsigned half)
++{
++    memcpy(s, &m[0][half * 4], 64);
++    memcpy(s + 4, &m[1][half * 4], 64);
++    bink_turn(s);
++    bink_turn(s + 4);
++}
++
++static inline BinkV wmv_sat(BinkV a)
++{
++#if defined(__aarch64__)
++    return (BinkV)vmovl_s16(vqmovn_s32((int32x4_t)a));
++#else
++    for (unsigned i = 0; i < 4; i++) {
++        const int32_t v = (int32_t)a[i];
++        a[i] = (uint32_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : v);
++    }
++    return a;
++#endif
++}
++
++/* A block of its own: 64 coefficients of int32 (their low halves), to pixels. */
++static inline void wmv_idct_put(uint8_t *dst, uint32_t pitch, const uint8_t *coef)
++{
++    BinkV m[2][8], s[2][8];
++    for (unsigned h = 0; h < 2; h++) {
++        for (unsigned i = 0; i < 8; i++) {
++            memcpy(&m[h][i], coef + i * 32 + h * 16, 16);
++            m[h][i] = wmv_low(m[h][i]);
++        }
++        wmv_idct8(m[h], false, true);
++        for (unsigned i = 0; i < 8; i++) {
++            m[h][i] = wmv_sat(m[h][i]);
++        }
++    }
++    for (unsigned h = 0; h < 2; h++) {
++        wmv_cross(s[h], m, h);
++        wmv_idct8(s[h], true, true);
++    }
++    for (unsigned i = 0; i < 8; i++) {
++        const WmvB8 px = wmv_bytes(wmv_pack(s[0][i], s[1][i]));
++        memcpy(dst + i * pitch, &px, 8);
++    }
++}
++
++/* A difference's: 64 of int16, to 64 of int16. ac: a bit per column with more
++ * than its first coefficient (looked at by pairs). */
++static inline void wmv_idct_88(uint8_t *dst, const uint8_t *coef, uint32_t ac)
++{
++    BinkV m[2][8], s[2][8];
++    for (unsigned h = 0; h < 2; h++, ac >>= 4) {
++        const BinkV dc = wmv_low(wmv_wide(coef + h * 8) << 3);
++        if (ac & 15) {
++            for (unsigned i = 0; i < 8; i++) {
++                m[h][i] = wmv_wide(coef + i * 16 + h * 8);
++            }
++            wmv_idct8(m[h], false, true);
++            const uint32_t a = ac & 3 ? ~0u : 0, b = ac & 12 ? ~0u : 0;
++            const BinkV full = { a, a, b, b };
++            for (unsigned i = 0; i < 8; i++) {
++                m[h][i] = (wmv_sat(m[h][i]) & full) | (dc & ~full);
++            }
++        } else {
++            for (unsigned i = 0; i < 8; i++) {
++                m[h][i] = dc;
++            }
++        }
++    }
++    for (unsigned h = 0; h < 2; h++) {
++        wmv_cross(s[h], m, h);
++        wmv_idct8(s[h], true, true);
++    }
++    for (unsigned i = 0; i < 8; i++) {
++        const WmvH8 r = wmv_pack(s[0][i], s[1][i]);
++        memcpy(dst + i * 16, &r, 16);
++    }
++}
++
++/* Its upper or lower half (dst: that half): 4 rows of 8. */
++static inline void wmv_idct_84(uint8_t *dst, const uint8_t *coef)
++{
++    BinkV b[8];
++    for (unsigned r = 0; r < 4; r++) {
++        b[r] = wmv_wide(coef + r * 16);
++        b[4 + r] = wmv_wide(coef + r * 16 + 8);
++    }
++    bink_turn(b);
++    bink_turn(b + 4);
++    wmv_idct8(b, false, false);
++    bink_turn(b);
++    bink_turn(b + 4);
++    for (unsigned i = 0; i < 8; i++) {
++        b[i] = wmv_low(b[i]);
++    }
++    wmv_idct4(b, 0x8000, 16);
++    wmv_idct4(b + 4, 0x8000, 16);
++    for (unsigned r = 0; r < 4; r++) {
++        const WmvH8 v = wmv_cut(b[r], b[4 + r]);
++        memcpy(dst + r * 16, &v, 16);
++    }
++}
++
++/* Its left or right half (dst: that half, 16 bytes a row): 8 rows of 4. */
++static inline void wmv_idct_48(uint8_t *dst, const uint8_t *coef)
++{
++    BinkV b[8];
++    for (unsigned h = 0; h < 8; h += 4) {
++        for (unsigned r = 0; r < 4; r++) {
++            b[h + r] = wmv_wide(coef + (h + r) * 8);
++        }
++        bink_turn(b + h);
++        wmv_idct4(b + h, 0x40, 7);
++        bink_turn(b + h);
++        for (unsigned r = 0; r < 4; r++) {
++            b[h + r] = wmv_low(b[h + r]);
++        }
++    }
++    wmv_idct8(b, true, false);
++    for (unsigned r = 0; r < 8; r++) {
++        const WmvH8 v = wmv_cut(b[r], b[r]);
++        memcpy(dst + r * 16, &v, 8);
++    }
++}
++
++/* ---- motion compensation: 8x8 from src, half a pixel to the right (hx), down
++ * (hy); up: halves rounded up. res: 64 of int16 added, or NULL. */
++static inline WmvU8 wmv_px(const uint8_t *p)
++{
++    WmvB8 b;
++    memcpy(&b, p, 8);
++    return __builtin_convertvector(b, WmvU8);
++}
++
++/* the average of two, halves up or down */
++static inline WmvB8 wmv_avg(WmvB8 a, WmvB8 b, bool up)
++{
++#if defined(__aarch64__)
++    return (WmvB8)(up ? vrhadd_u8((uint8x8_t)a, (uint8x8_t)b) : vhadd_u8((uint8x8_t)a, (uint8x8_t)b));
++#else
++    const uint16_t one = up ? 1 : 0;
++    return __builtin_convertvector((__builtin_convertvector(a, WmvU8) + __builtin_convertvector(b, WmvU8) + one) >> 1,
++                                   WmvB8);
++#endif
++}
++
++static inline WmvB8 wmv_8(const uint8_t *p)
++{
++    WmvB8 b;
++    memcpy(&b, p, 8);
++    return b;
++}
++
++static inline void wmv_mc_put(uint8_t *dst, WmvB8 px, const uint8_t *res)
++{
++    if (res) {
++        WmvU8 r;
++        memcpy(&r, res, 16);
++        px = wmv_bytes((WmvH8)(__builtin_convertvector(px, WmvU8) + r));
++    }
++    memcpy(dst, &px, 8);
++}
++
++static inline __attribute__((always_inline)) void wmv_mc_as(uint8_t *dst, uint32_t dpitch, const uint8_t *src,
++                                                            uint32_t spitch, unsigned how, bool up, const uint8_t *res)
++{
++    const uint16_t two = up ? 2 : 1;
++    WmvB8 a = wmv_8(src);
++    WmvU8 w = how == 3 ? wmv_px(src) + wmv_px(src + 1) : (WmvU8){ 0 };
++    for (unsigned i = 0; i < 8; i++) {
++        const uint8_t *n = src + spitch;
++        if (how == 0) {
++            wmv_mc_put(dst, wmv_8(src), res);
++        } else if (how == 1) {
++            wmv_mc_put(dst, wmv_avg(wmv_8(src), wmv_8(src + 1), up), res);
++        } else if (how == 2) {
++            const WmvB8 b = wmv_8(n);
++            wmv_mc_put(dst, wmv_avg(a, b, up), res);
++            a = b;
++        } else {
++            const WmvU8 b = wmv_px(n) + wmv_px(n + 1);
++            wmv_mc_put(dst, __builtin_convertvector((w + b + two) >> 2, WmvB8), res);
++            w = b;
++        }
++        dst += dpitch;
++        src = n;
++        res = res ? res + 16 : NULL;
++    }
++}
++
++static inline void wmv_mc(uint8_t *dst, uint32_t dpitch, const uint8_t *src, uint32_t spitch, bool hx, bool hy,
++                          bool up, const uint8_t *res)
++{
++    switch ((hx ? 1 : 0) | (hy ? 2 : 0)) {
++    case 0: wmv_mc_as(dst, dpitch, src, spitch, 0, up, res); break;
++    case 1: wmv_mc_as(dst, dpitch, src, spitch, 1, up, res); break;
++    case 2: wmv_mc_as(dst, dpitch, src, spitch, 2, up, res); break;
++    default: wmv_mc_as(dst, dpitch, src, spitch, 3, up, res); break;
++    }
++}
++
++/* Pixel (x, y) of the last picture (w by h) and the 8x8 from there with one more
++ * column and row, its border's pixels going on outside of it: where they are,
++ * and their pitch. patch: room for them (9 rows of 16), used at the border. */
++static inline const uint8_t *wmv_from(uint8_t *patch, const uint8_t *pic, uint32_t *pitch, int32_t x, int32_t y,
++                                      int32_t w, int32_t h)
++{
++    if (x >= 1 && y >= 1 && x + 15 <= w && y + 10 <= h) {       /* (as the title has it) */
++        return pic + (uint32_t)y * *pitch + (uint32_t)x;
++    }
++    for (int32_t i = 0; i < 9; i++) {
++        const int32_t r = y + i < 0 ? 0 : y + i >= h ? h - 1 : y + i;
++        for (int32_t k = 0; k < 9; k++) {
++            patch[i * 16 + k] = pic[(uint32_t)r * *pitch + (uint32_t)(x + k < 0 ? 0 : x + k >= w ? w - 1 : x + k)];
++        }
++    }
++    *pitch = 16;
++    return patch;
++}
++
++/* ---- a block's coefficients: runs and levels by variable-length codes */
++
++typedef struct WmvMem {
++    const uint8_t *base;                    /* guest address 0 */
++    const uint32_t *pages;                  /* a word per page, with this bit if it's there */
++    uint32_t there;
++    uint32_t page[3];                       /* the last ones that were, by use */
++    bool bad;                               /* something wasn't: nothing to be kept */
++} WmvMem;
++
++static inline const uint8_t *wmv_at(WmvMem *m, unsigned use, uint32_t va, uint32_t n)
++{
++    static const uint8_t none[8];
++    if (__builtin_expect(va >> 12 != m->page[use] || (va & 4095) + n > 4096, 0)) {
++        if (!(m->pages[va >> 12] & m->there) || !(m->pages[(va + n - 1) >> 12] & m->there)) {
++            m->bad = true;
++            return none;
++        }
++        m->page[use] = va >> 12;
++    }
++    return m->base + va;
++}
++
++static inline uint32_t wmv_u32(WmvMem *m, unsigned use, uint32_t va)
++{
++    uint32_t v;
++    memcpy(&v, wmv_at(m, use, va, 4), 4);
++    return v;
++}
++
++static inline uint32_t wmv_u16(WmvMem *m, unsigned use, uint32_t va)
++{
++    uint16_t v;
++    memcpy(&v, wmv_at(m, use, va, 2), 2);
++    return v;
++}
++
++static inline uint32_t wmv_u8(WmvMem *m, unsigned use, uint32_t va)
++{
++    return *wmv_at(m, use, va, 1);
++}
++
++typedef struct WmvBits {        /* the title's: a word, how many of its bits are left, the next's address */
++    uint32_t w;
++    int32_t n;
++    uint32_t p;
++} WmvBits;
++
++static inline void wmv_next(WmvMem *m, WmvBits *b)
++{
++    b->w = wmv_u32(m, 0, b->p);
++    b->p += 4;
++}
++
++static inline uint32_t wmv_bit(WmvMem *m, WmvBits *b)
++{
++    if (!b->n) {
++        wmv_next(m, b);
++        b->n = 32;
++    }
++    b->n--;
++    return b->w >> (b->n & 31) & 1;
++}
++
++static inline uint32_t wmv_bits(WmvMem *m, WmvBits *b, uint32_t k)
++{
++    if (k <= (uint32_t)b->n) {
++        b->n -= (int32_t)k;
++        return (b->w >> (b->n & 31)) & (0xFFFFFFFFu >> ((32 - k) & 31));
++    }
++    const uint32_t n = (uint32_t)b->n, high = n ? (0xFFFFFFFFu >> ((32 - n) & 31)) & b->w : 0;
++    k -= n;
++    wmv_next(m, b);
++    b->n = (int32_t)(32 - k);
++    return b->w >> ((32 - k) & 31) | high << (k & 31);
++}
++
++static inline uint32_t wmv_code(WmvMem *m, WmvBits *b, uint32_t t)
++{
++    uint32_t c = wmv_u16(m, 1, t) & 15;
++    for (;;) {
++        if (b->n <= 0) {
++            wmv_next(m, b);
++            b->n += 32;
++        }
++        uint32_t v;
++        if (b->n >= (int32_t)c) {
++            v = b->w >> ((b->n - (int32_t)c) & 31);
++        } else {
++            v = (b->w << 16 | wmv_u16(m, 0, b->p + 2)) >> ((b->n - (int32_t)c + 16) & 31);
++        }
++        v = v << ((32 - c) & 31) >> ((32 - c) & 31);
++        t += (v + 1) * 2;
++        const uint32_t e = wmv_u16(m, 1, t);
++        if (e & 15) {
++            b->n -= (int32_t)(e & 15);
++            if (b->n <= 0) {
++                wmv_next(m, b);
++                b->n += 32;
++            }
++            return e >> 4;
++        }
++        if (m->bad) {
++            return 0;
++        }
++        t += (e >> 4) * 2;          /* a table for the longer ones */
++        const uint32_t next = wmv_u16(m, 1, t);
++        b->n -= (int32_t)(next >> 4);
++        c = next & 15;
++    }
++}
++
++/* The title's record of a block's kind: codes, the escape's number, the first
++ * of the last ones, runs, the longest runs by level, levels, the highest
++ * levels by run. */
++typedef struct WmvTab {
++    uint32_t t[9];
++} WmvTab;
++
++static inline WmvTab wmv_tab(WmvMem *m, uint32_t va)
++{
++    WmvTab t;
++    for (unsigned i = 0; i < 9; i++) {
++        t.t[i] = wmv_u32(m, 2, va + i * 4);
++    }
++    return t;
++}
++
++typedef struct WmvEsc {         /* an escape's sizes: 0 and then as the stream has them */
++    uint32_t run, level;
++} WmvEsc;
++
++/* The next run and level; whether it's the block's last (or m->bad). */
++static inline bool wmv_next_level(WmvMem *m, WmvBits *b, const WmvTab *tab, uint32_t quant, WmvEsc *e, uint32_t *prun,
++                                  int32_t *plevel)
++{
++    const uint32_t *t = tab->t;
++    uint32_t s = wmv_code(m, b, t[0]), run;
++    int32_t level;
++    bool last, neg;
++    unsigned how = 0;
++    if (m->bad) {
++        return true;
++    }
++    if (s == t[1]) {
++        how = wmv_bit(m, b) ? 1 : wmv_bit(m, b) ? 2 : 3;
++        if (how == 3) {                             /* both as they are */
++            last = wmv_bit(m, b);
++            if (!e->run) {
++                uint32_t lb;
++                if (quant < 8) {
++                    lb = wmv_bits(m, b, 3);
++                    if (!lb) {
++                        lb = wmv_bit(m, b) + 8;
++                    }
++                } else {
++                    for (lb = 1; lb < 7 && !wmv_bit(m, b); lb++) {
++                    }
++                    lb++;
++                }
++                e->level = lb;
++                e->run = wmv_bits(m, b, 2) + 3;
++            }
++            *prun = wmv_bits(m, b, e->run);
++            neg = wmv_bit(m, b);
++            level = (int32_t)wmv_bits(m, b, e->level);
++            *plevel = neg ? -level : level;
++            return last;
++        }
++        s = wmv_code(m, b, t[0]);
++    }
++    run = wmv_u8(m, 2, t[3] + s);
++    level = (int8_t)wmv_u8(m, 2, t[6] + s);
++    last = s >= t[2];
++    if (how == 1) {                                 /* a higher level */
++        level += (int32_t)wmv_u8(m, 2, t[last ? 8 : 7] + run);
++    } else if (how == 2) {                          /* a longer run */
++        run += wmv_u8(m, 2, t[last ? 5 : 4] + (uint32_t)level) + 1;
++    }
++    neg = wmv_bit(m, b);
++    *prun = run;
++    *plevel = neg ? -level : level;
++    return last;
++}
++
++static inline uint32_t wmv_dequant(int32_t level, uint32_t quant)
++{
++    const uint32_t odd = quant & 1 ? quant : quant - 1;
++    return quant * 2 * (uint32_t)level + (level > 0 ? odd : 0u - odd);
++}
++
++/* A difference's coefficients. scan: 64 places. False: something isn't as it
++ * has to be, only coef (128 bytes) was written. */
++static inline bool wmv_coefs(WmvMem *m, WmvBits *bits, uint32_t quant, const WmvTab *tab, uint32_t scan, uint8_t *coef,
++                             WmvEsc *esc, uint32_t *columns)
++{
++    WmvBits b = *bits;
++    WmvEsc e = *esc;
++    uint32_t pos = 0, ac = 0;
++    bool last;
++    memset(coef, 0, 128);
++    do {
++        uint32_t run;
++        int32_t level;
++        last = wmv_next_level(m, &b, tab, quant, &e, &run, &level);
++        if (m->bad) {
++            return false;
++        }
++        pos += run;
++        pos = pos > 63 ? 63 : pos;
++        const uint32_t at = wmv_u8(m, 2, scan + pos);
++        if (m->bad || at > 63) {
++            return false;
++        }
++        ac |= at > 7 ? 1u << (at & 7) : 0;
++        const int16_t c = (int16_t)wmv_dequant(level, quant);
++        memcpy(coef + at * 2, &c, 2);
++        pos++;
++    } while (!last);
++    *bits = b;
++    *esc = e;
++    *columns = ac;
++    return true;
++}
++
++/* ---- blocks. scans: the title's scan tables, one after the other */
++enum { WMV_SCAN_ACROSS = 0, WMV_SCAN_DOWN = 0x40, WMV_SCAN_INTRA = 0x80, WMV_SCAN_INTER = 0xC0, WMV_SCAN_84 = 0x100,
++       WMV_SCAN_48 = 0x124, WMV_SCANS = 0x148 };
++
++/* One of its own, its first row and column predicted: left and top are its
++ * neighbours' (8 of int32 each), corner the first of the one between. codes,
++ * esc_dc: the first coefficient's codes and their escape. False: nothing
++ * written. */
++static inline bool wmv_intra(WmvMem *m, WmvBits *bits, uint8_t *dst, uint32_t pitch, uint32_t scale, uint32_t quant,
++                             bool coded, bool predict, int32_t corner, uint32_t *left, uint32_t *top, uint32_t codes,
++                             uint32_t esc_dc, uint32_t tab, WmvEsc *esc, uint32_t scans)
++{
++    WmvBits b = *bits;
++    WmvEsc e = *esc;
++    uint32_t l[8] = { 0 }, t[8] = { 0 }, coef[64] = { 0 };
++    const int32_t dl = (int32_t)((uint32_t)corner - left[0]), dt = (int32_t)((uint32_t)corner - top[0]);
++    const bool from_top = (int32_t)(dl < 0 ? 0u - (uint32_t)dl : (uint32_t)dl) <=
++                          (int32_t)(dt < 0 ? 0u - (uint32_t)dt : (uint32_t)dt);
++    uint32_t dc = wmv_code(m, &b, codes);
++    if (dc == esc_dc) {
++        dc = wmv_bits(m, &b, 8);
++    }
++    if (dc && wmv_bit(m, &b)) {
++        dc = 0u - dc;
++    }
++    if (predict) {
++        memcpy(from_top ? t : l, from_top ? top : left, 32);
++        scans += from_top ? WMV_SCAN_DOWN : WMV_SCAN_ACROSS;
++    } else {
++        scans += WMV_SCAN_INTRA;
++    }
++    dc += from_top ? top[0] : left[0];
++    l[0] = t[0] = dc;
++    if (coded) {
++        const WmvTab tb = wmv_tab(m, tab);
++        uint32_t pos = 1;
++        bool last;
++        do {
++            uint32_t run;
++            int32_t level;
++            last = wmv_next_level(m, &b, &tb, quant, &e, &run, &level);
++            if (m->bad) {
++                return false;
++            }
++            pos += run;
++            pos = pos > 63 ? 63 : pos;
++            const uint32_t at = wmv_u8(m, 2, scans + pos);
++            if (m->bad || at > 63) {
++                return false;
++            }
++            if (at < 8) {
++                t[at] += (uint32_t)level;
++            } else if (!(at & 7)) {
++                l[at >> 3] += (uint32_t)level;
++            } else {
++                coef[at] = wmv_dequant(level, quant);
++            }
++            pos++;
++        } while (!last);
++    }
++    if (m->bad) {
++        return false;
++    }
++    coef[0] = dc * scale;
++    for (unsigned i = 1; i < 8; i++) {
++        coef[i] = t[i] ? wmv_dequant((int32_t)t[i], quant) : 0;
++        coef[i * 8] = l[i] ? wmv_dequant((int32_t)l[i], quant) : 0;
++    }
++    memcpy(left, l, 32);
++    memcpy(top, t, 32);
++    *bits = b;
++    *esc = e;
++    wmv_idct_put(dst, pitch, (const uint8_t *)coef);
++    return true;
++}
++
++/* The difference of one from the last picture: 64 of int16. kind: 0 whole, 1 an
++ * upper and a lower half, 2 a left and a right one; ask: the stream says it. */
++static inline bool wmv_diff(WmvMem *m, WmvBits *bits, uint8_t *diff, uint32_t quant, uint32_t kind, bool ask,
++                            uint32_t tab, WmvEsc *esc, uint32_t scans)
++{
++    uint8_t coef[128];
++    WmvBits b = *bits;
++    WmvEsc e = *esc;
++    uint32_t columns;
++    const WmvTab tb = wmv_tab(m, tab);
++    if (ask) {
++        kind = wmv_bit(m, &b) ? wmv_bit(m, &b) + 1 : 0;
++    }
++    if (!kind) {
++        if (!wmv_coefs(m, &b, quant, &tb, scans + WMV_SCAN_INTER, coef, &e, &columns)) {
++            return false;
++        }
++        wmv_idct_88(diff, coef, columns);
++    } else {
++        const bool first = wmv_bit(m, &b), second = !first || !wmv_bit(m, &b);
++        memset(diff, 0, 128);
++        for (unsigned half = 0; half < 2; half++) {
++            if (!(half ? second : first)) {
++                continue;
++            }
++            if (!wmv_coefs(m, &b, quant, &tb, scans + (kind == 1 ? WMV_SCAN_84 : WMV_SCAN_48), coef, &e, &columns)) {
++                return false;
++            }
++            if (kind == 1) {
++                wmv_idct_84(diff + half * 64, coef);
++            } else {
++                wmv_idct_48(diff + half * 8, coef);
++            }
++        }
++    }
++    *bits = b;
++    *esc = e;
++    return true;
++}
++
++#endif

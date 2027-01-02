@@ -1,0 +1,228 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Let the player choose the title's sound effects program or a plain mix
+
+The program is what gives a title its reverb. It takes most of a CPU core on an
+RK3326. dspfx=0, or the switch in the menu's audio settings, uses the voices'
+own mix instead.
+
+---
+ native/app/ui/config_doc.c    |  1 +
+ native/app/ui/dash.c          |  2 +-
+ native/app/ui/dash_settings.c |  1 +
+ native/app/ui/i18n_strings.h  |  2 ++
+ native/app/win_main.c         |  6 +++++-
+ native/core/options.c         |  4 ++++
+ native/core/options.h         |  2 ++
+ native/dev/apu/apu.c          | 10 ++++++++++
+ native/dev/apu/apu_base.h     |  1 +
+ native/dev/apu/dsp/gp_ep.c    | 13 +++++++++++--
+ 10 files changed, 38 insertions(+), 4 deletions(-)
+
+diff --git a/native/app/ui/config_doc.c b/native/app/ui/config_doc.c
+index 0059d33d1b..77d5050aac 100644
+--- a/native/app/ui/config_doc.c
++++ b/native/app/ui/config_doc.c
+@@ -74,6 +74,7 @@ static const CfgDoc k_docs[] = {
+               "games"},
+     {"audio.device", "Output device: the name Settings shows for it (empty: the system's default)"},
+     {"volume", "Volume: percent, 0 to 200"},
++    {"dspfx", "the game's own sound effects program (reverb): 1 on, 0 off (much faster)"},
+     {"mutebg", "Mute in background: 1 silences the game while its window isn't in front, 0 doesn't"},
+     {"soundtracks", "Custom soundtracks: a folder of music the games get as the console's soundtracks (empty: off)"},
+     /* controls */
+diff --git a/native/app/ui/dash.c b/native/app/ui/dash.c
+index 5a9aea064e..7c8304395e 100644
+--- a/native/app/ui/dash.c
++++ b/native/app/ui/dash.c
+@@ -2316,7 +2316,7 @@ static const struct {
+     {S_AUDIO_DEVICE, S_H_AUDIO_DEVICE, HELP_NOW}, {S_VOICE_MIC, S_H_VOICE_MIC, HELP_NOW},
+     {S_VOICE_OUT, S_H_VOICE_OUT, HELP_NOW}, {S_VOICE_VOLUME, S_H_VOICE_VOLUME, HELP_NOW},
+     {S_MAXFPS, S_H_MAXFPS, HELP_ON_RESUME}, {S_AUDIO_OUTPUT, S_H_AUDIO_OUT, HELP_NEXT_START},
+-    {S_VOLUME, S_H_VOLUME, HELP_ON_RESUME}, {S_MUTE_BG, S_H_MUTE_BG, HELP_ON_RESUME},
++    {S_VOLUME, S_H_VOLUME, HELP_ON_RESUME}, {S_DSPFX, S_H_DSPFX, HELP_ON_RESUME}, {S_MUTE_BG, S_H_MUTE_BG, HELP_ON_RESUME},
+     {S_UI_SOUNDS, S_H_UI_SOUNDS, HELP_NOW}, {S_CONSOLE_LANG, S_H_CONSOLE_LANG, HELP_NEXT_START},
+     {S_WIDESCREEN, S_H_WIDESCREEN, HELP_NEXT_START}, {S_P480, S_H_VMODE, HELP_NEXT_START},
+     {S_P720, S_H_VMODE, HELP_NEXT_START}, {S_I1080, S_H_VMODE, HELP_NEXT_START},
+diff --git a/native/app/ui/dash_settings.c b/native/app/ui/dash_settings.c
+index 10da7b6bda..75541a92a2 100644
+--- a/native/app/ui/dash_settings.c
++++ b/native/app/ui/dash_settings.c
+@@ -637,6 +637,7 @@ static void rows_audio(List *l)
+     opt_sound_device(l, S_AUDIO_DEVICE, "audio.device", NC_SOUND_OUT);
+ #endif
+     opt_int(l, S_VOLUME, "volume", 0, 200, 5, 100, "%");
++    opt_bool(l, S_DSPFX, "dspfx", true, false);
+ #if !defined(XBASED_UWP) && !defined(__ANDROID__)   /* (Android: a game behind another app waits) */
+     opt_bool(l, S_MUTE_BG, "mutebg", true, false);
+ #endif
+diff --git a/native/app/ui/i18n_strings.h b/native/app/ui/i18n_strings.h
+index 299279a654..34c7f9714c 100644
+--- a/native/app/ui/i18n_strings.h
++++ b/native/app/ui/i18n_strings.h
+@@ -184,6 +184,7 @@ X(S_BG_STILL, "Still", "Fijo", "Fixe", "Unbewegt", "Fermo", "Parado", "Непо
+ X(S_BG_DARK, "Dark green", "Verde oscuro", "Vert foncé", "Dunkelgrün", "Verde scuro", "Verde-escuro", "Тёмно-зелёный", "Ciemnozielone", "ダークグリーン", "深绿色", "짙은 초록")
+ X(S_TRANSITIONS, "Transitions in and out of games", "Transiciones al entrar y salir de los juegos", "Transitions à l'entrée et à la sortie des jeux", "Übergänge beim Starten und Verlassen von Spielen", "Transizioni in entrata e in uscita dai giochi", "Transições ao entrar e sair dos jogos", "Переходы при входе в игру и выходе", "Przejścia przy wejściu do gry i wyjściu", "ゲーム開始・終了時のトランジション", "进入和退出游戏时的过渡效果", "게임 시작·종료 전환 효과")
+ X(S_UI_43, "Interface in 4:3", "Interfaz en 4:3", "Interface en 4:3", "Oberfläche in 4:3", "Interfaccia in 4:3", "Interface em 4:3", "Интерфейс 4:3", "Interfejs w 4:3", "4:3のインターフェース", "4:3 界面", "4:3 인터페이스")
++X(S_DSPFX, "Sound effects (reverb)", "Efectos de sonido (reverberación)", "Effets sonores (réverbération)", "Klangeffekte (Hall)", "Effetti sonori (riverbero)", "Efeitos sonoros (reverberação)", "Звуковые эффекты (реверберация)", "Efekty dźwiękowe (pogłos)", "サウンドエフェクト（リバーブ）", "音效（混响）", "사운드 효과 (잔향)")
+ X(S_UI_SOUNDS, "Interface sounds", "Sonidos de la interfaz", "Sons de l'interface", "Oberflächenklänge", "Suoni interfaccia", "Sons da interface", "Звуки интерфейса", "Dźwięki interfejsu", "効果音", "界面音效", "인터페이스 소리")
+ /* controls */
+ X(S_PLAYER, "Player", "Jugador", "Joueur", "Spieler", "Giocatore", "Jogador", "Игрок", "Gracz", "プレイヤー", "玩家", "플레이어")
+@@ -650,6 +651,7 @@ X(S_H_G_HIDE, "Takes the game out of the list. Its file, saves and settings stay
+ X(S_H_G_UNHIDE, "Puts the game back in the list.", "Vuelve a poner el juego en la lista.", "Remet le jeu dans la liste.", "Nimmt das Spiel wieder in die Liste auf.", "Rimette il gioco nell'elenco.", "Coloca o jogo de volta na lista.", "Возвращает игру в список.", "Przywraca grę na listę.", "ゲームを一覧に戻します。", "把游戏放回列表。", "게임을 목록에 다시 넣습니다.")
+ X(S_H_VOLUME_LOUD, "Above 100% the sound is boosted past the game's own levels, and loud parts can crackle or distort.", "Por encima del 100% el sonido se amplifica más allá del nivel del juego, y las partes fuertes pueden crujir o distorsionarse.", "Au-delà de 100 %, le son est amplifié au-dessus du niveau du jeu, et les passages forts peuvent grésiller ou saturer.", "Über 100 % wird der Ton über den Pegel des Spiels hinaus verstärkt, und laute Stellen können knacken oder verzerren.", "Oltre il 100% il suono viene amplificato oltre il livello del gioco, e le parti forti possono gracchiare o distorcere.", "Acima de 100%, o som é amplificado além do nível do jogo, e as partes altas podem chiar ou distorcer.", "Выше 100% звук усиливается сверх уровня игры, и громкие места могут хрипеть или искажаться.", "Powyżej 100% dźwięk jest wzmacniany ponad poziom gry, a głośne fragmenty mogą trzeszczeć lub się zniekształcać.", "100%を超えると音がゲーム本来の音量より増幅され、大きな音が割れたり歪んだりすることがあります。", "超过 100% 时，声音会被放大到超出游戏本身的音量，响亮的部分可能会破音或失真。", "100%를 넘기면 소리가 게임 본래 음량보다 증폭되어, 큰 소리가 갈라지거나 찌그러질 수 있습니다.")
+ X(S_H_MUTE_BG, "Silences the game while its window isn't in front.", "Silencia el juego mientras su ventana no está delante.", "Coupe le son du jeu quand sa fenêtre n'est pas au premier plan.", "Schaltet das Spiel stumm, solange sein Fenster nicht im Vordergrund ist.", "Silenzia il gioco quando la sua finestra non è in primo piano.", "Silencia o jogo enquanto a janela dele não está na frente.", "Отключает звук игры, пока её окно не на переднем плане.", "Wycisza grę, gdy jej okno nie jest na wierzchu.", "ウィンドウが前面にないときはゲームの音を消します。", "游戏窗口不在前台时静音。", "창이 앞에 있지 않을 때 게임 소리를 끕니다.")
++X(S_H_DSPFX, "The game's own effects program, such as reverb. Off, the game runs faster on small devices.", "El programa de efectos del juego, como la reverberación. Desactivado, el juego va más rápido en dispositivos pequeños.", "Le programme d'effets du jeu, comme la réverbération. Désactivé, le jeu tourne plus vite sur les petits appareils.", "Das Effektprogramm des Spiels, etwa Hall. Aus läuft das Spiel auf kleinen Geräten schneller.", "Il programma di effetti del gioco, come il riverbero. Disattivato, il gioco è più veloce sui dispositivi piccoli.", "O programa de efeitos do jogo, como a reverberação. Desligado, o jogo fica mais rápido em aparelhos pequenos.", "Программа эффектов игры, например реверберация. Без неё игра быстрее на слабых устройствах.", "Program efektów gry, np. pogłos. Po wyłączeniu gra działa szybciej na małych urządzeniach.", "リバーブなどゲーム独自の効果。オフにすると小型機で速くなります。", "游戏自带的效果程序，如混响。关闭后在小型设备上运行更快。", "잔향 등 게임 자체 효과입니다. 끄면 소형 기기에서 더 빨라집니다.")
+ X(S_H_UI_SOUNDS, "The menus' sounds as you move and choose.", "Los sonidos de los menús al moverte y elegir.", "Les sons des menus quand on navigue et choisit.", "Die Klänge der Menüs beim Bewegen und Auswählen.", "I suoni dei menu quando ti sposti e scegli.", "Os sons dos menus ao navegar e escolher.", "Звуки меню при перемещении и выборе.", "Dźwięki menu przy poruszaniu się i wybieraniu.", "メニューの移動や決定のときの音です。", "在菜单中移动和选择时的音效。", "메뉴에서 이동하고 선택할 때 나는 소리입니다.")
+ X(S_H_CONSOLE_LANG, "The language the console tells the games. They use it if they have it.", "El idioma que la consola indica a los juegos. Lo usan si lo tienen.", "La langue que la console indique aux jeux. Ils l'utilisent s'ils l'ont.", "Die Sprache, die die Konsole den Spielen meldet. Sie nutzen sie, wenn sie sie haben.", "La lingua che la console comunica ai giochi. La usano se ce l'hanno.", "O idioma que o console informa aos jogos. Eles usam se tiverem.", "Язык, который консоль сообщает играм. Они используют его, если он у них есть.", "Język, który konsola przekazuje grom. Używają go, jeśli go mają.", "本体がゲームに伝える言語です。ゲームが対応していればその言語になります。", "主机告诉游戏的语言。游戏有该语言时就会使用。", "콘솔이 게임에 알려 주는 언어입니다. 게임에 그 언어가 있으면 사용합니다.")
+ X(S_H_WIDESCREEN, "Tells the games the TV is 16:9. Those that support it draw in widescreen.", "Indica a los juegos que la tele es 16:9. Los que lo admiten dibujan en panorámico.", "Indique aux jeux que le téléviseur est en 16:9. Ceux qui le gèrent passent en écran large.", "Meldet den Spielen einen 16:9-Fernseher. Spiele, die es können, zeichnen im Breitbild.", "Dice ai giochi che la TV è 16:9. Quelli che lo supportano disegnano in widescreen.", "Informa aos jogos que a TV é 16:9. Os que suportam desenham em widescreen.", "Сообщает играм, что телевизор 16:9. Игры с поддержкой рисуют широкоэкранную картинку.", "Informuje gry, że telewizor ma 16:9. Te, które to obsługują, rysują panoramicznie.", "テレビが16:9だとゲームに伝えます。対応ゲームはワイド画面で描きます。", "告诉游戏电视是 16:9。支持的游戏会以宽屏绘制。", "TV가 16:9라고 게임에 알립니다. 지원하는 게임은 와이드로 그립니다.")
+diff --git a/native/app/win_main.c b/native/app/win_main.c
+index 837e484adf..7b10f3f269 100644
+--- a/native/app/win_main.c
++++ b/native/app/win_main.c
+@@ -135,6 +135,7 @@ static void audio_pause(bool on)
+     nc_audio_set_paused(on || g_disc_out);
+ }
+ void nc_audio_set_volume(float v);
++void nc_apu_set_effects(bool on);      /* dev/apu/apu.c */
+ /* native/dev/ohci.c */
+ void nc_dev_ohci_set_pads(unsigned mask);
+ /* native/dev/xid.c (usb.h) */
+@@ -2661,7 +2662,7 @@ static const Config *cfg_base(void)
+     static Config base;
+     static const char *const defs[][2] = {
+         {"aspect", "auto"},  {"overscan", "0"}, {"fxaa", "0"},   {"upscale", "bilinear"}, {"downsample", "0"},
+-        {"vsync", "1"},      {"showfps", "0"},  {"volume", "100"},
++        {"vsync", "1"},      {"showfps", "0"},  {"volume", "100"}, {"dspfx", "1"},
+ #ifdef XBASED_UWP
+         {"mutebg", "0"},
+ #else
+@@ -2752,6 +2753,9 @@ static void apply_cfg(const Config *global, const Config *game, bool sound)
+             g_mute_bg = atoi(v) != 0;
+         }
+ #endif
++        if ((v = cfg_get(c, "dspfx"))) {
++            nc_apu_set_effects(atoi(v) != 0);
++        }
+     }
+     nc_present_set_crop(crop[0], crop[1], crop[2], crop[3]);
+     /* once, the one that wins: the in-game menu applies these each frame,
+diff --git a/native/core/options.c b/native/core/options.c
+index ded03f3c4d..3517145060 100644
+--- a/native/core/options.c
++++ b/native/core/options.c
+@@ -17,6 +17,7 @@
+ #include <string.h>
+ 
+ void nc_audio_set(int setting);     /* dev/apu/out.c */
++void nc_apu_set_effects(bool on);   /* dev/apu/apu.c */
+ 
+ /* The variables the options set for the parts that read them at boot (and
+  * nc_options_apply's), as the process found them: each run's options start
+@@ -184,6 +185,9 @@ bool nc_option(NcOptions *o, const char *arg)
+         nc_kernel_set_audio(setting);
+         nc_audio_set(setting);
+         nc_log("xbased-app", "audio %s", names[setting]);
++    } else if ((v = value(arg, "dspfx="))) {
++        nc_apu_set_effects(atoi(v) != 0);       /* the title's DSP program heard (on by default) */
++        nc_log("xbased-app", "sound effects program %s", atoi(v) ? "on" : "off");
+     } else if ((v = value(arg, "pal60="))) {
+         nc_kernel_set_pal60(atoi(v) != 0);      /* PAL titles at 60 Hz (default) or 50 */
+     } else if ((v = value(arg, "lang="))) {
+diff --git a/native/core/options.h b/native/core/options.h
+index d2c8d12a31..d69561822a 100644
+--- a/native/core/options.h
++++ b/native/core/options.h
+@@ -27,6 +27,8 @@
+  *                    data folder's mu (#533)
+  *   video=FLAGS      the console's video settings (XC_VIDEO_FLAGS, hex)
+  *   avpack=hdtv|standard|svideo|scart   its AV cable
++ *   dspfx=0|1        the title's sound effects program heard (1, the default),
++ *                    or the voices' own mix, which costs far less
+  *   pal60=0|1        PAL titles at 60 Hz (1, the default: PAL-60 on) or 50
+  *   lang=N           its language (XC_LANGUAGE: 1 English ... 9 Portuguese)
+  *   langfixed=1      that language kept on a disc that seems to lack it
+diff --git a/native/dev/apu/apu.c b/native/dev/apu/apu.c
+index f35a9985ed..4b23057767 100644
+--- a/native/dev/apu/apu.c
++++ b/native/dev/apu/apu.c
+@@ -43,6 +43,7 @@ uint32_t g_apu_ram_size;
+ ApuConfig g_apu_config = {
+     .use_dsp = false,
+     .hrtf = true,
++    .effects = true,
+     .volume_limit = 1.0f,
+     .num_workers = 0,
+ };
+@@ -756,6 +757,14 @@ static void *mcpx_apu_frame_thread(void *arg)
+     return NULL;
+ }
+ 
++/* The title's DSP program (reverb, its own routing) heard, or the voices' own
++ * mix (the dspfx= option, the audio settings): the program needs most of a
++ * small core. It applies at once. */
++void nc_apu_set_effects(bool on)
++{
++    __atomic_store_n(&g_apu_config.effects, on, __ATOMIC_RELAXED);
++}
++
+ /* The app's audio settings: the defaults above; NC_APU_DSP=1 runs the GP and
+  * EP frames to completion, NC_APU_HRTF=0 (or the ini's debug.hrtf=0) turns
+  * the 3D voices' filters off, NC_APU_WORKERS=n sets the voice workers (0: by
+@@ -921,6 +930,7 @@ void nc_dev_apu_end(void)
+     /* the options' defaults: a run's NC_APU_* and debug.hrtf are its own */
+     g_apu_config.use_dsp = false;
+     g_apu_config.hrtf = true;
++    __atomic_store_n(&g_apu_config.effects, true, __ATOMIC_RELAXED);
+     g_apu_config.num_workers = 0;
+     g_held_ns = 0;
+     g_held_counted = 0;
+diff --git a/native/dev/apu/apu_base.h b/native/dev/apu/apu_base.h
+index c56d01679c..c14037adfd 100644
+--- a/native/dev/apu/apu_base.h
++++ b/native/dev/apu/apu_base.h
+@@ -207,6 +207,7 @@ static inline void apu_wr32(void *p, uint32_t v)
+ typedef struct ApuConfig {
+     bool use_dsp;           /* GP / EP frames run to completion (else 1000 DSP cycles) */
+     bool hrtf;              /* the 3D voices' HRTF filters */
++    bool effects;           /* the title's DSP program heard; else the voices' own mix */
+     float volume_limit;     /* output scale, 1: none */
+     int num_workers;        /* VP voice workers, 0: by the CPU count */
+ } ApuConfig;
+diff --git a/native/dev/apu/dsp/gp_ep.c b/native/dev/apu/dsp/gp_ep.c
+index c66dff14a9..e36c02bc75 100644
+--- a/native/dev/apu/dsp/gp_ep.c
++++ b/native/dev/apu/dsp/gp_ep.c
+@@ -60,7 +60,7 @@ void mcpx_apu_update_dsp_preference(MCPXAPUState *d)
+     int want = 0;
+     if (g_apu_config.use_dsp) {
+         want = 2;
+-    } else if (g_gp_out_started && !g_gp_out_failed) {
++    } else if (g_gp_out_started && !g_gp_out_failed && __atomic_load_n(&g_apu_config.effects, __ATOMIC_RELAXED)) {
+         want = 1;
+     }
+ 
+@@ -699,6 +699,15 @@ static void shadow_end(MCPXAPUState *d)
+     }
+ }
+ 
++/* The voices' own mix plays nothing the GP makes: its program only has to go
++ * on, for the titles that wait for it, and already does so at a fraction of
++ * its speed. Three frames in four it rests, unless a vCPU waits for it. */
++static bool gp_rests(MCPXAPUState *d)
++{
++    return d->monitor.point == MCPX_APU_DEBUG_MON_VP && !d->gp.realtime && (d->ep_frame_div & 3) &&
++           apu_ld(&d->gp_boost_until_us) <= apu_host_us();
++}
++
+ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME])
+ {
+     /* Write VP results to the GP DSP MIXBUF (X:GP_DSP_MIXBUF_BASE is the
+@@ -724,7 +733,7 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
+ 
+     /* Run GP */
+     if ((d->gp.regs[NV_PAPU_GPRST] & NV_PAPU_GPRST_GPRST) &&
+-        (d->gp.regs[NV_PAPU_GPRST] & NV_PAPU_GPRST_GPDSPRST)) {
++        (d->gp.regs[NV_PAPU_GPRST] & NV_PAPU_GPRST_GPDSPRST) && !gp_rests(d)) {
+         dsp_start_frame(d->gp.dsp);
+         d->gp.dsp->core.is_idle = false;
+         d->gp.dsp->core.cycle_count = 0;

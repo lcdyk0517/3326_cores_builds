@@ -1,0 +1,289 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Make shorter code for the usual integer and scalar instructions
+
+- A shift whose carry nobody reads is one instruction, not four.
+- A byte test or comparison is made in place where the sign isn't read.
+- A load or store at a register plus a small displacement takes it as it is.
+- A scalar SSE operation on a register loaded with MOVSS writes it directly.
+- The common SHUFPS are one instruction.
+- RET loads the predicted return and the guest's side by side.
+
+A register and a displacement that wrap at 4 GiB are now an access just past the
+guest's addresses, which stays reserved: it faults and is taken for the wrapped
+one, as on x86-64.
+
+By the model of the A35's pipeline: 5 % fewer cycles in the code of Halo,
+Burnout 3 and Jet Set Radio Future, 9 % in Fable's.
+
+---
+ native/core/vm.c                | 10 ++++++
+ native/core/vm.h                |  6 ++++
+ native/cpu/a64/translate.cpp    | 78 +++++++++++++++++++++++++++++++++++------
+ native/cpu/a64/translate.h      |  1 +
+ native/cpu/a64/translate_fp.cpp | 54 ++++++++++++++++++++++++++++
+ 5 files changed, 139 insertions(+), 10 deletions(-)
+
+diff --git a/native/core/vm.c b/native/core/vm.c
+index e98e06d364..a7475f3c1e 100644
+--- a/native/core/vm.c
++++ b/native/core/vm.c
+@@ -836,6 +836,16 @@ static bool reserve_guest(NcVm *vm)
+             munmap((void *)(uintptr_t)k_holes[i].lo, k_holes[i].hi - k_holes[i].lo);
+         }
+         g_holes = true;
++        /* an access that wraps at 4 GiB faults (nc_vm_guest_of_wrapped) */
++        void *const past = (void *)(1ull << 32);
++        void *g = mmap(past, 0x10000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE,
++                       -1, 0);
++        if (g != past) {
++            if (g != MAP_FAILED) {
++                munmap(g, 0x10000);
++            }
++            nc_log("xbased-native", "vm: the 64 KiB above the guest's addresses aren't free to keep empty");
++        }
+ #else
+         void *const above = (void *)(1ull << 32);
+         void *g = mmap(above, 1ull << 32, PROT_NONE,
+diff --git a/native/core/vm.h b/native/core/vm.h
+index 4801552c72..14d8f9199e 100644
+--- a/native/core/vm.h
++++ b/native/core/vm.h
+@@ -380,6 +380,12 @@ static inline uint64_t nc_vm_guest_of(const NcVm *vm, const void *host)
+ static inline uint64_t nc_vm_guest_of_wrapped(const NcVm *vm, const void *host)
+ {
+     uintptr_t h = (uintptr_t)host, r = (uintptr_t)vm->reservation, b = (uintptr_t)vm->base;
++#if defined(__aarch64__)
++    /* a guest register plus a small displacement, guest memory at host 0 (cpu/a64) */
++    if (!b && (h - (1ull << 32) < 0x10000 || h >= (uintptr_t)-0x1000)) {
++        return (uint32_t)h;
++    }
++#endif
+     if (h < r || h - r >= vm->reservation_len || nc_vm_guest_of(vm, host) != UINT64_MAX) {
+         return UINT64_MAX;
+     }
+diff --git a/native/cpu/a64/translate.cpp b/native/cpu/a64/translate.cpp
+index 7c74046131..ca2c0970e9 100644
+--- a/native/cpu/a64/translate.cpp
++++ b/native/cpu/a64/translate.cpp
+@@ -115,10 +115,11 @@ bool Translator::ea(const ZydisDecodedOperand &o, unsigned tmp, MemRef &m, int32
+         m = {tmp, 0, false};
+         return true;
+     }
+-    /* a stack or frame pointer with a small displacement: the host address
+-     * directly (guest memory at host 0; these never wrap at 4 GiB) */
+-    if (has_base && !has_index && !rt.cfg->membase && (base.idx == NC_ESP || base.idx == NC_EBP) &&
+-        (int32_t)disp >= -256 && (int32_t)disp < 4096) {
++    /* a register with a small displacement: the host address directly (guest
++     * memory at host 0). One that wraps at 4 GiB (a NULL list entry's field,
++     * from a pointer just below it) is no guest address then: it faults and
++     * the core makes it the wrapped one's (nc_vm_guest_of_wrapped). */
++    if (has_base && !has_index && !rt.cfg->membase && (int32_t)disp >= -256 && (int32_t)disp < 4096) {
+         m = {greg(base.idx), (int32_t)disp, true};
+         return true;
+     }
+@@ -485,6 +486,7 @@ void Translator::interp_here()
+     /* the frame is the interpreter's now: the x87 and MMX state loaded again as used */
+     x87 = X87State();
+     top = -1;
++    xmm_low = 0;
+ }
+ 
+ void Translator::exit_interp(uint32_t at)
+@@ -1047,14 +1049,39 @@ Translator::Result Translator::alu(ZydisMnemonic m)
+     } else {
+         /* 8 and 16 bits with flags: the operands at the top of 32 bits */
+         const unsigned sh = 32 - 8 * size;
+-        b_in_reg();
+-        if (logic) {
++        const uint32_t live_nz = live() & FL_NZCV;
++        const bool no_sign = !(live_nz & FL_SF);
++        if (test && !pa && bimm && (no_sign || !(imm >> (8 * size - 1))) && a.logic_imm(false, 3, ZR, ra, imm)) {
++            inv = false;        /* TEST with an immediate that leaves the upper bits out */
++        } else if (test && !pa && !bimm && ra == rb && no_sign) {
++            a.logic_imm(false, 3, ZR, ra, size == 1 ? 0xFF : 0xFFFF);
++            inv = false;
++        } else if (sub && !carry_in && bimm && !(live_nz & (FL_SF | FL_OF)) && imm < 0x1000) {
++            /* equal and below: as well at the bottom, zero-extended */
++            unsigned x = ra;
++            if (!dmem) {
++                if (size == 1) {
++                    a.uxtb(T6, ra);
++                } else {
++                    a.uxth(T6, ra);
++                }
++                x = T6;
++            }
++            a.addsub_imm(false, true, true, writes || pa ? res : (unsigned)ZR, x, imm);
++            inv = true;
++        } else if (logic) {
+             const unsigned opc = m == ZYDIS_MNEMONIC_OR ? 1 : m == ZYDIS_MNEMONIC_XOR ? 2 : 0;
+-            a.logic_r(false, opc, false, res, ra, rb);
+-            a.lsl_i(T6, res, sh);
+-            a.tst(T6, T6);
++            unsigned v = res;
++            if (test && !pa && !bimm && ra == rb) {
++                v = ra;
++            } else if (!bimm || !a.logic_imm(false, opc, res, ra, imm)) {
++                b_in_reg();
++                a.logic_r(false, opc, false, res, ra, rb);
++            }
++            a.addsub_r(false, false, true, ZR, ZR, v, LSL, sh);     /* N and Z of its top bits, C and V 0 */
+             inv = false;
+         } else {
++            b_in_reg();
+             a.lsl_i(T6, ra, sh);
+             a.addsub_r(false, sub, true, T6, T6, rb, LSL, sh);
+             inv = sub;
+@@ -1193,6 +1220,28 @@ Translator::Result Translator::shift(ZydisMnemonic m)
+             }
+         }
+     }
++    if (!by_cl && !rot && size == 4 && !(live() & (FL_CF | FL_OF))) {
++        /* nobody asks for the bit shifted out: the shift itself */
++        const unsigned rd = dmem ? T4 : greg(gd.idx);
++        if (m == ZYDIS_MNEMONIC_SHL) {
++            a.lsl_i(rd, ra, n);
++        } else if (m == ZYDIS_MNEMONIC_SHR) {
++            a.lsr_i(rd, ra, n);
++        } else {
++            a.asr_i(rd, ra, n);
++        }
++        if (live() & (FL_ZF | FL_SF)) {
++            a.tst(rd, rd);
++            inv = false;
++        }
++        if (pa) {
++            store_pfaf(rd, rd);
++        }
++        if (dmem) {
++            mem(2, 0, rd, md);
++        }
++        return CONTINUE;
++    }
+     uint32_t *skip = nullptr;
+     if (by_cl) {
+         /* a count of 0 changes nothing, flags included: one state either way */
+@@ -2075,6 +2124,12 @@ Translator::Result Translator::ret()
+     }
+     const uint32_t extra = ins.ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE ? (uint32_t)(uint16_t)ins.ops[0].imm.value.u : 0;
+     const unsigned esp = greg(NC_ESP);
++    /* the prediction first where nothing on the way out needs x16 and x17:
++     * the core doesn't wait for one load after the other */
++    const bool early = !x87.used && !x87.mmx && !inv && !checked && !rt.cfg->membase;
++    if (early) {
++        a.ldp(16, 17, SP, 16, true, 1);
++    }
+     fault_point();
+     stk(1, T0, esp, 0);
+     if (!a.addsub_imm(false, false, false, esp, esp, 4 + extra)) {
+@@ -2082,7 +2137,9 @@ Translator::Result Translator::ret()
+         a.add(esp, esp, T1);
+     }
+     exit_prep();
+-    a.ldp(16, 17, SP, 16, true, 1);
++    if (!early) {
++        a.ldp(16, 17, SP, 16, true, 1);
++    }
+     a.sub(17, 17, T0, true);
+     uint32_t *miss = a.p;
+     a.cbnz(17, a.p, true);
+@@ -2952,6 +3009,7 @@ bool Translator::run()
+         inv = false;
+         x87 = X87State();
+         x87_copy = -1;
++        xmm_low = 0;
+         fuse = FUSE_NONE;
+         fcw_set = false;
+         x87_block = false;
+diff --git a/native/cpu/a64/translate.h b/native/cpu/a64/translate.h
+index 66ea5b3864..62495c9b55 100644
+--- a/native/cpu/a64/translate.h
++++ b/native/cpu/a64/translate.h
+@@ -69,6 +69,7 @@ public:
+     bool own_check = false;     /* it looks at its guest code first (self_check) */
+     X87State x87;
+     X87State insn_x87;          /* the x87 state at the instruction's start */
++    uint8_t xmm_low = 0;        /* the XMM registers whose upper three lanes are known to be 0 (MOVSS from memory) */
+     int x87_copy = -1;          /* the D register ST0 is a copy of, not made yet (FLD ST(i), translate_fp.cpp) */
+     bool x87_block = false;     /* the block has x87 arithmetic (its precision checked at the start) */
+     uint16_t fcw_pc = 0;        /* the x87's precision control (0x300) the block is made for */
+diff --git a/native/cpu/a64/translate_fp.cpp b/native/cpu/a64/translate_fp.cpp
+index 51f0331e74..56f0c481a8 100644
+--- a/native/cpu/a64/translate_fp.cpp
++++ b/native/cpu/a64/translate_fp.cpp
+@@ -832,7 +832,37 @@ static void cmp_pred(Translator &t, unsigned pred, bool q, unsigned d, unsigned
+ /* RCP / RSQRT by the Pentium III's tables, in C */
+ extern "C" void nc_a64_rcp_lanes(uint32_t *v, unsigned n, unsigned rsqrt);
+ 
++static Translator::Result sse_op(Translator &t);
++
++/* an SSE instruction, and whether the upper lanes of what it wrote are 0 (xmm_low) */
+ static Translator::Result sse_insn(Translator &t)
++{
++    const Insn &ins = t.I();
++    const ZydisDecodedOperand &o0 = ins.ops[0], &o1 = ins.ops[1];
++    const uint8_t low = t.xmm_low;
++    const Translator::Result r = sse_op(t);
++    if (ins.in.operand_count_visible >= 1 && is_xmm(o0)) {
++        const uint8_t bit = (uint8_t)(1u << (o0.reg.value - ZYDIS_REGISTER_XMM0));
++        const bool reg = ins.in.operand_count_visible >= 2 && is_xmm(o1);
++        bool zero = false;
++        switch (ins.in.mnemonic) {
++        case ZYDIS_MNEMONIC_MOVSS: zero = !reg || (low & bit); break;
++        case ZYDIS_MNEMONIC_MOVAPS: zero = reg && (low >> (o1.reg.value - ZYDIS_REGISTER_XMM0) & 1); break;
++        case ZYDIS_MNEMONIC_XORPS: zero = reg && o0.reg.value == o1.reg.value; break;
++        /* the upper lanes kept */
++        case ZYDIS_MNEMONIC_ADDSS: case ZYDIS_MNEMONIC_SUBSS: case ZYDIS_MNEMONIC_MULSS: case ZYDIS_MNEMONIC_DIVSS:
++        case ZYDIS_MNEMONIC_MINSS: case ZYDIS_MNEMONIC_MAXSS: case ZYDIS_MNEMONIC_SQRTSS: case ZYDIS_MNEMONIC_CVTSI2SS:
++        case ZYDIS_MNEMONIC_COMISS: case ZYDIS_MNEMONIC_UCOMISS:
++            zero = (low & bit) != 0;
++            break;
++        default: break;
++        }
++        t.xmm_low = (uint8_t)(zero ? low | bit : low & ~bit);
++    }
++    return r;
++}
++
++static Translator::Result sse_op(Translator &t)
+ {
+     const Insn &ins = t.I();
+     const ZydisMnemonic mn = ins.in.mnemonic;
+@@ -879,6 +909,8 @@ static Translator::Result sse_insn(Translator &t)
+             a.v3(V_FCMGT | V_SCALAR, false, 0, V0, v3op == 5 ? (unsigned)s : d, v3op == 5 ? d : (unsigned)s);
+             a.v3(V_BSL, false, 0, V0, d, (unsigned)s);
+             a.ins_elem(2, d, 0, V0, 0);
++        } else if (t.rt.cfg->fast_fp && v3op != 1 && (t.xmm_low >> (d - VX) & 1)) {
++            a.fp2(0, v3op, d, d, (unsigned)s);  /* the other lanes are 0 and become 0 */
+         } else {
+             nan_in(t, false, false, d, s, v3op == 1);
+             a.fp2(0, v3op, V0, d, (unsigned)s);
+@@ -1021,6 +1053,28 @@ static Translator::Result sse_insn(Translator &t)
+             a.dup_elem(2, true, d, d, imm & 3);
+             return Translator::CONTINUE;
+         }
++        /* one instruction for the usual ones: EXT, ZIP1 / ZIP2 (.2d), UZP1 / UZP2 (.4s) */
++        const uint32_t rd3 = (uint32_t)s << 16 | d << 5 | d;
++        uint32_t one = 0;
++        switch (imm) {
++        case 0x4E: one = 0x6E004000u; break;
++        case 0x44: one = 0x4EC03800u; break;
++        case 0xEE: one = 0x4EC07800u; break;
++        case 0x88: one = 0x4E801800u; break;
++        case 0xDD: one = 0x4E805800u; break;
++        case 0x39: one = (unsigned)s == d ? 0x6E002000u : 0; break;
++        case 0x93: one = (unsigned)s == d ? 0x6E006000u : 0; break;
++        case 0xE4:
++            if ((unsigned)s != d) {
++                a.ins_elem(3, d, 1, (unsigned)s, 1);
++            }
++            return Translator::CONTINUE;
++        default: break;
++        }
++        if (one) {
++            a.w(one | rd3);
++            return Translator::CONTINUE;
++        }
+         a.ins_elem(2, V0, 0, d, imm & 3);
+         a.ins_elem(2, V0, 1, d, (imm >> 2) & 3);
+         a.ins_elem(2, V0, 2, (unsigned)s, (imm >> 4) & 3);

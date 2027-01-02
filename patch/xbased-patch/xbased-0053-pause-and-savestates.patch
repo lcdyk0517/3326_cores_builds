@@ -1,0 +1,119 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Keep the clocks right when a savestate is loaded
+
+Loading one while paused took the pause from before it off the guest's cycle
+counter, and the tick count stood still until it reached the time before the
+load.
+
+---
+ native/kernel/ke.c     | 13 +++++++------
+ native/kernel/kernel.c | 10 +++++++---
+ native/kernel/kernel.h |  2 ++
+ native/kernel/kstate.c |  1 +
+ 4 files changed, 17 insertions(+), 9 deletions(-)
+
+diff --git a/native/kernel/ke.c b/native/kernel/ke.c
+index 4427a4d1d9..2a098df375 100644
+--- a/native/kernel/ke.c
++++ b/native/kernel/ke.c
+@@ -255,6 +255,9 @@ void nc_ke_state(uint64_t *boot_ns, uint64_t *time_offset, uint64_t *guest_ns)
+     *guest_ns = guest_now();
+ }
+ 
++static uint64_t g_times_t;
++static uint64_t g_pub_ns, g_pub_coarse;
++
+ /* A savestate's: the guest's time goes on from guest_ns, now. */
+ void nc_ke_state_set(uint64_t boot_ns, uint64_t time_offset, uint64_t guest_ns)
+ {
+@@ -268,6 +271,8 @@ void nc_ke_state_set(uint64_t boot_ns, uint64_t time_offset, uint64_t guest_ns)
+     __atomic_store_n(&g_tstill, false, __ATOMIC_RELAXED);
+     __atomic_fetch_add(&g_tseq, 1, __ATOMIC_RELEASE);
+     g_entry_ns = 0;
++    g_times_t = 0;
++    __atomic_store_n(&g_pub_ns, 0, __ATOMIC_RELEASE);
+ }
+ 
+ uint64_t nc_ke_host_ns(uint64_t guest_ns)
+@@ -337,8 +342,7 @@ uint64_t nc_ke_interrupt_time(void)
+ #define TICK_100NS 10000u       /* the clock's tick, 1 ms (KeTimeIncrement) */
+ 
+ /* KeTickCount, KeInterruptTime and KeSystemTime at t (100 ns since boot):
+- * only ever forward, whichever clock they came from. */
+-static uint64_t g_times_t;
++ * only ever forward, whichever clock they came from (declared above). */
+ 
+ uint64_t nc_ke_due(int64_t nt)
+ {
+@@ -383,10 +387,7 @@ uint32_t nc_ke_time_refreshes(void)
+ 
+ /* The guest's time as the clock thread last read it (nc_ke_publish_time,
+  * about every millisecond, the Xbox's clock interrupt), with the coarse
+- * clock then; 0 until it runs. Kernel entries take the tick counts from it
+- * (nc_ke_tick_time) and look whether something may be due by it (kernel.c
+- * clock_tick), without a clock read of their own. */
+-static uint64_t g_pub_ns, g_pub_coarse;
++ * clock then; 0 until it runs (g_pub_ns, g_pub_coarse declared above). */
+ 
+ void nc_ke_publish_time(uint64_t guest_ns)
+ {
+diff --git a/native/kernel/kernel.c b/native/kernel/kernel.c
+index fc3103ddc4..e371d85b45 100644
+--- a/native/kernel/kernel.c
++++ b/native/kernel/kernel.c
+@@ -1858,6 +1858,11 @@ uint64_t nc_kernel_pause_cycles(void)
+     return g_pause_c0;
+ }
+ 
++void nc_kernel_pause_cycles_reset(void)
++{
++    g_pause_c0 = nc_cpu_host_cycles();
++}
++
+ void nc_kernel_pause_point(NcKernel *k, NcFrame *f, bool idle)
+ {
+     nc_ke_speed_take(k);
+@@ -1866,8 +1871,7 @@ void nc_kernel_pause_point(NcKernel *k, NcFrame *f, bool idle)
+     }
+     nc_ke_pause_begin();
+     hle_hitch_pause();
+-    const uint64_t c0 = nc_cpu_host_cycles();
+-    g_pause_c0 = c0;
++    g_pause_c0 = nc_cpu_host_cycles();
+     nc_log("xbased-native", "paused: the guest's CPU waits");
+     /* Paused, the guest's CPU still takes a savestate (nc_state_save_begin):
+      * here its frame is whole (a kernel entry: nothing of the call done
+@@ -1892,7 +1896,7 @@ void nc_kernel_pause_point(NcKernel *k, NcFrame *f, bool idle)
+ #endif
+     const uint64_t c1 = nc_cpu_host_cycles();
+     if (k->cpu) {
+-        nc_cpu_cycle_offset_add(k->cpu, c1 - c0);
++        nc_cpu_cycle_offset_add(k->cpu, c1 - g_pause_c0);
+     }
+     const uint64_t ns = nc_ke_pause_end();
+     nc_log("xbased-native", "resumed after %.1f s: the guest's time leaves it out", ns / 1e9);
+diff --git a/native/kernel/kernel.h b/native/kernel/kernel.h
+index db79beb3e7..c355fcacc6 100644
+--- a/native/kernel/kernel.h
++++ b/native/kernel/kernel.h
+@@ -745,6 +745,8 @@ bool nc_kernel_host_stop_take(NcKernel *k);
+ /* The host cycle counter when the current pause began (RDTSC stood still
+  * from there). */
+ uint64_t nc_kernel_pause_cycles(void);
++/* Resets the pause's cycle origin to now (after a savestate load sets TSC). */
++void nc_kernel_pause_cycles_reset(void);
+ /* debug: an x86mmio site's state: 1 hooked, -n dropped (n strikes), 0 none */
+ int nc_x86mmio_site_state(uint32_t eip);
+ /* Now as NT times: system time (FILETIME) and interrupt time (since boot), 100 ns. */
+diff --git a/native/kernel/kstate.c b/native/kernel/kstate.c
+index e9dd41259a..762de9a6ac 100644
+--- a/native/kernel/kstate.c
++++ b/native/kernel/kstate.c
+@@ -179,6 +179,7 @@ bool nc_kern_state_load(NcRd *r, unsigned v)
+     k->nstack_free = 0;                 /* the boot's slots given back, not the state's */
+     nc_ke_state_set(s.boot_ns, s.time_offset, s.guest_ns);
+     nc_cpu_guest_tsc_set(k->cpu, v < 5 ? old_tsc(s.guest_cycles, s.guest_ns - s.boot_ns) : s.guest_tsc);
++    nc_kernel_pause_cycles_reset();
+     nc_kernel_av_saved_set(s.av_saved);
+     nc_intr_isr_line_set(s.isr_line);
+     nc_irq_state_set(s.irq_enabled, s.irq_lines);

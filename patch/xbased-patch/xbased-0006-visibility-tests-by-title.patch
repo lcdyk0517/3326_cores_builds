@@ -1,0 +1,88 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Choose per game how early reads of visibility tests are handled
+
+A game may read a test before its result is there. Stopping the game until then
+is right for any game, but some loop for the result in their own code or keep
+older ones: Fable and Burnout 3 go on without the stop, Halo gets the result
+before it (only the brightness of its lens flares). Others wait as before.
+
+---
+ hw/xbox/hle/pb/pbmode.c | 45 ++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 36 insertions(+), 9 deletions(-)
+
+diff --git a/hw/xbox/hle/pb/pbmode.c b/hw/xbox/hle/pb/pbmode.c
+index fe9188cf04..58fb2ab528 100644
+--- a/hw/xbox/hle/pb/pbmode.c
++++ b/hw/xbox/hle/pb/pbmode.c
+@@ -155,13 +155,34 @@ static uint32_t g_fl_flips;             /* flips so far (hle_pb_flip_read) */
+ static uint32_t g_starts;               /* the display pointed at a frame so far, the same or another (hle_pb_display_start) */
+ static int64_t g_trap_flip_ns;          /* the last flip a trap's handler did (hle_pb_flips_in_traps) */
+ 
+-/* The report gate on (g_sc_gate, XBASED_HLE_PB_VISGATE), and the report
++/* The report gate on (g_sc_gate, vis_mode), and the report
+  * scout reading the guest's pushes (g_sc_on): only once the decoder has met
+  * the title's first GET_REPORT. A title that never reports doesn't pay for
+  * it (the pusher's second pass, on the guest's thread: ~8% of it in Halo 2,
+  * which reports); one that does has its first frame of reports ungated
+  * (read as without the gate). */
+ static bool g_sc_gate, g_sc_on;
++/* A test read before its result: the gate's wait (VIS_WAIT), or, in titles
++ * whose own code loops until the result is there:
++ * VIS_TITLE, no gate: the loop gives its time to the title's other threads,
++ * the gate stops them all (Fable); or in one that keeps several tests and
++ * reads an older one instead (Burnout 3);
++ * VIS_LAST, the result before it at once, the new one written over it when
++ * it comes (Halo: only its lens flares' brightness, which it eases over
++ * several frames itself). */
++enum { VIS_WAIT, VIS_TITLE, VIS_LAST };
++static int g_sc_vis;
++static int vis_mode(uint32_t title)
++{
++    const char *e = getenv("XBASED_HLE_PB_VISGATE"); /* debug (A/B): 0 VIS_TITLE, 1 VIS_WAIT, 2 VIS_LAST */
++    if (e && *e >= '0' && *e <= '2') {
++        return *e == '0' ? VIS_TITLE : *e == '1' ? VIS_WAIT : VIS_LAST;
++    }
++    return title == 0x4D53000D ? VIS_TITLE :        /* Fable */
++           title == 0x4541005B ? VIS_TITLE :        /* Burnout 3 */
++           title == 0x4D530004 ? VIS_LAST :         /* Halo */
++                                 VIS_WAIT;
++}
+ 
+ bool hle_pb_active(void)
+ {
+@@ -1719,7 +1740,15 @@ static void scout_report(uint32_t v)
+ {
+     const uint32_t ri = __atomic_load_n(&g_pb.report_inst, __ATOMIC_RELAXED);
+     if (ri && v >> 24 == 1) {                       /* z-pass pixel counts */
+-        hle_barrier_report_pushed(dma_base(ri) + (v & 0x00FFFFFFu), g_sc.frame);
++        const uint32_t pa = dma_base(ri) + (v & 0x00FFFFFFu);
++        if (g_sc_vis == VIS_LAST) {
++            uint8_t *p = hle_pa_ptr(pa, 16);        /* its count still the last test's */
++            if (p) {
++                hle_atomic_set((uint32_t *)(p + 12), 0);
++            }
++            return;
++        }
++        hle_barrier_report_pushed(pa, g_sc.frame);
+     }
+ }
+ 
+@@ -2558,13 +2587,11 @@ void hle_pb_start(void)
+         const char *e = nc_devenv("XBASED_HLE_PB_CATCHUP");
+         hle_barrier_set_catch_up(e && !strcmp(e, "0") ? NULL : catch_up);
+     }
+-    {   /* debug: XBASED_HLE_PB_VISGATE=0, no report gate (A/B) */
+-        const char *e = nc_devenv("XBASED_HLE_PB_VISGATE");
+-        memset(&g_sc, 0, sizeof(g_sc));
+-        g_sc_gate = !(e && !strcmp(e, "0"));
+-        g_sc_on = false;                /* until the first GET_REPORT */
+-        hle_barrier_set_report_scout(g_sc_gate ? scout : NULL, decoder_held);
+-    }
++    memset(&g_sc, 0, sizeof(g_sc));
++    g_sc_vis = vis_mode(g_hle.title.xbe.title_id);
++    g_sc_gate = g_sc_vis != VIS_TITLE;
++    g_sc_on = false;                    /* until the first GET_REPORT */
++    hle_barrier_set_report_scout(g_sc_vis == VIS_WAIT ? scout : NULL, decoder_held);
+     hle_host_pb_mode(true);
+     hle_log("xbased-hle-pb", "push-buffer mode: the title's D3D runs; its push buffer is decoded");
+ }

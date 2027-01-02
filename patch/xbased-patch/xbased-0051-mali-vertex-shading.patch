@@ -1,0 +1,188 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Make vertex shading and descriptor binds cheaper on the Mali-G31
+
+Leave out gl_PointSize where no points are drawn, so the GPU can shade positions
+before the other outputs (IDVS) again, and use half floats for the colours.
+Products are plain ones; divisions, EXP and LOG stop at 2^64 instead of
+infinity, so a product with 0 is still 0. Bind set 0 and set 1 with one call.
+
+---
+ hw/xbox/hle/shader/ff.h  |  4 ++++
+ hw/xbox/hle/shader/psh.c |  3 ++-
+ hw/xbox/hle/shader/vsh.c | 52 +++++++++++++++++++++++++++++++++---------------
+ hw/xbox/hle/vk/draw.c    | 19 ++++++++++++------
+ 4 files changed, 55 insertions(+), 23 deletions(-)
+
+diff --git a/hw/xbox/hle/shader/ff.h b/hw/xbox/hle/shader/ff.h
+index 91947617a0..9946d93c33 100644
+--- a/hw/xbox/hle/shader/ff.h
++++ b/hw/xbox/hle/shader/ff.h
+@@ -480,6 +480,10 @@ extern bool g_hle_glsl_plaindot;
+     "  vec3 p = t.xyz * iq;\n" \
+     "  return vec3(clamp(p.xy, -1.0e7, 1.0e7), clamp(p.z, -1.0e30, 1.0e30));\n" \
+     "}\n"
++/* The same for a mobile GPU, in fewer steps: q = 0 divides by a tiny number
++ * instead, so 0 stays 0 and the rest lands far outside. */
++#define HLE_NVPROJ_FAST_GLSL \
++    "vec3 nvproj(vec4 t) { return t.xyz / (abs(t.w) < 1.0e-30 ? 1.0e-7 : t.w); }\n"
+ 
+ /* Screen positions v (D3D screen pixels) to where the NV2A rasterizer puts
+  * them. It truncates them to 1/16 pixel, and D3D's screen-space offset
+diff --git a/hw/xbox/hle/shader/psh.c b/hw/xbox/hle/shader/psh.c
+index 3685f05e15..37c2b54104 100644
+--- a/hw/xbox/hle/shader/psh.c
++++ b/hw/xbox/hle/shader/psh.c
+@@ -886,7 +886,7 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
+             "%s%s%s%s"
+             "layout(location = 0) out MP vec4 oColor;\n"
+             "MP vec4 col(uint c) { return unpackUnorm4x8(c).zyxw; }\n"
+-            HLE_NVPROJ_GLSL
++            "%s"
+             HLE_NEAREST_DIR_GLSL
+             "%s%s%s%s"
+             /* Xbox linear (non-swizzled) textures use texel coordinates */
+@@ -946,6 +946,7 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
+                                       "layout(location = 8) flat in vec4 vBack1;\n"
+                                     : "layout(location = 7) in vec4 vBack0;\n"
+                                       "layout(location = 8) in vec4 vBack1;\n",
++        !g_hle_glsl_plaindot ? HLE_NVPROJ_GLSL : HLE_NVPROJ_FAST_GLSL,
+         /* a 2D draw's coordinates where the console reads them (ff.h): its shaders alone have the code */
+         k->two_d ? HLE_2D_GLSL : "",
+         /* a linear texture kept to its own size (ff.h HLE_NVRECT_GLSL): the stage fog.w names */
+diff --git a/hw/xbox/hle/shader/vsh.c b/hw/xbox/hle/shader/vsh.c
+index 5a87c54820..241e9e0f3e 100644
+--- a/hw/xbox/hle/shader/vsh.c
++++ b/hw/xbox/hle/shader/vsh.c
+@@ -158,26 +158,40 @@ static void out_write(Buf *b, const Nv2aVshOutput *o, const char *val, bool *fog
+     }
+ }
+ 
++/* The NV2A's product is 0 where either factor is, also 0 times infinity */
++static const char k_lib_exact[] =
++    "#define MOST uintBitsToFloat(0x7F800000u)\n"
++    "vec4 rcp4(float x) { return vec4(x == 0.0 ? MOST : 1.0 / x); }\n"
++    "vec4 rsq4(float x) {\n"
++    "  float a = abs(x);\n"
++    "  return vec4(a == 0.0 ? MOST : inversesqrt(a));\n"
++    "}\n";
++
++/* A mobile GPU: its tests for that cost more than the rest of a
++ * vertex program. Here divisions, EXP and LOG stop at 2^64 instead of infinity,
++ * as RCC does, so a plain product with 0 is 0. */
++static const char k_lib_fast[] =
++    "#define MOST 1.8446744e19\n"
++    "vec4 mulz(vec4 a, vec4 b) { return a * b; }\n"
++    "vec4 madz(vec4 a, vec4 b, vec4 c) { return a * b + c; }\n"
++    "vec4 rcp4(float x) { return vec4(clamp(1.0 / x, -MOST, MOST)); }\n"
++    "vec4 rsq4(float x) { return vec4(min(inversesqrt(abs(x)), MOST)); }\n";
++
+ static const char k_lib[] =
+     "vec4 dst4(vec4 a, vec4 b) { return vec4(1.0, mulz(a, b).y, a.z, b.w); }\n"
+-    "vec4 rcp4(float x) { return vec4(x == 0.0 ? uintBitsToFloat(0x7F800000u) : 1.0 / x); }\n"
+     "vec4 rcc4(float x) {\n"
+     "  float r = 1.0 / x;\n"
+     "  float m = clamp(abs(r), uintBitsToFloat(0x1F800000u), uintBitsToFloat(0x5F800000u));\n"
+     "  return vec4((r < 0.0 || (r == 0.0 && floatBitsToUint(r) != 0u)) ? -m : m);\n"
+     "}\n"
+-    "vec4 rsq4(float x) {\n"
+-    "  float a = abs(x);\n"
+-    "  return vec4(a == 0.0 ? uintBitsToFloat(0x7F800000u) : inversesqrt(a));\n"
+-    "}\n"
+     "vec4 exp4(float x) {\n"
+     "  float f = floor(x);\n"
+-    "  return vec4(exp2(f), x - f, exp2(x), 1.0);\n"
++    "  return vec4(min(exp2(f), MOST), x - f, min(exp2(x), MOST), 1.0);\n"
+     "}\n"
+     "vec4 log4(float x) {\n"
+     "  float a = abs(x);\n"
+-    "  if (a == 0.0) return vec4(-uintBitsToFloat(0x7F800000u), 1.0,\n"
+-    "                            -uintBitsToFloat(0x7F800000u), 1.0);\n"
++    "  if (a == 0.0) return vec4(-MOST, 1.0,\n"
++    "                            -MOST, 1.0);\n"
+     "  float e = floor(log2(a));\n"
+     "  return vec4(e, a / exp2(e), log2(a), 1.0);\n"
+     "}\n"
+@@ -208,19 +222,22 @@ static void head(Buf *bp, const HleVshKey *k)
+                 (k->cmp_mask >> i) & 1 ? "uvec2" : (k->int_mask >> i) & 1 ? "ivec4" : "vec4", i);
+         }
+     }
+-    put(&b, "layout(location = 0) %sout vec4 vDiffuse;\n"
+-            "layout(location = 1) %sout vec4 vSpecular;\n"
++    const char *mp = g_hle_glsl_plaindot ? "mediump " : "";
++    put(&b, "layout(location = 0) %sout %svec4 vDiffuse;\n"
++            "layout(location = 1) %sout %svec4 vSpecular;\n"
+             "layout(location = 2) out vec4 vTex0;\n"
+             "layout(location = 3) out vec4 vTex1;\n"
+             "layout(location = 4) out vec4 vTex2;\n"
+             "layout(location = 5) out vec4 vTex3;\n"
+             "layout(location = 6) out float vFog;\n"
+-            "layout(location = 7) %sout vec4 vBack0;\n"
+-            "layout(location = 8) %sout vec4 vBack1;\n" HLE_SNAP_OUT_GLSL, interp, interp, interp, interp);
++            "layout(location = 7) %sout %svec4 vBack0;\n"
++            "layout(location = 8) %sout %svec4 vBack1;\n" HLE_SNAP_OUT_GLSL,
++            interp, mp, interp, mp, interp, mp, interp, mp);
+     if (k->wbuf) {      /* W-buffering: perspective-correct w for the depth */
+         put(&b, "layout(location = 9) out float vW;\n");
+     }
+-    put(&b, "%s%s%s", hle_mulz_glsl(), g_hle_glsl_plaindot ? HLE_PLAINDOT_GLSL : HLE_NVDOT_GLSL, k_lib);
++    put(&b, "%s%s%s%s", g_hle_glsl_plaindot ? "" : hle_mulz_glsl(),
++        g_hle_glsl_plaindot ? HLE_PLAINDOT_GLSL : HLE_NVDOT_GLSL, g_hle_glsl_plaindot ? k_lib_fast : k_lib_exact, k_lib);
+     put(&b, "void main() {\n  vSnap = vec2(0.0);\n  vKey = vec3(0.0);\n");
+     for (unsigned i = 0; i < 16; i++) {
+         const unsigned half = k->in_mask & (1u << i) ? hle_vsh_halves(k, i) : 0;
+@@ -716,9 +733,12 @@ static void tail(Buf *bp, const HleVshKey *k, bool fogw, bool carry, bool points
+      * each covered the screen where the host has no limit of its own
+      * (Dozen's squares, #644) and came out far too big under NVIDIA's
+      * 2048 device pixels */
+-    put(&b, points ? "  gl_PointSize = clamp(oPts.x, 1.0, 63.875) * float(max((pc.flags >> 16) & 255u, 1u)) * "
+-                     HLE_POINT_AA_GLSL ";\n"
+-                   : "  gl_PointSize = max(oPts.x, 1.0) * float(max((pc.flags >> 16) & 255u, 1u));\n");
++    /* Emit gl_PointSize only on point draws so Mali Bifrost keeps IDVS
++     * position/varying splitting enabled on triangle draws. */
++    if (points) {
++        put(&b, "  gl_PointSize = clamp(oPts.x, 1.0, 63.875) * float(max((pc.flags >> 16) & 255u, 1u)) * "
++                HLE_POINT_AA_GLSL ";\n");
++    }
+     put(&b, /* screen space -> clip space (the NV2A rasterizer's subpixel
+              * placement, ff.h) */
+             "  float w = oPos.w;\n"
+diff --git a/hw/xbox/hle/vk/draw.c b/hw/xbox/hle/vk/draw.c
+index 623fe1a955..eef60acfca 100644
+--- a/hw/xbox/hle/vk/draw.c
++++ b/hw/xbox/hle/vk/draw.c
+@@ -8707,10 +8707,22 @@ static void known_record_state(VkCommandBuffer cb, const Known *e, uint32_t cons
+             T.vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
+         }
+     }
+-    if (REC_CHANGED(set1_off, consts_off)) {
++    const bool need_set0 = !g_hvk.caps.bindless && e->set0 && (!g_rec.valid || g_rec.set0 != e->set0);
++    const bool need_set1 = REC_CHANGED(set1_off, consts_off);
++    if (need_set0 && need_set1) {
++        VkDescriptorSet sets[2] = { e->set0, g_dr.cset };
++        g_rec.set0 = e->set0;
++        T.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dr.layout, 0, 2, sets,
++                                  1, &consts_off);
++        g_dr.emits[EM_SET1]++;
++    } else if (need_set1) {
+         T.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dr.layout, 1, 1,
+                                   &g_dr.cset, 1, &consts_off);
+         g_dr.emits[EM_SET1]++;
++    } else if (need_set0) {
++        g_rec.set0 = e->set0;
++        T.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dr.layout, 0, 1,
++                                  &e->set0, 0, NULL);
+     }
+     if (!g_rec.valid || memcmp(&g_rec.vp, &e->vp, sizeof(e->vp))) {
+         g_rec.vp = e->vp;
+@@ -8722,11 +8734,6 @@ static void known_record_state(VkCommandBuffer cb, const Known *e, uint32_t cons
+         T.vkCmdSetScissor(cb, 0, 1, &e->sc);
+         g_dr.emits[EM_SC]++;
+     }
+-    if (!g_hvk.caps.bindless && e->set0 && (!g_rec.valid || g_rec.set0 != e->set0)) {
+-        g_rec.set0 = e->set0;
+-        T.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dr.layout, 0, 1,
+-                                  &e->set0, 0, NULL);
+-    }
+     if (!g_rec.valid || memcmp(&g_rec.pc, &e->pc, sizeof(e->pc))) {
+         g_rec.pc = e->pc;
+         if (g_hle_push_in != HLE_PUSH_CONSTANTS) {

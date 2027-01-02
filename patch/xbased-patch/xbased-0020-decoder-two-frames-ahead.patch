@@ -1,0 +1,59 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Let the decoder go two frames ahead of the GPU
+
+The console's push buffer does so too. With one frame, a mobile GPU at its limit
+can't start a frame's vertices while it draws the pixels of the one before.
+
+---
+ hw/xbox/hle/pb/pbdraw.c | 21 ++++++++++++++++-----
+ 1 file changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/hw/xbox/hle/pb/pbdraw.c b/hw/xbox/hle/pb/pbdraw.c
+index c615d55e56..982ae0d3b0 100644
+--- a/hw/xbox/hle/pb/pbdraw.c
++++ b/hw/xbox/hle/pb/pbdraw.c
+@@ -353,6 +353,7 @@ static struct {
+     int64_t swap_ns;                    /* ... the last one's time (atomic: hle_pbd_scan_due) */
+     int64_t start_ns;                   /* the decoder's start (a run's, a savestate's) */
+     uint64_t swap_value;                /* the last frame shown's submission (frame_behind) */
++    uint64_t swap_before;               /* ... the one before it */
+     uint32_t swap_ids;                  /* every swap's id (those and PCRTC_START's) */
+     uint64_t swaps_seen;                /* swaps at the last PCRTC_START */
+     uint64_t pcrtc_presents;
+@@ -9888,9 +9889,9 @@ static void coh_wait(uint64_t v)
+ 
+ /*
+  * A frame shown (its swap, or a display start for a title that flips without
+- * one) and its submission sent: the GPU's work for the frame before is
+- * waited for, the decoder (so the push buffer's GET, and the guest) at most
+- * a frame ahead of what the GPU has drawn. On the console the push buffer
++ * one) and its submission sent: the GPU's work for the second frame before
++ * is waited for, the decoder (so the push buffer's GET, and the guest) at
++ * most two frames ahead of what the GPU has drawn. On the console the push buffer
+  * holds two swaps at most and a third waits until the GPU has handled one
+  * (the XDK's Swap: BlockOnFence): the CPU never more than a few frames ahead
+  * of the pictures drawn. The decoder takes a frame at once, and the GPU of
+@@ -9900,11 +9901,21 @@ static void coh_wait(uint64_t v)
+  * were waiting than it holds a few seconds into a new game, the next test's
+  * index read past it and the title stopped on its write (#435; at 8x here
+  * every run of nine, with the arena at 32 MiB one of two, none of three
+- * since). A GPU keeping up has the frame before long done: no wait.
++ * since). A GPU keeping up has the frame before long done: no wait. Two, as
++ * the console's: held to one, a mobile GPU at its limit had nothing to do
++ * between a frame's end and the next one's first draws, where it can draw
++ * the pixels of one with the vertices of the next (Jet Set Radio Future on a
++ * Mali-G31: 28.5 frames a second to 29.3).
+  */
+ static void frame_behind(uint64_t value)
+ {
+-    const uint64_t prev = g_pd.swap_value;
++    HLE_RUN_STATIC(int, one, -1)
++    if (one < 0) {
++        const char *e = nc_devenv("XBASED_HLE_AHEAD");
++        one = e && !strcmp(e, "1");
++    }
++    const uint64_t prev = one ? g_pd.swap_value : g_pd.swap_before;
++    g_pd.swap_before = g_pd.swap_value;
+     g_pd.swap_value = value;
+     if (prev && prev <= hle_fe_last_value() && hle_tl_completed() < prev) {
+         hle_tl_wait(prev);

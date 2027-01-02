@@ -1,0 +1,32 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Write no colour where a draw's blend keeps the target's
+
+That is ZERO / ONE, as Jet Set Radio Future draws its shadow volumes for their
+stencil. They go without the dither and the blend then: 45 to 59 fps on a
+Mali-G31.
+
+---
+ hw/xbox/hle/vk/draw.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/hw/xbox/hle/vk/draw.c b/hw/xbox/hle/vk/draw.c
+index d8c7e8ca1a..dac769eed2 100644
+--- a/hw/xbox/hle/vk/draw.c
++++ b/hw/xbox/hle/vk/draw.c
+@@ -8883,9 +8883,15 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id,
+               ((cw >> 24) & 1 && !c->rt_xa ? VK_COLOR_COMPONENT_A_BIT : 0) |
+               ((cw >> 24) & 1 && c->rt_xa == 1 && !LOGIC_OP(&k) ? VK_COLOR_COMPONENT_A_BIT | HLE_WMASK_A0 : 0) |
+               (g_loop_rt && g_loop_rt == rt_id ? HLE_WMASK_LOOP : 0);
++    if (k.blend_en && k.op == 0x8006 && k.src == 0 && k.dst == 1 && !k.pk.sblend && !k.ps.sblend) {
++        /* blended ZERO / ONE: the target stays as it is, so no colour is
++         * written and nothing dithered (JSRF's shadow volumes, drawn so for
++         * their stencil alone: 45 fps with it on a Mali-G31, 59 without) */
++        k.wmask &= k.wmask & HLE_WMASK_A0 ? ~7u : ~0xFu;    /* (its alpha is 0 all the same) */
++    }
+     k.cfmt = rt ? rt->fmt : 0;
+     k.dfmt = ds ? ds->fmt : 0;
+-    if (!k.pk.sblend && !k.ps.sblend) {
++    if (!k.pk.sblend && !k.ps.sblend && (k.wmask & 7)) {
+         k.pk.dither = dither_mode(s, rt);
+         if (k.pk.dither && !g_dr.dither_draws++) {
+             hle_log("xbased-hle-back", "dither: on, into a target of format %d", (int)rt->fmt);

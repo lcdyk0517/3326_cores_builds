@@ -1,0 +1,292 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Decode the packets between draws in one go
+
+Methods the draw decoder acts on, attributes and a primitive's end are taken
+with the packets around them, not each through the pusher; GET is published
+every 64 words between them, not at each; a texture's first and last pages are
+compared once for all the draws of a PUT; and a program or an attribute sent
+again as it was changes nothing. Burnout 3's race, its decoder at its limit,
+goes from 23 to 28 frames a second.
+
+---
+ hw/xbox/hle/pb/pbdraw.c | 113 +++++++++++++++++++++++++++++++++++++++++++-----
+ hw/xbox/hle/pb/pbdraw.h |   2 +
+ hw/xbox/hle/pb/pbmode.c |  20 +++++++--
+ 3 files changed, 122 insertions(+), 13 deletions(-)
+
+diff --git a/hw/xbox/hle/pb/pbdraw.c b/hw/xbox/hle/pb/pbdraw.c
+index f1d44d039c..6851003222 100644
+--- a/hw/xbox/hle/pb/pbdraw.c
++++ b/hw/xbox/hle/pb/pbdraw.c
+@@ -296,6 +296,7 @@ typedef struct PbTex {
+     uint32_t pal_hash;
+     uint64_t checked;                   /* the epoch it was last checked at */
+     uint64_t edge_hash[2];              /* its bytes on its first and last pages, at definition */
++    uint64_t edge_pass;                 /* g_pass they were last compared in */
+     uint64_t wmid;                      /* writes reported to its inner pages, at definition */
+     uint32_t w0, wl;                    /* ... to its first and last pages, when last found
+                                            unchanged there */
+@@ -5404,6 +5405,19 @@ static void tex_edges_set(PbTex *t)
+     t->edge_hash[1] = pl != p0 ? span_hash(pl, hi - pl) : 0;
+     t->wmid = tex_wseq(t, &t->w0, &t->wl);
+     t->open = false;                    /* (its pages are cleaned next: closed) */
++    t->edge_pass = 0;
++}
++
++/* The passes over the push buffer (hle_pbd_pass). What the guest wrote for
++ * any draw of a pass was in memory before the PUT the pass goes up to, so a
++ * texture's edges are compared once in each: its pages can stay dirty for
++ * good, and were hashed again for every draw (a tenth of Burnout 3's
++ * decoder). Writes counted since (the decoder's own copies) apart. */
++static uint64_t g_pass = 1;
++
++void hle_pbd_pass(void)
++{
++    g_pass++;
+ }
+ 
+ static bool edge_dirty(uint32_t page)
+@@ -5432,16 +5446,18 @@ static bool tex_written(PbTex *t)
+      * is opened, where others were: the first one of a page drawn closed it,
+      * and the rest stayed the pieces of the map that had been there before
+      * (#656) */
+-    const bool d0 = edge_dirty(p0), dl = pl != p0 && edge_dirty(pl);
+-    if ((w0 != t->w0 || d0 || t->open) && span_hash(lo, MIN(hi, p0 + 4096) - lo) != t->edge_hash[0]) {
++    const bool pass = t->edge_pass != g_pass;
++    const bool d0 = pass && edge_dirty(p0), dl = pass && pl != p0 && edge_dirty(pl), open = pass && t->open;
++    if ((w0 != t->w0 || d0 || open) && span_hash(lo, MIN(hi, p0 + 4096) - lo) != t->edge_hash[0]) {
+         return true;
+     }
+-    if (pl != p0 && (wl != t->wl || dl || t->open) && span_hash(pl, hi - pl) != t->edge_hash[1]) {
++    if (pl != p0 && (wl != t->wl || dl || open) && span_hash(pl, hi - pl) != t->edge_hash[1]) {
+         return true;
+     }
+     t->w0 = w0;
+     t->wl = wl;
+-    t->open = d0 || dl;
++    t->open = pass ? d0 || dl : t->open;
++    t->edge_pass = g_pass;
+     return false;
+ }
+ 
+@@ -9164,6 +9180,9 @@ static void draw_prim(void)
+ static bool vertex_data(uint32_t m, uint32_t v)
+ {
+     bool vertex;
++    if (m < NV097_SET_VERTEX3F || m >= NV097_SET_VERTEX_DATA4F_M + 16 * ATTRS) {
++        return false;                       /* (a third of the methods acted on, none of these) */
++    }
+     carry_apply(~0u);                       /* what a draw left is the value a word changes */
+     if (hle_vimm_method(m, v, g_pd.cur, &vertex) < 0) {
+         return false;
+@@ -9309,7 +9328,7 @@ void hle_pbd_run(uint32_t m, bool noninc, const uint32_t *w, uint32_t n)
+             }
+             g_pd.r[mm >> 2] = v;
+             if (prog) {
+-                if (g_pd.pload < HLE_VSH_MAX_SLOTS) {
++                if (g_pd.pload < HLE_VSH_MAX_SLOTS && g_pd.pmem[g_pd.pload][comp] != v) {
+                     g_pd.pmem[g_pd.pload][comp] = v;
+                     changed = true;
+                 }
+@@ -9674,6 +9693,7 @@ enum {
+     PK_FF = 8,                          /* ... a change bumps ffgen */
+     PK_CLOAD = 16,                      /* SET_TRANSFORM_CONSTANT_LOAD */
+     PK_RUN = 32,                        /* program, constants: hle_pbd_run's */
++    PK_ACT = 128,                       /* hle_pbd_method's, a method at a time */
+     PK_INDEX = 64,                      /* ... non-increasing: indices, inline vertices */
+ };
+ static uint8_t g_pk[2048];
+@@ -9692,10 +9712,79 @@ void hle_pbd_packets_init(const bool *acts)
+                 (g_ff_regs[m >> 8] >> (i & 63) & 1 ? PK_FF : 0) |
+                 (m == NV097_SET_TRANSFORM_CONSTANT_LOAD ? PK_CLOAD : 0);
+         }
++        if (m >= 0x0200 && !f && !acts[i]) {
++            f = PK_ACT;
++        }
+         g_pk[i] = f;
+     }
+ }
+ 
++/* One attribute's four floats at once (SET_VERTEX_DATA4F_M), as vertex_data
++ * takes them a word at a time; a value sent again as it was changes nothing. */
++static void attr_4f(HleKelvinShadow *kv, uint32_t i, const uint32_t *d)
++{
++    const unsigned a = (4 * i - NV097_SET_VERTEX_DATA4F_M) / 16;
++    memcpy(&g_pd.r[i], d, 16);
++    memcpy(&kv->r[i], d, 16);
++    kv->w[i >> 5] |= 15u << (i & 31);
++    carry_apply(~0u);
++    if (memcmp(g_pd.cur[a], d, 16)) {
++        memcpy(g_pd.cur[a], d, 16);
++        g_pd.curgen++;
++    }
++    if (a == 0 && g_pd.in_draw && g_pd.nimm < MAX_IMM) {
++        memcpy(g_pd.imm + (size_t)g_pd.nimm * ATTRS * 4, g_pd.cur, sizeof(g_pd.cur));
++        g_pd.nimm++;
++    }
++}
++
++/* Whether the begin of prim at w (its header, n words given) starts strips
++ * back to back: pb/pbmode.c strip_burst's, which takes them quicker. */
++static bool strips_follow(const uint32_t *w, uint32_t n)
++{
++    if (n < 4 || (w[2] & 0xE0031FFFu) != (0x40000000u | NV097_ARRAY_ELEMENT16)) {
++        return false;
++    }
++    const uint32_t k = (w[2] >> 18) & 0x7FF;
++    uint32_t e = 3 + k;                     /* the end's header, or an odd index's */
++    if (n >= e + 2 && (w[e] & 0xFFFF1FFFu) == (1u << 18 | NV097_ARRAY_ELEMENT32)) {
++        e += 2;
++    }
++    return n < e + 4 ? k != 0 : w[e + 1] == 0 && w[e + 2] == w[0] && w[e + 3] == w[1];
++}
++
++/* The packet's methods i .. i + cnt, not all of them only stored, each as
++ * pb/pbmode.c count_method gives it to the two shadows. False, with none of
++ * them done: one is count_method's own. *ends: a draw or a clear was among
++ * them, the packets stop behind it. */
++static bool packet_acts(HleKelvinShadow *kv, uint32_t i, bool noninc, const uint32_t *w, uint32_t n,
++                        uint32_t cnt, bool *ends)
++{
++    const uint32_t *d = w + 1;
++    for (uint32_t k = 0; k < (noninc ? 1 : cnt); k++) {
++        if (!(g_pk[i + k] & (PK_STORE | PK_ACT))) {
++            return false;
++        }
++    }
++    if (4 * i == NV097_SET_BEGIN_END && cnt == 1 && !noninc && d[0] && strips_follow(w, n)) {
++        return false;
++    }
++    for (uint32_t k = 0; k < cnt;) {
++        const uint32_t m = 4 * (noninc ? i : i + k);
++        if (!noninc && m >= NV097_SET_VERTEX_DATA4F_M && m < NV097_SET_VERTEX_DATA4F_M + 16 * ATTRS &&
++            !(m & 15) && cnt - k >= 4) {
++            attr_4f(kv, m / 4, d + k);
++            k += 4;
++            continue;
++        }
++        *ends |= (m == NV097_SET_BEGIN_END && !d[k]) || m == NV097_CLEAR_SURFACE;
++        hle_kelvin_method(m, d[k]);
++        hle_pbd_method(m, d[k]);
++        k++;
++    }
++    return true;
++}
++
+ uint32_t hle_pbd_packets(unsigned subch, const uint32_t *w, uint32_t n, uint32_t *headers)
+ {
+     if (!g_pd.on) {
+@@ -9703,7 +9792,8 @@ uint32_t hle_pbd_packets(unsigned subch, const uint32_t *w, uint32_t n, uint32_t
+     }
+     HleKelvinShadow *kv = hle_kelvin_shadow();
+     uint32_t at = 0, heads = 0;
+-    while (at < n) {
++    bool ends = false;
++    while (at < n && !ends) {
+         const uint32_t h = w[at], cnt = (h >> 18) & 0x7FF;
+         uint32_t i = (h & 0x1FFC) >> 2;
+         const uint32_t *d = w + at + 1;
+@@ -9713,9 +9803,10 @@ uint32_t hle_pbd_packets(unsigned subch, const uint32_t *w, uint32_t n, uint32_t
+         const uint8_t f0 = g_pk[i];
+         if (h & 0x40000000u) {
+             if (!(f0 & PK_INDEX)) {
+-                break;
+-            }
+-            if (cnt) {
++                if (!packet_acts(kv, i, true, w + at, n - at, cnt, &ends)) {
++                    break;
++                }
++            } else if (cnt) {
+                 hle_pbd_run(4 * i, true, d, cnt);
+             }
+         } else if (f0 & PK_RUN) {
+@@ -9726,6 +9817,7 @@ uint32_t hle_pbd_packets(unsigned subch, const uint32_t *w, uint32_t n, uint32_t
+                 hle_pbd_run(4 * i, false, d, cnt);
+             }
+         } else {
++            const uint32_t i0 = i;
+             uint32_t k = 0;
+             for (; k < cnt; k++, i++) {
+                 const uint8_t f = g_pk[i];
+@@ -9752,7 +9844,8 @@ uint32_t hle_pbd_packets(unsigned subch, const uint32_t *w, uint32_t n, uint32_t
+                 kv->r[i] = v;
+                 kv->w[i >> 5] |= bit;
+             }
+-            if (k < cnt) {
++            /* (from its first again: storing twice is once) */
++            if (k < cnt && !packet_acts(kv, i0, false, w + at, n - at, cnt, &ends)) {
+                 break;                  /* all of it again, a method at a time: storing twice is once */
+             }
+         }
+diff --git a/hw/xbox/hle/pb/pbdraw.h b/hw/xbox/hle/pb/pbdraw.h
+index 9aef83ce2c..0a4ff524bc 100644
+--- a/hw/xbox/hle/pb/pbdraw.h
++++ b/hw/xbox/hle/pb/pbdraw.h
+@@ -26,6 +26,8 @@ void hle_pbd_run(uint32_t m, bool noninc, const uint32_t *w, uint32_t n);
+ /* After hle_pbd_start: which methods hle_pbd_packets may take (acts, by
+  * method / 4: those the decoder itself acts on). */
+ void hle_pbd_packets_init(const bool *acts);
++/* The decoder starts on the words up to a PUT it just read. */
++void hle_pbd_pass(void);
+ /* Whole packets of subchannel subch (Kelvin's), from w[0], a header: those
+  * of registers only stored, programs, constants and indices, up to the first
+  * with anything else to do. Leaves the shadows (hle_kelvin_method's too) as
+diff --git a/hw/xbox/hle/pb/pbmode.c b/hw/xbox/hle/pb/pbmode.c
+index 58fb2ab528..6471e56af8 100644
+--- a/hw/xbox/hle/pb/pbmode.c
++++ b/hw/xbox/hle/pb/pbmode.c
+@@ -680,6 +680,15 @@ static void publish_get(void)
+     g_pb.last_get = p->get;
+ }
+ 
++/* ... between two packets of the drawing's own, which no guest waits at:
++ * every 64 words (a GET that went back, a jump, at once) */
++static inline void publish_get_far(void)
++{
++    if (g_pb.p.get - g_pb.last_get >= 256) {
++        publish_get();
++    }
++}
++
+ /* ---- the 2D classes ---- */
+ 
+ /* The DMA object a context method names (its handle): its base, 0 if none */
+@@ -1186,7 +1195,11 @@ static int count_method(void *opaque, unsigned subch, uint32_t m, uint32_t v)
+         if (!fifo_open()) {
+             return HLE_PB_HOLD;
+         }
+-        publish_get();
++        if (k_kelvin_acts[(m >> 2) & 0x7FF] || m < 0x0200 || g_pb.obj_class[subch & 7] != 0x97) {
++            publish_get();                      /* a trap, a flip, a semaphore, a blit */
++        } else {
++            publish_get_far();
++        }
+     }
+     subch &= 7;
+     if (pblog_left()) {
+@@ -1305,7 +1318,7 @@ static uint32_t count_run(void *opaque, unsigned subch, uint32_t m, bool noninc,
+     if (!fifo_open()) {
+         return 0;
+     }
+-    publish_get();
++    publish_get_far();
+     if (m == NV_NO_OPERATION) {
+         uint32_t k = 0;
+         while (k < n && !w[k]) {
+@@ -1334,7 +1347,7 @@ static uint32_t count_packets(void *opaque, const uint32_t *w, uint32_t n, uint3
+     if (g_pb.obj_class[subch] != 0x97 || g_pbd_join_on || pblog_left() || !fifo_open()) {
+         return 0;
+     }
+-    publish_get();
++    publish_get_far();
+     return hle_pbd_packets(subch, w, n, headers);
+ }
+ 
+@@ -1559,6 +1572,7 @@ static void consume_pass(void)
+     g_pb.in_run = true;
+     __atomic_thread_fence(__ATOMIC_RELEASE);    /* seen before any GET of this run (catch_up) */
+     g_run_put = put;
++    hle_pbd_pass();
+     int e = hle_pb_pusher_run(p, put, fetch, NULL, &k_count);
+     __atomic_store_n(&g_pb.in_run, false, __ATOMIC_RELEASE);
+     if (e) {

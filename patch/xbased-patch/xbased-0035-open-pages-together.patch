@@ -1,0 +1,86 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Open the pages the host writes together
+
+Page by page they were 3 or 4 mprotects each, about 1000 for a movie's 640x480
+picture: 14 % of the game's thread in Burnout 3's menu.
+
+---
+ native/hle/dirty.c  | 25 ++++++++++++++++++++++---
+ native/kernel/xmv.c |  5 +----
+ 2 files changed, 23 insertions(+), 7 deletions(-)
+
+diff --git a/native/hle/dirty.c b/native/hle/dirty.c
+index 6676ece2ba..fcdb92350d 100644
+--- a/native/hle/dirty.c
++++ b/native/hle/dirty.c
+@@ -330,6 +330,14 @@ static void first_write(uint32_t pa, uint32_t len)
+     opened(pa, 1);
+ }
+ 
++/* Pages in order, each had its barrier: writable in one go */
++static void open_run(uint32_t pa, uint32_t len)
++{
++    if (protect_runs(pa, len, false)) {
++        opened(pa, len);
++    }
++}
++
+ /* A store made beside the bytes the GPU's work holds on its page
+  * (mem/barrier.h hle_mem_store_beside), the page still protected: dirty to
+  * the trackers through g_hdirty. After the store: a look at the page between
+@@ -473,11 +481,18 @@ void hle_va_store(uint32_t va, uint32_t len)
+             nc_hle_watch_store(va, spa, 0, len);
+         }
+     }
++    /* pages in order in RAM opened together, once each had its barrier: page
++     * by page is 3 or 4 mprotects each, ~1000 for a movie's 640x480 picture */
++    uint32_t run = 0, run_n = 0;
+     for (uint32_t a = va & ~(NC_PAGE - 1); a < va + len; a += NC_PAGE) {
+         const uint32_t pa = nc_vm_phys(g_vm, a);
+         if (pa == UINT32_MAX || pa >= g_vm->phys_end) {
+             continue;
+         }
++        if (run_n && pa != run + run_n * NC_PAGE) {
++            open_run(run, run_n * NC_PAGE);
++            run_n = 0;
++        }
+         /* a page without access (barrier.c: a frame buffer or target whose
+          * image is newer, a report page): what a guest access's fault does,
+          * as a host write into it fails instead (EFAULT). Halo 2 streams
+@@ -487,11 +502,15 @@ void hle_va_store(uint32_t va, uint32_t len)
+         stale_open(pa, true);
+         nc_core_code_written(pa);
+         if (g_vm->wp[pa / NC_PAGE] == NC_WP_CLEAN) {
+-            first_write(pa, len);
+-        } else if (g_vm->wp[pa / NC_PAGE] == NC_WP_WRITTEN) {
+-            make_dirty(pa);             /* written already: its other views opened for the host */
++            hle_mem_first_write(pa, NC_PAGE, NULL);
++        }                               /* (NC_WP_WRITTEN: its other views opened for the host) */
++        if (!run_n++) {
++            run = pa;
+         }
+     }
++    if (run_n) {
++        open_run(run, run_n * NC_PAGE);
++    }
+ }
+ 
+ static struct {
+diff --git a/native/kernel/xmv.c b/native/kernel/xmv.c
+index 4f7cbb3995..476fc3dfab 100644
+--- a/native/kernel/xmv.c
++++ b/native/kernel/xmv.c
+@@ -120,12 +120,9 @@ bool nc_xmv_hook(NcKernel *k, NcFrame *f, uint32_t eip)
+         nc_frame_bypass_hook(f);
+         return true;
+     }
++    nc_vm_will_write(dst, pitch * (height - 1) + width * 4);    /* its pages opened at once, not fault by fault */
+     for (uint32_t row = 0; row < height; row += 2) {
+         const uint32_t rows = height - row < 2 ? 1 : 2;
+-        if (row % 16 == 0) {    /* its pages opened for writing by the block row, not fault by fault */
+-            const uint32_t n = height - row < 16 ? height - row : 16;
+-            nc_vm_will_write(dst, pitch * (n - 1) + width * 4);
+-        }
+         xmv_two_rows(nc_vm_host(vm, dst), pitch, nc_vm_host(vm, y), across * 16, nc_vm_host(vm, u),
+                      nc_vm_host(vm, v), width, rows, k_xmv[i].alpha);
+         dst += pitch * 2;

@@ -1,0 +1,37 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Write the profile of a build that records one at exit
+
+The process ends by _exit, which skips the profile runtime's own writer.
+
+---
+ native/app/win_main.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/native/app/win_main.c b/native/app/win_main.c
+index 7b10f3f269..53740f1946 100644
+--- a/native/app/win_main.c
++++ b/native/app/win_main.c
+@@ -569,6 +569,12 @@ static void drives_wait(void)
+     }
+ }
+ 
++#ifndef _WIN32
++/* a build that records a profile (-fprofile-instr-generate): it writes the
++ * file as the process ends, which _exit skips */
++extern int __llvm_profile_write_file(void) __attribute__((weak));
++#endif
++
+ /* xbased closes: the shaders built since their last write written, then
+  * the process ends at once. On Windows ExitProcess would first run every
+  * DLL's detach (the GPU driver's, the gamepads', the audio's) with the
+@@ -610,6 +616,10 @@ static _Noreturn void app_exit(int code)
+ #endif
+ #ifdef _WIN32
+     TerminateProcess(GetCurrentProcess(), (UINT)code);
++#else
++    if (__llvm_profile_write_file) {
++        __llvm_profile_write_file();
++    }
+ #endif
+     _exit(code);
+ }

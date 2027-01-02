@@ -1,0 +1,775 @@
+From: jokubasver <jokubas.ver@gmail.com>
+Subject: [PATCH] Cache the resolved state of draws
+
+A draw whose state was seen before skips hle_draw_cmd_draw() and takes the 7 KB
+of hle_draw_known() instead, which leaves the render thread's code in a
+Cortex-A35's 32 KB instruction cache. The render thread takes 3 to 7 % of a core
+less in Burnout 3 and Jet Set Radio Future.
+
+---
+ hw/xbox/hle/vk/back.c     |  10 +
+ hw/xbox/hle/vk/back_int.h |   3 +
+ hw/xbox/hle/vk/draw.c     | 562 +++++++++++++++++++++++++++++++++++++++++++++-
+ 3 files changed, 573 insertions(+), 2 deletions(-)
+
+diff --git a/hw/xbox/hle/vk/back.c b/hw/xbox/hle/vk/back.c
+index d13ebf6fb7..689569e226 100644
+--- a/hw/xbox/hle/vk/back.c
++++ b/hw/xbox/hle/vk/back.c
+@@ -721,6 +721,7 @@ static void straight_pass(VkCommandBuffer cb, const HleVkSurf *rt, const HleVkSu
+ static bool open_pass(bool lrz_off)
+ {
+     hle_back_breaks++;
++    hle_draw_env_changed();
+     HleVkSurf *rt = hle_surf_get(g_back.rt), *ds = hle_surf_get(g_back.ds);
+     if (rt && !hle_surf_ensure(rt)) {
+         rt = NULL;
+@@ -2808,6 +2809,9 @@ static void cmd_run_end(const HleCmdRunEnd *c);
+ static void dispatch(const HleCmdHdr *h)
+ {
+     const void *p = hle_cmd_payload(h);
++    if (h->op != HLE_OP_DRAW && h->op != HLE_OP_STATE_PART) {
++        hle_draw_env_changed();
++    }
+     switch (h->op) {
+     case HLE_OP_STATE: case HLE_OP_STATE_PART: case HLE_OP_VIEWPORT: case HLE_OP_VSH:
+     case HLE_OP_OBJ_CREATE: case HLE_OP_KICK: case HLE_OP_DRAW:
+@@ -2873,6 +2877,12 @@ static void dispatch(const HleCmdHdr *h)
+         hle_draw_cmd_tex(p, cb_get());
+         break;
+     case HLE_OP_DRAW: {
++        if (g_back.pass_open && !g_vis.active && !g_pix.active && !g_back.want_loop &&
++            hle_draw_known(p, g_back.fr[g_back.cur].cb, g_back.rt, g_back.ds, &g_back.vp)) {
++            g_back.st.draws++;
++            g_back.pass_used = true;
++            break;
++        }
+         /* a draw reading the target it renders: the pass renders in
+          * RENDERING_LOCAL_READ (reopened once when it was not) */
+         unsigned fb = hle_draw_fb_stages(p, g_back.rt);
+diff --git a/hw/xbox/hle/vk/back_int.h b/hw/xbox/hle/vk/back_int.h
+index 9ae70ee9fa..647f2656b2 100644
+--- a/hw/xbox/hle/vk/back_int.h
++++ b/hw/xbox/hle/vk/back_int.h
+@@ -206,6 +206,9 @@ void hle_draw_cmd_state_part(const HleCmdStatePart *p);
+ void hle_draw_cmd_tex(const HleCmdTex *c, VkCommandBuffer cb);
+ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id,
+                        uint32_t ds_id, const HleCmdViewport *vp);
++bool hle_draw_known(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id,
++                    uint32_t ds_id, const HleCmdViewport *vp);
++void hle_draw_env_changed(void);
+ /* The look-ahead (draw.c): a draw of the records to come, its key taken alone
+  * (nothing recorded: its pipeline built ahead when new); the render thread's
+  * state kept across the records' own (begin / end; resume: from the state the
+diff --git a/hw/xbox/hle/vk/draw.c b/hw/xbox/hle/vk/draw.c
+index 340c9da61d..623fe1a955 100644
+--- a/hw/xbox/hle/vk/draw.c
++++ b/hw/xbox/hle/vk/draw.c
+@@ -206,6 +206,7 @@ static struct {
+         unsigned retire;                /* recordings to start till its reset (0: none) */
+     } fx[HLE_FRAMES];
+     unsigned fxgen;                     /* the one sets are made in */
++    uint32_t fxepoch;                   /* bumped when draw descriptor sets retire/switch */
+     VkPipelineLayout layout;
+     uint32_t next_slot;
+     HleVkTex tex[HLE_MAX_TEX];
+@@ -635,6 +636,7 @@ static bool fx_next_gen(void)
+         if (!g_dr.fx[n].retire) {
+             g_dr.fx[g_dr.fxgen].retire = HLE_FRAMES;
+             g_dr.fxgen = n;
++            g_dr.fxepoch++;
+             return true;
+         }
+     }
+@@ -734,6 +736,7 @@ void hle_draw_slot(unsigned slot)
+                 T.vkResetDescriptorPool(g_hvk.dev, f->pool[p], 0);
+             }
+             f->cur = 0;
++            g_dr.fxepoch++;
+         }
+     }
+ }
+@@ -1145,8 +1148,14 @@ static void retire(VkImage img, VkImageView view, VkImageView cube_view, VkDevic
+     }
+ }
+ 
++#define TEX_VERS 4096u
++static uint32_t g_tex_ver[TEX_VERS];
++
+ static void tex_free(HleVkTex *t)
+ {
++    if (t->id) {
++        g_tex_ver[t->id % TEX_VERS]++;
++    }
+     if (t->img) {
+         retire(t->img, t->view, t->cube_view, t->mem, t->slot);
+     }
+@@ -1198,6 +1207,7 @@ void hle_draw_cmd_tex(const HleCmdTex *c, VkCommandBuffer cb)
+         return;
+     }
+     HleVkTex *t = tex_find(c->id);
++    bool made = false;
+     uint32_t cd = c->faces == 1 && c->d > 1 ? c->d : 1;
+     if (t && (t->xfmt != c->xfmt || t->w != c->w || t->h != c->h || t->levels != c->levels ||
+               t->faces != c->faces || t->d != cd)) {
+@@ -1235,6 +1245,10 @@ void hle_draw_cmd_tex(const HleCmdTex *c, VkCommandBuffer cb)
+         t->slot = take_slot();
+         t->linear = (hle_fmt_info(c->xfmt)->flags & HLE_FI_LIN) != 0;
+         write_tex_slot(t);
++        made = true;
++    }
++    if (made || t->amin != (uint8_t)c->amin) {
++        g_tex_ver[c->id % TEX_VERS]++;
+     }
+     t->amin = (uint8_t)c->amin;
+     VkImageMemoryBarrier2 b = {
+@@ -1435,6 +1449,7 @@ static void gc_forget(uint32_t id);
+ 
+ void hle_draw_forget_surf(uint32_t id)
+ {
++    g_tex_ver[id % TEX_VERS]++;
+     gc_forget(id);
+     hle_slottab_drop(&g_dr.sslot, id, surf_slot_gone);
+ }
+@@ -1611,6 +1626,7 @@ static bool part_of_target(const HleCmdDraw *c, unsigned st, uint32_t rt_id)
+  * the copy: the console's edges against the sky softened, and at a scale a grey
+  * band round each. Not drawn: the scale itself makes them finer.
+  */
++#define POST_TITLE 0x534300FAu
+ enum { POST_NONE, POST_WATER, POST_GLOW, POST_EDGES };
+ static struct { uint32_t from, to; } g_post_copy[2];  /* the last draw, if it copied a target's colours (1: dry) */
+ 
+@@ -1622,7 +1638,7 @@ static const HleVkSurf *stage_target(const HleCmdDraw *c, unsigned st)
+ 
+ static unsigned post_rule(const HleCmdDraw *c, uint32_t rt_id)
+ {
+-    if (g_hle.title.xbe.title_id != 0x534300FAu || !g_dr.st_valid || !g_dr.st.psh) {
++    if (g_hle.title.xbe.title_id != POST_TITLE || !g_dr.st_valid || !g_dr.st.psh) {
+         return POST_NONE;
+     }
+     const HleVkSurf *rt = hle_surf_get(rt_id), *t;
+@@ -2433,6 +2449,7 @@ void hle_draw_loop_end(void)
+  * live in the surface image, so the uploaded copy goes. */
+ void hle_draw_forget_tex(uint32_t id)
+ {
++    g_tex_ver[id % TEX_VERS]++;
+     HleVkTex *t = tex_find(id);
+     if (t) {
+         tex_free(t);
+@@ -3154,8 +3171,11 @@ static void pipe_retire_full(HleRetireTab *t, void *ctx)
+  * three quarters of the way through: every primitive after that missing). */
+ static void uber_slot_free(uint16_t us, uint64_t owner);
+ 
++static void known_clear(void);
++
+ static void pipe_flush(void)
+ {
++    known_clear();                      /* (they hold pipelines let go here) */
+     unsigned keep = 0, let_go = 0;
+     for (unsigned i = 0; i < g_dr.npipes; i++) {
+         const HlePipe e = g_dr.pipes[i];
+@@ -6827,16 +6847,38 @@ void hle_draw_prebuild(void)
+ 
+ /* ---- draw ---------------------------------------------------------------------- */
+ 
++static uint64_t g_st_hash;
++
++static inline uint64_t st_word(uint32_t i, uint32_t w)
++{
++    uint64_t x = ((uint64_t)(i + 1) << 32 | w) * 0xFF51AFD7ED558CCDull;
++    x = (x ^ x >> 32) * 0xC4CEB9FE1A85EC53ull;
++    return x ^ x >> 29;
++}
++
+ void hle_draw_cmd_state(const HleCmdState *s)
+ {
+     g_dr.st = *s;
+     g_dr.st_valid = true;
++    const uint32_t *w = (const uint32_t *)&g_dr.st;
++    g_st_hash = 0;
++    for (uint32_t i = 0; i < sizeof(g_dr.st) / 4; i++) {
++        g_st_hash += st_word(i, w[i]);
++    }
+ }
+ 
+ void hle_draw_cmd_state_part(const HleCmdStatePart *p)
+ {
+     if (g_dr.st_valid && p->off < sizeof(g_dr.st) && p->len <= sizeof(g_dr.st) - p->off) {
+-        memcpy((uint8_t *)&g_dr.st + p->off, p + 1, p->len);
++        uint32_t *w = (uint32_t *)&g_dr.st;
++        const uint32_t *n = (const uint32_t *)(p + 1), i0 = p->off / 4, i1 = i0 + p->len / 4;
++        for (uint32_t i = i0; i < i1; i++) {
++            const uint32_t v = n[i - i0];
++            if (w[i] != v) {
++                g_st_hash += st_word(i, v) - st_word(i, w[i]);
++                w[i] = v;
++            }
++        }
+     }
+ }
+ 
+@@ -8152,6 +8194,8 @@ static struct {
+     VkBuffer ibuf;
+     bool bc_lost;                   /* a pipeline without colour zeroed the driver's
+                                        blend constants (HLE_QUIRK_BLEND_CONST_RESET) */
++    const void *known;              /* last Known* recorded (fast path) */
++    uint32_t vi;                    /* last g_known.vi index + 1 */
+ } g_rec;
+ 
+ static void ub_dyn_state(VkCommandBuffer cb, const UbDyn *d)
+@@ -8198,6 +8242,22 @@ void hle_draw_state_lost(void)
+ void hle_draw_depth_lost(void)
+ {
+     g_rec.zt = g_rec.zw = g_rec.zop = g_rec.stn = UINT32_MAX;
++    g_rec.known = NULL;
++}
++
++static VkDescriptorSet fixed_bind_set(const uint32_t tex_raw[HLE_FF_STAGES])
++{
++    FixedKey k;
++    const FixedImg *img[HLE_FF_STAGES];
++    for (unsigned s = 0; s < HLE_FF_STAGES; s++) {
++        uint32_t slot = MIN(tex_raw[s] & 0xFFFFu, HLE_MAX_IMAGES - 1u);
++        uint32_t smp = (tex_raw[s] >> 16) & 0x0FFFu;
++        img[s] = &g_dr.mirror[slot];
++        k.id[s] = g_dr.mirror_id[slot];
++        smp = smp < g_dr.nsmp ? smp : 0;
++        k.smp[s] = g_dr.smp[smp].s;
++    }
++    return fixed_set(&k, img);
+ }
+ 
+ /* A strip batch bound its own index buffer (batch.c). */
+@@ -8234,6 +8294,7 @@ void hle_draw_ibuf_lost(void)
+ void hle_draw_set0_lost(void)
+ {
+     g_rec.set0 = VK_NULL_HANDLE;
++    g_rec.known = NULL;
+ }
+ 
+ /* new != the recorded value (always when nothing is recorded); records it */
+@@ -8366,6 +8427,491 @@ static void draw_again(VkCommandBuffer cb, const HleCmdDraw *c, uint32_t vfirst)
+     }
+ }
+ 
++/* ---- known draws (draw-state cache) -----------------------------------------
++ * Titles draw the same objects frame after frame with the same pipeline,
++ * descriptors, dynamic state and vertex layout, differing only in constants,
++ * vertex/index offsets and count. Caching the resolved draw state under a
++ * hash of (environment, HleCmdState, HleCmdDraw, texture versions) skips the
++ * monolithic hle_draw_cmd_draw body on ~95-98% of draws and keeps the render
++ * thread's hot path inside the Cortex-A35's 32 KB L1 instruction cache. */
++#define KNOWN_N  4096u                  /* entries, 2-way set-associative */
++#define KNOWN_VI 64u
++
++typedef struct Known {
++    VkPipeline pipe;
++    VkDescriptorSet set0;               /* caps.bindless off */
++    uint32_t tex_raw[HLE_FF_STAGES];    /* pre-fixed_bind pc.tex[] */
++    uint32_t fxepoch;
++    VkViewport vp;
++    VkRect2D sc;
++    HleFfPush pc;
++    uint32_t cull, ff, topo, zt, zw, zop, bias_en, stn, sop[4], sraw[4], smask, swmask, sref;
++    float bias[2], bc[4];
++    uint32_t vi;                        /* g_known.vi[] index + 1 */
++    uint8_t surfs;                      /* stages sampling a surface or missing tex */
++    bool ds_written, has_cfmt;
++} Known;
++
++static struct {
++    uint64_t *key;                      /* KNOWN_N; 0 = empty */
++    Known *e;
++    unsigned turn;
++    struct {
++        uint32_t nbd, nad;
++        VkVertexInputBindingDescription2EXT bd[HLE_DRAW_MAX_BIND];
++        VkVertexInputAttributeDescription2EXT ad[HLE_DRAW_ATTRS];
++    } vi[KNOWN_VI];
++    uint32_t nvi;
++    bool env_ok, on;
++    uint64_t env;
++    uint32_t rt, ds;
++} g_known;
++
++static inline uint64_t known_step(uint64_t h, uint64_t v)
++{
++    h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
++    return h;
++}
++
++static void known_clear(void)
++{
++    if (g_known.key) {
++        memset(g_known.key, 0, KNOWN_N * sizeof(*g_known.key));
++    }
++    g_known.nvi = 0;
++    g_rec.vi = 0;
++    g_rec.known = NULL;
++}
++
++void hle_draw_env_changed(void)
++{
++    g_known.env_ok = false;
++}
++
++static uint64_t known_surf_hash(uint64_t h, uint32_t id, const HleVkSurf *s)
++{
++    h = known_step(h, id);
++    if (s) {
++        h = known_step(h, (uint64_t)(uint32_t)s->fmt << 32 | s->scale);
++        h = known_step(h, (uint64_t)s->w << 32 | s->h);
++        h = known_step(h, (uint64_t)s->d.w << 32 | s->d.h);
++        h = known_step(h, (uint64_t)s->d.xfmt << 32 | s->aspect);
++        h = known_step(h, (uint64_t)(s->d.parent != 0) | (uint64_t)s->general << 1 |
++                          (uint64_t)s->local_read << 2 | 8u);
++    }
++    return h;
++}
++
++static void known_env(uint32_t rt_id, uint32_t ds_id, const HleCmdViewport *vpc)
++{
++    g_known.env_ok = true;
++    g_known.on = g_dr.ready && g_dr.st_valid && !g_dry && !g_norec && !g_hle_gpucut &&
++                 !g_probe.nvsh && g_psf_frame < 0 && !g_hle_zeq && !vpc->xclip &&
++                 !(g_hle.title.xbe.title_id == POST_TITLE && g_hle_rscale > 1) &&    /* (post_drawn) */
++                 !nc_devenv("XBASED_HLE_SKIPVSH");
++#ifdef XBASED_DEVCTL
++    g_known.on &= !g_dc.on && !g_dc.nsk && !g_dc.nvs;
++#endif
++    g_known.rt = rt_id;
++    g_known.ds = ds_id;
++    if (!g_known.on) {
++        return;
++    }
++    uint64_t h = known_surf_hash(1, rt_id, hle_surf_get(rt_id));
++    h = known_surf_hash(h, ds_id, hle_surf_get(ds_id));
++    h = known_step(h, (uint64_t)g_hle_rscale << 32 | (uint64_t)hle_present_smooth2d());
++    h = known_step(h, g_hle_quirks);
++    h = known_step(h, (uint64_t)vpc->x << 32 | vpc->y);
++    h = known_step(h, (uint64_t)vpc->w << 32 | vpc->h);
++    h = known_step(h, vpc->clip);
++    if (vpc->clip) {
++        h = known_step(h, (uint64_t)(uint32_t)vpc->cx1 << 32 | (uint32_t)vpc->cy1);
++        h = known_step(h, (uint64_t)(uint32_t)vpc->cx2 << 32 | (uint32_t)vpc->cy2);
++    }
++    g_known.env = h;
++}
++
++static uint64_t known_key(const HleCmdDraw *c)
++{
++    uint64_t h = known_step(g_known.env ^ g_st_hash,
++                            (uint64_t)c->prim << 32 | (uint64_t)(c->ib_off != UINT32_MAX) << 8 |
++                            (uint64_t)c->restart);
++    for (unsigned st = 0; st < HLE_TSS_STAGES; st++) {
++        h = known_step(h, (uint64_t)c->tex[st] << 32 | c->tex_rect[st]);
++        if (c->tex[st]) {
++            h = known_step(h, g_tex_ver[c->tex[st] % TEX_VERS]);
++        }
++    }
++    h = known_step(h, (uint64_t)c->tex_unset << 32 | c->tex_lin);
++    h = known_step(h, (uint64_t)c->tex_zcol << 32 | c->tex_ord);
++    h = known_step(h, c->vsh);
++    uint32_t f0, f1, f2, f3, f4;
++    memcpy(&f0, &c->valpha, 4);
++    memcpy(&f1, &c->zscale, 4);
++    memcpy(&f2, &c->zconst, 4);
++    memcpy(&f3, &c->zmin, 4);
++    memcpy(&f4, &c->zmax, 4);
++    h = known_step(h, (uint64_t)f0 << 32 | c->tex_q1);
++    h = known_step(h, (uint64_t)f1 << 32 | f2);
++    h = known_step(h, (uint64_t)f3 << 32 | f4);
++    const uint32_t nb = MIN(c->nbind, (uint32_t)HLE_DRAW_MAX_BIND);
++    h = known_step(h, nb);
++    for (uint32_t i = 0; i < nb; i++) {
++        h = known_step(h, (uint64_t)(c->bind_off[i] & 3u) << 32 | c->bind_stride[i]);
++    }
++    for (unsigned i = 0; i < HLE_DRAW_ATTRS; i += 2) {
++        h = known_step(h, (uint64_t)c->attr[i] << 32 | c->attr[i + 1]);
++    }
++    h = known_step(h, (uint64_t)c->flat2d << 32 | c->one_w);
++    h = known_step(h, (uint64_t)c->taps << 32 | c->tex_edge);
++    h = known_step(h, (uint64_t)c->psize << 32 | c->rt_xa);
++    h = known_step(h, c->aa_corner);
++    return h | 1ull;
++}
++
++static bool same_vi(uint32_t nbd, const VkVertexInputBindingDescription2EXT *bd,
++                    uint32_t nad, const VkVertexInputAttributeDescription2EXT *ad,
++                    uint32_t nbd2, const VkVertexInputBindingDescription2EXT *bd2,
++                    uint32_t nad2, const VkVertexInputAttributeDescription2EXT *ad2)
++{
++    if (nbd != nbd2 || nad != nad2) {
++        return false;
++    }
++    for (uint32_t i = 0; i < nbd; i++) {
++        if (bd[i].binding != bd2[i].binding || bd[i].stride != bd2[i].stride ||
++            bd[i].inputRate != bd2[i].inputRate || bd[i].divisor != bd2[i].divisor) {
++            return false;
++        }
++    }
++    for (uint32_t i = 0; i < nad; i++) {
++        if (ad[i].location != ad2[i].location || ad[i].binding != ad2[i].binding ||
++            ad[i].format != ad2[i].format || ad[i].offset != ad2[i].offset) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static uint32_t known_vi(void)
++{
++    for (uint32_t i = 0; i < g_known.nvi; i++) {
++        if (same_vi(g_known.vi[i].nbd, g_known.vi[i].bd, g_known.vi[i].nad, g_known.vi[i].ad,
++                    g_rec.nbd, g_rec.bd, g_rec.nad, g_rec.ad)) {
++            return i + 1;
++        }
++    }
++    if (g_known.nvi == KNOWN_VI) {
++        known_clear();
++    }
++    const uint32_t i = g_known.nvi++;
++    g_known.vi[i].nbd = g_rec.nbd;
++    g_known.vi[i].nad = g_rec.nad;
++    memcpy(g_known.vi[i].bd, g_rec.bd, sizeof(g_rec.bd));
++    memcpy(g_known.vi[i].ad, g_rec.ad, sizeof(g_rec.ad));
++    return i + 1;
++}
++
++static void known_add(const HleCmdDraw *c, uint32_t rt_id, uint32_t ds_id,
++                      const HleCmdViewport *vpc, const uint32_t tex_raw[HLE_FF_STAGES],
++                      bool has_cfmt, bool ds_written)
++{
++    if (!g_known.env_ok) {
++        known_env(rt_id, ds_id, vpc);
++    }
++    if (!g_known.on) {
++        return;
++    }
++    if (!g_known.key) {
++        g_known.key = g_new0(uint64_t, KNOWN_N);
++        g_known.e = g_new0(Known, KNOWN_N);
++    }
++    const uint32_t vi = known_vi();
++    const uint64_t key = known_key(c);
++    uint32_t i = (uint32_t)((key >> 1) % KNOWN_N);
++    if (g_known.key[i] && g_known.key[i] != key) {
++        i = !g_known.key[i ^ 1] || g_known.key[i ^ 1] == key || (g_known.turn++ & 1) ? i ^ 1 : i;
++    }
++    Known *e = &g_known.e[i];
++    g_known.key[i] = key;
++    e->pipe = g_rec.pipe;
++    e->set0 = g_rec.set0;
++    memcpy(e->tex_raw, tex_raw, sizeof(e->tex_raw));
++    e->fxepoch = g_dr.fxepoch;
++    e->vp = g_rec.vp;
++    e->sc = g_rec.sc;
++    e->pc = g_rec.pc;
++    e->cull = g_rec.cull;
++    e->ff = g_rec.ff;
++    e->topo = g_rec.topo;
++    e->zt = g_rec.zt;
++    e->zw = g_rec.zw;
++    e->zop = g_rec.zop;
++    e->bias_en = g_rec.bias_en;
++    memcpy(e->bias, g_rec.bias, sizeof(e->bias));
++    e->stn = g_rec.stn;
++    memcpy(e->sop, g_rec.sop, sizeof(e->sop));
++    memcpy(e->sraw, g_rec.sraw, sizeof(e->sraw));
++    e->smask = g_rec.smask;
++    e->swmask = g_rec.swmask;
++    e->sref = g_rec.sref;
++    memcpy(e->bc, g_rec.bc, sizeof(e->bc));
++    e->vi = vi;
++    e->surfs = 0;
++    for (unsigned st = 0; st < HLE_TSS_STAGES; st++) {
++        e->surfs |= (uint8_t)((c->tex[st] && !tex_find(c->tex[st])) << st);
++    }
++    e->ds_written = ds_written;
++    e->has_cfmt = has_cfmt;
++    g_rec.vi = vi;
++    g_rec.known = NULL;
++}
++
++static bool known_surfaces(const Known *e, const HleCmdDraw *c, uint32_t rt_id)
++{
++    for (unsigned st = 0; st < HLE_TSS_STAGES; st++) {
++        if (!(e->surfs >> st & 1)) {
++            continue;
++        }
++        HleVkSurf *s = tex_surface(c->tex[st], rt_id);
++        if (s && (s->general ? hle_surf_read_pending(s, rt_id)
++                             : s->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) {
++            return false;
++        }
++        if ((s ? surf_slot(s, stage_ord(c, st), false) : 0u) != (e->tex_raw[st] & 0xFFFFu)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static void known_record_state(VkCommandBuffer cb, const Known *e, uint32_t consts_off)
++{
++    if (REC_CHANGED(pipe, e->pipe)) {
++        T.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, e->pipe);
++        g_dr.emits[EM_PIPE]++;
++        if (hle_quirk(HLE_QUIRK_STATE_AFTER_PIPELINE)) {
++            hle_draw_state_lost();
++            g_rec.pipe = e->pipe;
++        } else if (hle_quirk(HLE_QUIRK_VI_AFTER_PIPELINE)) {
++            g_rec.nbd = UINT32_MAX;
++            g_rec.vi = 0;
++        }
++        g_rec.bc_lost |= !e->has_cfmt && hle_quirk(HLE_QUIRK_BLEND_CONST_RESET);
++    }
++    if (!g_rec.valid) {
++        if (g_hvk.caps.bindless) {
++            T.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dr.layout, 0, 1,
++                                      &g_dr.set, 0, NULL);
++        }
++        if (g_hvk.caps.eds2) {
++            T.vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
++        }
++    }
++    if (REC_CHANGED(set1_off, consts_off)) {
++        T.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dr.layout, 1, 1,
++                                  &g_dr.cset, 1, &consts_off);
++        g_dr.emits[EM_SET1]++;
++    }
++    if (!g_rec.valid || memcmp(&g_rec.vp, &e->vp, sizeof(e->vp))) {
++        g_rec.vp = e->vp;
++        T.vkCmdSetViewport(cb, 0, 1, &e->vp);
++        g_dr.emits[EM_VP]++;
++    }
++    if (!g_rec.valid || memcmp(&g_rec.sc, &e->sc, sizeof(e->sc))) {
++        g_rec.sc = e->sc;
++        T.vkCmdSetScissor(cb, 0, 1, &e->sc);
++        g_dr.emits[EM_SC]++;
++    }
++    if (!g_hvk.caps.bindless && e->set0 && (!g_rec.valid || g_rec.set0 != e->set0)) {
++        g_rec.set0 = e->set0;
++        T.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dr.layout, 0, 1,
++                                  &e->set0, 0, NULL);
++    }
++    if (!g_rec.valid || memcmp(&g_rec.pc, &e->pc, sizeof(e->pc))) {
++        g_rec.pc = e->pc;
++        if (g_hle_push_in != HLE_PUSH_CONSTANTS) {
++            push_block(cb, &e->pc);
++        } else {
++            T.vkCmdPushConstants(cb, g_dr.layout,
++                                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
++                                 sizeof(e->pc), &e->pc);
++        }
++        g_dr.emits[EM_PC]++;
++    }
++    const bool eds1 = g_hvk.caps.eds1, eds2 = g_hvk.caps.eds2;
++    if (REC_CHANGED(cull, e->cull) && eds1) {
++        T.vkCmdSetCullMode(cb, g_rec.cull);
++        g_dr.emits[EM_DYN]++;
++    }
++    if (REC_CHANGED(ff, e->ff) && eds1) {
++        T.vkCmdSetFrontFace(cb, (VkFrontFace)g_rec.ff);
++        g_dr.emits[EM_DYN]++;
++    }
++    if (REC_CHANGED(topo, e->topo) && eds1) {
++        T.vkCmdSetPrimitiveTopology(cb, (VkPrimitiveTopology)g_rec.topo);
++        g_dr.emits[EM_DYN]++;
++    }
++    if (REC_CHANGED(zt, e->zt) && eds1) {
++        T.vkCmdSetDepthTestEnable(cb, g_rec.zt);
++        g_dr.emits[EM_DYN]++;
++    }
++    if (REC_CHANGED(zw, e->zw) && eds1) {
++        T.vkCmdSetDepthWriteEnable(cb, g_rec.zw);
++        g_dr.emits[EM_DYN]++;
++    }
++    if (REC_CHANGED(zop, e->zop) && eds1) {
++        T.vkCmdSetDepthCompareOp(cb, (VkCompareOp)g_rec.zop);
++        g_dr.emits[EM_DYN]++;
++    }
++    if (REC_CHANGED(bias_en, e->bias_en) && eds2) {
++        T.vkCmdSetDepthBiasEnable(cb, g_rec.bias_en);
++        g_dr.emits[EM_DYN]++;
++    }
++#ifndef XBASED_DOZEN
++    if (!g_rec.valid || memcmp(g_rec.bias, e->bias, sizeof(e->bias))) {
++        memcpy(g_rec.bias, e->bias, sizeof(e->bias));
++        T.vkCmdSetDepthBias(cb, e->bias[0], 0.0f, e->bias[1]);
++        g_dr.emits[EM_DYN]++;
++    }
++#endif
++    if (REC_CHANGED(stn, e->stn) && eds1) {
++        T.vkCmdSetStencilTestEnable(cb, g_rec.stn);
++        g_dr.emits[EM_DYN]++;
++    }
++    if (!g_rec.valid || memcmp(g_rec.sop, e->sop, sizeof(e->sop))) {
++        memcpy(g_rec.sraw, e->sraw, sizeof(e->sraw));
++        memcpy(g_rec.sop, e->sop, sizeof(e->sop));
++        if (eds1) {
++            T.vkCmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_AND_BACK, (VkStencilOp)e->sop[0],
++                                (VkStencilOp)e->sop[1], (VkStencilOp)e->sop[2], (VkCompareOp)e->sop[3]);
++            g_dr.emits[EM_DYN]++;
++        }
++    }
++#ifndef XBASED_DOZEN
++    if (REC_CHANGED(smask, e->smask)) {
++        T.vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, g_rec.smask);
++        g_dr.emits[EM_DYN]++;
++    }
++    if (REC_CHANGED(swmask, e->swmask)) {
++        T.vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, g_rec.swmask);
++        g_dr.emits[EM_DYN]++;
++    }
++#else
++    g_rec.swmask = e->swmask;
++#endif
++    if (REC_CHANGED(sref, e->sref)) {
++        T.vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, g_rec.sref);
++        g_dr.emits[EM_DYN]++;
++    }
++    const bool bc_reset = g_rec.bc_lost && e->has_cfmt;
++    if (!g_rec.valid || memcmp(g_rec.bc, e->bc, sizeof(e->bc)) || bc_reset) {
++        memcpy(g_rec.bc, e->bc, sizeof(e->bc));
++        if (bc_reset) {
++            const float other[4] = { e->bc[0], e->bc[1], e->bc[2], e->bc[3] == 0.0f ? 1.0f : 0.0f };
++            T.vkCmdSetBlendConstants(cb, other);
++            g_rec.bc_lost = false;
++        }
++        T.vkCmdSetBlendConstants(cb, e->bc);
++        g_dr.emits[EM_DYN]++;
++    }
++}
++
++bool hle_draw_known(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, uint32_t ds_id,
++                    const HleCmdViewport *vpc)
++{
++    if (!c->vsh || !c->nbind || c->fog_carry_on) {
++        return false;
++    }
++    if (!g_known.env_ok) {
++        known_env(rt_id, ds_id, vpc);
++    }
++    if (!g_known.on || !g_known.key) {
++        return false;
++    }
++    const uint64_t key = known_key(c);
++    uint32_t i = (uint32_t)((key >> 1) % KNOWN_N);
++    if (g_known.key[i] != key && g_known.key[i ^= 1] != key) {
++        return false;
++    }
++    Known *e = &g_known.e[i];
++    if (e->surfs && !known_surfaces(e, c, rt_id)) {
++        return false;
++    }
++    if (!g_hvk.caps.bindless && (e->surfs || e->fxepoch != g_dr.fxepoch)) {
++        e->set0 = fixed_bind_set(e->tex_raw);
++        e->fxepoch = g_dr.fxepoch;
++        g_rec.known = NULL;
++    }
++    if (g_rec.valid && g_rec.known == e) {
++        if (REC_CHANGED(set1_off, c->consts_off)) {
++            T.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dr.layout, 1, 1,
++                                      &g_dr.cset, 1, &c->consts_off);
++            g_dr.emits[EM_SET1]++;
++        }
++    } else {
++        known_record_state(cb, e, c->consts_off);
++        g_rec.known = e;
++    }
++    bool vi = false;
++    if (!g_rec.valid || g_rec.vi != e->vi) {
++        const __typeof__(g_known.vi[0]) *l = &g_known.vi[e->vi - 1];
++        vi = rec_vertex_input(l->nbd, l->bd, l->nad, l->ad);
++        g_rec.vi = e->vi;
++        if (vi && g_hvk.caps.vids) {
++            T.vkCmdSetVertexInputEXT(cb, l->nbd, l->bd, l->nad, l->ad);
++            g_dr.emits[EM_VI]++;
++        }
++    }
++    const uint32_t nb = MIN(c->nbind, (uint32_t)HLE_DRAW_MAX_BIND);
++    VkBuffer bufs[HLE_DRAW_MAX_BIND];
++    VkDeviceSize offs[HLE_DRAW_MAX_BIND];
++    for (uint32_t b = 0; b < nb; b++) {
++        bufs[b] = g_harena.buf;
++        offs[b] = c->bind_off[b];
++    }
++    const uint32_t vfirst = first_vertex(nb, c->bind_stride, offs);
++    if (rec_vertex_buffers(nb, bufs, offs) || (vi && !g_hvk.caps.vids)) {
++        if (!g_hvk.caps.vids && g_hvk.caps.eds1) {
++            VkDeviceSize st[HLE_DRAW_MAX_BIND];
++            for (uint32_t b = 0; b < nb; b++) {
++                st[b] = c->bind_stride[b];
++            }
++            T.vkCmdBindVertexBuffers2(cb, 0, nb, bufs, offs, NULL, st);
++        } else {
++            T.vkCmdBindVertexBuffers(cb, 0, nb, bufs, offs);
++        }
++        g_dr.emits[EM_VB]++;
++    }
++    if (c->ib_off != UINT32_MAX) {
++        hle_batch_flush(cb);
++        if (REC_CHANGED(ibuf, g_harena.buf)) {
++            T.vkCmdBindIndexBuffer(cb, g_harena.buf, 0, VK_INDEX_TYPE_UINT16);
++        }
++        const bool restart = c->restart && g_hvk.caps.eds2;
++        if (restart) {
++            T.vkCmdSetPrimitiveRestartEnable(cb, VK_TRUE);
++        }
++        T.vkCmdDrawIndexed(cb, c->count, 1, c->ib_off / 2, (int32_t)vfirst, 0);
++        if (restart) {
++            T.vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
++        }
++    } else if ((c->prim == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
++                c->prim == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ||
++                c->prim == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP) &&
++               hle_batch_draw(cb, (VkPrimitiveTopology)c->prim, vfirst, c->count)) {
++        /* held for strip batching */
++    } else {
++        T.vkCmdDraw(cb, c->count, 1, vfirst, 0);
++    }
++    g_rec.valid = true;
++    if (e->ds_written) {
++        hle_surf_written(hle_surf_get(ds_id));
++    }
++    g_dr.draws++;
++    g_dr.verts += c->count;
++    return true;
++}
++
+ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, uint32_t ds_id,
+                        const HleCmdViewport *vpc)
+ {
+@@ -9626,6 +10172,8 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id,
+             pc.tex[st] |= HLE_TEX_SMOOTH2D;
+         }
+     }
++    uint32_t tex_raw[HLE_FF_STAGES];
++    memcpy(tex_raw, pc.tex, sizeof(tex_raw));
+     if (!g_hvk.caps.bindless) {
+         fixed_bind(cb, &pc);            /* the textures a set of the draw's own */
+     }
+@@ -9926,6 +10474,14 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id,
+         }
+     }
+     g_rec.valid = true;
++    g_rec.known = NULL;
++    g_rec.vi = 0;
++    if (!g_dry && c->vsh && c->nbind && !c->fog_carry_on && us < 0 && !p2 && !vpc->xclip &&
++        c->tex[0] != rt_id && c->tex[1] != rt_id && c->tex[2] != rt_id && c->tex[3] != rt_id &&
++        c->tex[0] != ds_id && c->tex[1] != ds_id && c->tex[2] != ds_id && c->tex[3] != ds_id) {
++        const bool dsw = ds && (g_rec.zw || (stn && g_rec.swmask && (g_rec.sop[0] | g_rec.sop[1] | g_rec.sop[2])));
++        known_add(c, rt_id, ds_id, vpc, tex_raw, k.cfmt != 0, dsw);
++    }
+     g_dr.draws++;
+     g_dr.verts += c->count;
+     g_dr.fogged += s->rs[RS_FOGENABLE] != 0;
+@@ -10162,6 +10718,8 @@ static void left_start(void)
+ 
+ void hle_draw_run_end(void)
+ {
++    known_clear();
++    g_dr.fxepoch++;
+     ahead_run_end();
+     /* the workers: queued jobs dropped, those done taken */
+     hle_pipe_drop_queued();
