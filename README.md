@@ -79,6 +79,11 @@ Some recipes have extra requirements:
   dArkOS (Debian 13) with the 5.10 kernel and RetroArch's `vulkan` video
   driver. `patch/hakux-lr-patch/hakux-lr.profdata.xz` is a profile recorded on an RK3326; the
   recipe explains how to record a new one after changing the code.
+- **xbased (original Xbox):** needs clang 19 or later, lld, Debian's arm64
+  cross libraries (the script lists missing ones) and Rust with the
+  `aarch64-unknown-linux-gnu` target. It runs only on dArkOS (Debian 13) with
+  the 5.10 kernel. `XBASED_PATCHES=0` builds the unmodified release, and
+  `patch/xbased-patch/xbased.profdata.xz` is a profile recorded on an RK3326.
 - **Vulkan WSI layer:** builds in a Debian 13 container and needs Docker instead
   of the SDK.
 
@@ -102,9 +107,9 @@ Vulkan is built into the same binaries as GLES, so the render API is chosen in
 each emulator's settings. It requires the g29p1 Mali driver on the 5.10 kernel.
 Covered: RetroArch (`vulkan` video driver; the hakuX-lr core needs it),
 standalone Flycast and PPSSPP (through SDL2's KMSDRM `VK_KHR_display`),
-SDL2/SDL3 and DSperate. Not covered:
-DuckStation (its Vulkan renderer is disabled and it cannot make a KMS surface)
-and the GLES-only cores.
+SDL2/SDL3, DSperate and xbased (Vulkan only). Not covered: DuckStation (its
+Vulkan renderer is disabled and it cannot make a KMS surface) and the GLES-only
+cores.
 
 `./build.sh vulkan-wsi-layer` builds Arm's Vulkan window-system integration
 layer (pinned upstream vulkan-wsi-layer) for arm64 and armhf, replacing the
@@ -148,6 +153,7 @@ installing that build replaces the ones in ArkOS4Clone. Change them here:
 | `azahar` | launchers from `scripts/azahar-defaults/` |
 | `dolphinsa` | launcher and default settings from `scripts/dolphinsa-defaults/` |
 | `kodi` | launcher from `scripts/kodi-defaults/` |
+| `xbased` | launcher and default settings from `scripts/xbased-defaults/` |
 
 Not installed, copy these by hand: `mame`, `ymir`, `dolphin-3326-osd`,
 `dsperate-450-3326*`, `dsperate-460-3326*` and the `libretro_cores*` recipes.

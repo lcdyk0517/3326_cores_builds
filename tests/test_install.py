@@ -155,6 +155,9 @@ class InstallTests(unittest.TestCase):
                 "output/opt/malisx2/malisx2.json": "opt/malisx2/malisx2.json",
                 "output/opt/kodi/bin/kodi": "opt/kodi/bin/kodi",
                 "scripts/kodi-defaults/kodi.sh": "usr/local/bin/kodi.sh",
+                "output/opt/xbased/xbased": "opt/xbased/xbased",
+                "output/opt/xbased/fonts/Play-Regular.ttf": "opt/xbased/fonts/Play-Regular.ttf",
+                "scripts/xbased-defaults/xbased.sh": "usr/local/bin/xbased.sh",
                 "output/usr/local/bin/kxstatus": "usr/local/bin/kxstatus",
                 f"output/{cores}azahar_libretro.so": cores + "azahar_libretro.so",
                 f"output/{cores}azahar_libretro.info": cores + "azahar_libretro.info",
@@ -172,7 +175,7 @@ class InstallTests(unittest.TestCase):
         self.file(self.source / "j2me-native/dist/phoneME-brick-jit-3326/config.json")
         config = self.file(self.image("opt/phoneME/config.json"), b"mine")
         actions = self.plan()
-        self.assertEqual(len(actions), 15)
+        self.assertEqual(len(actions), 18)
         installer.apply(actions)
         for action in actions:
             self.assertEqual(action.destination.read_bytes(),

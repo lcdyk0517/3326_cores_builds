@@ -165,6 +165,7 @@ class Installer:
             "yabasanshirosa": "yabasanshiro", "krkr2": "krkr2",
             "drastic-kk": "drastic-kk/libs",
             "armsx2": "armsx2", "malisx2": "malisx2", "kodi": "kodi",
+            "xbased": "xbased",
         }
         # The standalone Flycast builds carry their version in the name, but the
         # launchers run flycast (v2.7) and flycast-2022 (v2.0). Each version is a
@@ -217,6 +218,7 @@ class Installer:
         for program, launcher in (
                 ("opt/armsx2/bin/armsx2-sdl", "armsx2-defaults/armsx2.sh"),
                 ("opt/kodi/bin/kodi", "kodi-defaults/kodi.sh"),
+                ("opt/xbased/xbased", "xbased-defaults/xbased.sh"),
                 ("home/ark/.config/retroarch/cores/azahar_libretro.so", "azahar-defaults/azahar.sh"),
                 ("home/ark/.config/retroarch/cores/azahar_libretro.so", "azahar-defaults/azahar-dec.sh")):
             if (out / program).is_file():
@@ -301,7 +303,8 @@ def main():
         print(f"{'Would install' if args.dry_run else 'Installed'} {len(actions)} files into {installer.target}")
         print("Missing build outputs are skipped; existing launchers and configuration are preserved,\n"
               "except these, which come from scripts/*-defaults along with their build: PPSSPP's default\n"
-              "settings, ARMSX2's settings template, and the launchers of ARMSX2, Azahar, Dolphin and Kodi.")
+              "settings, ARMSX2's settings template, and the launchers of ARMSX2, Azahar, Dolphin, Kodi\n"
+              "and xbased.")
     except (OSError, ValueError, tarfile.TarError, lzma.LZMAError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
